@@ -3149,7 +3149,7 @@ _ops_lane = (os.environ.get("PROXY_AGENT_TYPE_FOR_SANDBOX", "") in ("mop-main-re
 # rework leaves that default untouched. Compound commands ("cd x && git worktree add ...") don't match the exclusion
 # patterns, so the always-on fence broke ordinary lanes (mm14039b) and the 21:06 heartbeat. Cleanup/deletion lanes MUST
 # launch with PROXY_AGENT_SANDBOX=1 (launch-agent rule).
-_fence_on = (os.environ.get("PROXY_AGENT_SANDBOX", "1") != "0") and not _ops_lane  # default-ON again per Rajiv "sandbox now" (D0AMF0XE6TS ts 1795016785.315309)
+_fence_on = (os.environ.get("PROXY_AGENT_SANDBOX", "0") == "1") and not _ops_lane  # opt-in ONLY: cleanup/deletion lanes (launch-agent rule) keep the write fence, because the PreToolUse trash hook reads shell text and cannot see Python/Node deletes. Rajiv C0ALZJHGE49 thread 1795864215.406099 ts 1795871219.881369 picked option 1: the OS sandbox is OFF for all lanes, because Claude Code cannot open the network under the write fence. Delete protection = permissions.deny + the PreToolUse trash hook. Was: (PROXY_AGENT_SANDBOX != "0") and not _ops_lane
 json.dump({"hooks": {"PreToolUse": keep},
            "permissions": {"deny": deny},
            "sandbox": {
