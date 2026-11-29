@@ -14,7 +14,7 @@
 #   <prompt-file> complete one-shot brief (native named-peer steering remains available)
 #   --model M     auto: three levels, first usable id wins (type -> level in proxy_agent_type_level, unlisted = MID; Rajiv C0ALZJHGE49 thread 1795351517.305319): TOP grok-4.7 > sarvam-kimi-k3 (gated until Sarvam enables it) > claude-opus-5-5 > gpt-6.2-sol; MID OpenCode (deepseek, glm, hy4; rotating start; NO ornith, 24 Nov) > Sarvam (glm, deepseek, 105b, gemma4; cap SARVAM_PROXY_CAP=4; rotating start) > claude-sonnet-5-5 > gpt-6.1-terra; LOW (light lanes only) ornith > gpt-6-luna > claude-haiku-5-5
 #                 aliases: luna/haiku LOW, terra/sonnet MID, opus TOP; sol = exact gpt-6.2-sol (S149, no tier picker); fable, astra exact
-#                 Escalate a stalled run with --rung N or --model; a full level never falls up to TOP; raw model ids are preferred unless strict.
+#                 Escalate a stalled run with --rung N or --model; a full level never falls up to TOP. An exact --model id is a PIN (Rajiv D0AMF0XE6TS thread 1795921348.786679, ts 1795921496.807969 "ok"): at pool cap or in a recorded 402/429 cooldown the launch QUEUES (rc 74/75, CAPACITY_WAIT), it never falls through to another model; the aliases luna/haiku/terra/sonnet/opus stay tier levers.
 #                 or any raw CLIProxyAPI model id (unknown ids get a 200k window + stderr warning)
 #   --rung N      auto only, 1-3: rung 1 = the type's level, each higher rung one level up, capped at TOP (hd-builder 1-3, hd-proof-qa 1-2 keep their escalation rungs; Rajiv D0AMF0XE6TS thread 1794624936.567599, ts 1794639918.387399)
 #   pm-hotfix / pm-proof-qa are compat types: resolved to hd-planner|hd-builder (MODE: PLAN first line -> planner) / hd-proof-qa before selection. hd-investigator = stage 0, diagnose-only, TOP level, never auto-escalated.
@@ -1434,6 +1434,18 @@ proxy_agent_exhausted_until() {
   esac
   printf '%s\n' "$until"
 }
+# 0 when exact id $1 is inside a RECORDED 402/429 cooldown window (read-only: quota.json, no provider probe; sets PA_COOLDOWN_UNTIL), else 1.
+# An explicit --model pin queues on this instead of launching into a known 429, or being replaced (Rajiv D0AMF0XE6TS thread 1795921348.786679, ts 1795921496.807969).
+proxy_agent_in_cooldown() {
+  local until now
+  [[ -f "$(proxy_agent_state_dir)/quota.json" ]] || return 1
+  until="$(proxy_agent_exhausted_until "$1")"
+  now="$(date +%s 2>/dev/null || printf '0')"
+  case "$until" in ''|*[!0-9]*) until=0;; esac
+  case "$now" in ''|*[!0-9]*) now=0;; esac
+  PA_COOLDOWN_UNTIL="$until"
+  [[ "$until" -gt "$now" ]]
+}
 
 # Print the id/alias to use for $1 (main|haiku|sonnet|opus) given the chosen id in $2.
 # An open exhaustion window is never selected. Next choice is grok-4.7, then the
@@ -1806,13 +1818,95 @@ proxy_agent_is_free_trial_id() {
 proxy_agent_free_guard_refuses() {
   local _ident
   _ident="$(proxy_agent_router_identity "$1")"
-  proxy_agent_is_free_trial_id "$_ident" || return 1
+  if ! proxy_agent_is_free_trial_id "$_ident"; then
+    # Save/sync lanes also refuse every other hy4/muse-family id (a future name, not only the two listed ones); this pattern must equal the
+    # continuation case in the generated run.sh below. No other lane is affected: the identity is not a restricted id, so it stays allowed.
+    case "$_ident" in
+      hy4*|*/hy4*|muse*|*/muse*|opencode-go-hy4*|opencode-go-muse*) if proxy_agent_is_save_sync_lane; then return 0; fi;;
+    esac
+    return 1
+  fi
   # Narrow allow (Rajiv D0AMF0XE6TS thread 1795104790.271149, ts 1795104956.054309: "enable it for all builders/provers. they don't
   # touch customer data"): hy4-flash identities only, only for the RESOLVED builder/prover types. Muse and every other type stay denied.
+  # Exact canonical id only: the hy4-flash alias and decorated forms are not OpenCode-pool counted (CTO REVISE ts 1795105173.231299), so they stay denied.
+  # superproofer added per Rajiv C0ALZJHGE49 thread 1795401234.420199, ts 1795439495.782499 ("remove the guard and try again", for the Tinker rebuild).
+  # Other types (customer-artifact investigators/reviewers that read prod transcripts) stay denied.
+  # Save/sync lanes never take the exception (Rajiv D0AMF0XE6TS thread 1795921348.786679, ts 1795921496.807969 "ok": "save/sync lanes never fall to hy4 or muse").
   case "$_ident" in
-    hy4-flash-free) [[ "$1" == "hy4-flash-free" ]] && case "${TYPE:-}" in hd-builder|hd-proof-qa|superproofer) return 1;; esac;;  # superproofer added per Rajiv C0ALZJHGE49 thread 1795401234.420199, ts 1795439495.782499 ("remove the guard and try again", for the Tinker rebuild). Other types (customer-artifact investigators/reviewers that read prod transcripts) stay denied.  # exact canonical id only: the hy4-flash alias and decorated forms are not OpenCode-pool counted (CTO REVISE ts 1795105173.231299), so they stay denied
+    hy4-flash-free)
+      if [[ "$1" == "hy4-flash-free" ]]; then
+        case "${TYPE:-}" in
+          hd-builder|hd-proof-qa|superproofer)
+            if proxy_agent_is_save_sync_lane; then return 0; fi
+            return 1;;
+        esac
+      fi;;
   esac
   return 0
+}
+# Save/sync lane (Rajiv D0AMF0XE6TS thread 1795921348.786679, ts 1795921496.807969 "ok"): the lane never runs on hy4 or muse, at launch, resume or continuation.
+# Offline signals first (cheap, deterministic), the GitHub milestone lookup last and only when the brief names an `ISSUE: #N`:
+#   1. agent type sync-manager-specialist (the save/sync specialist);
+#   2. brief file name (basename of the brief path) naming M88, save-sync, sync-manager or save-path;
+#   3. brief header (first 60 lines) naming the same markers or "Milestone 88";
+#   4. the GitHub milestone of an `ISSUE: #N` header line (first 3): a title naming save/sync, e.g. 88 "Save/sync simplification", 10 "Single-writer sync manager".
+# A lookup that cannot be answered (gh missing, timeout, API error other than 404) counts as save/sync: the rule is "never", so the unknown case refuses.
+# The verdict is memoised per launch (type + brief); PA_SAVE_SYNC_WHY names the signal. Over-matching only moves a lane off a free model.
+proxy_agent_is_save_sync_lane() {
+  local re='(^|[^[:alnum:]])(m88|milestone[[:space:]]+88|save[/_ -]?sync|sync[-_ ]?manager|save[-_ ]?path)([^[:alnum:]]|$)'
+  local mre='(^|[^[:alnum:]])(m88|(auto)?save|sync)([^[:alnum:]]|$)'
+  local key why="" f hdr="" n title rc count=0
+  key="${TYPE:-}|${REQUESTED_TYPE:-}|${ROLE_BRIEF:-}|${PROMPT_FILE:-}"
+  if [[ -n "${PA_SAVE_SYNC_VERDICT:-}" && "${PA_SAVE_SYNC_KEY:-}" == "$key" ]]; then
+    if [[ "$PA_SAVE_SYNC_VERDICT" == yes ]]; then return 0; fi
+    return 1
+  fi
+  case "${TYPE:-}|${REQUESTED_TYPE:-}" in *sync-manager-specialist*) why="type=sync-manager-specialist";; esac
+  if [[ -z "$why" ]]; then
+    for f in "${ROLE_BRIEF:-}" "${PROMPT_FILE:-}"; do
+      [[ -n "$f" ]] || continue
+      if grep -qiE "$re" <<<"${f##*/}"; then why="brief_name=${f##*/}"; break; fi
+    done
+  fi
+  if [[ -z "$why" && -r "${ROLE_BRIEF:-}" ]]; then
+    hdr="$(head -n 60 "$ROLE_BRIEF" 2>/dev/null || true)"
+    if grep -qiE "$re" <<<"$hdr"; then why="brief_header"; fi
+  fi
+  if [[ -z "$why" && -n "$hdr" ]]; then
+    while IFS= read -r n; do
+      [[ -n "$n" ]] || continue
+      count=$((count + 1))
+      [[ "$count" -le 3 ]] || break
+      rc=0
+      title="$(proxy_agent_issue_milestone "$n" 2>/dev/null)" || rc=$?
+      if [[ "$rc" != 0 ]]; then why="milestone_lookup_failed issue=$n"; break; fi
+      if grep -qiE "$mre" <<<"$title"; then why="milestone=\"$title\" issue=$n"; break; fi
+    done < <(printf '%s\n' "$hdr" | sed -nE 's/^[[:space:]]*[Ii][Ss][Ss][Uu][Ee][[:space:]]*:[[:space:]]*#?([0-9]{3,6}).*$/\1/p')
+  fi
+  PA_SAVE_SYNC_KEY="$key"
+  if [[ -n "$why" ]]; then
+    PA_SAVE_SYNC_VERDICT=yes; PA_SAVE_SYNC_WHY="$why"
+    return 0
+  fi
+  PA_SAVE_SYNC_VERDICT=no; PA_SAVE_SYNC_WHY=""
+  return 1
+}
+# Milestone title of issue $1 (empty = no milestone or issue not found); rc 1 = lookup failed. PROXY_AGENT_ISSUE_MILESTONE_CMD (an executable that
+# takes the issue number) replaces the GitHub call; PROXY_AGENT_ISSUE_REPO names the repository.
+proxy_agent_issue_milestone() {
+  if [[ -n "${PROXY_AGENT_ISSUE_MILESTONE_CMD:-}" ]]; then "$PROXY_AGENT_ISSUE_MILESTONE_CMD" "$1"; return; fi
+  python3 -I - "$1" "${PROXY_AGENT_ISSUE_REPO:-Scribie/heydonna-app}" <<'PY'
+import subprocess, sys
+number, repo = sys.argv[1:]
+try:
+    done = subprocess.run(["gh", "api", "repos/%s/issues/%s" % (repo, number), "--jq", '.milestone.title // ""'],
+                          capture_output=True, text=True, timeout=8)
+except Exception:
+    sys.exit(1)
+if done.returncode != 0:
+    sys.exit(0 if "HTTP 404" in done.stderr else 1)
+print(done.stdout.strip())
+PY
 }
 # Unresolved automatic selection (CTO REVISE of c901e33 / f1a7f8a, C0ALZJHGE49 thread 1794985651.254889, ts 1794991405.296039). Only the LITERAL
 # `auto` is a tier request in proxy_agent_select; a decorated `auto(high)` / `AUTO` / `auto[1m]` falls through to RAW and reaches the router
@@ -2084,7 +2178,7 @@ proxy_agent_pick_tier() {
     # Free-model guard (unconditional): before the emergency gate and before `last` is set, so a refused id can never become the fallback pick.
     if proxy_agent_free_guard_refuses "$id"; then
       skipped="${skipped:+$skipped,}$id:free_model_guard"
-      printf 'proxy-agent: REFUSED free-model guard model=%s type=%s (free/trial ids are unconditionally ineligible; trying the next tier model)\n' "$id" "${TYPE:-}" >&2
+      printf 'proxy-agent: REFUSED free-model guard model=%s type=%s%s (free/trial ids are unconditionally ineligible; trying the next tier model)\n' "$id" "${TYPE:-}" "${PA_SAVE_SYNC_WHY:+ save_sync=$PA_SAVE_SYNC_WHY}" >&2
       continue
     fi
     if proxy_agent_codex_p0_only "$id"; then
@@ -2404,7 +2498,7 @@ proxy_agent_primary_pool_guard() {
   read -r model _ _ < <(resolve_model "$MODEL")
   id="$(proxy_agent_router_identity "$model")"
   if proxy_agent_free_guard_refuses "$model"; then
-    printf 'proxy-agent: REFUSED free-model guard primary %s identity=%s type=%s\n' "$model" "$id" "$TYPE" >&2
+    printf 'proxy-agent: REFUSED free-model guard primary %s identity=%s type=%s%s\n' "$model" "$id" "$TYPE" "${PA_SAVE_SYNC_WHY:+ save_sync=$PA_SAVE_SYNC_WHY}" >&2
     return 75
   fi
   if proxy_agent_is_unresolved_auto "$model"; then
@@ -2440,6 +2534,13 @@ proxy_agent_primary_pool_guard() {
   fi
   if PA_RECORD_POOL=1 PA_P0_ARMED=1 proxy_agent_pool_blocked "$model"; then
     printf 'proxy-agent: REFUSED primary %s (%s pool_cap)\n' "$model" "${PA_LAST_POOL:-unknown}" >&2
+    return 77
+  fi
+  # Recorded cooldown: the same capacity refusal (rc 77) as a full pool. A pinned model queues on it (see proxy_agent_select); a tier pick never reaches it
+  # (the picker already skips a cooled id), so only a raw explicit --model is affected.
+  if proxy_agent_in_cooldown "$id"; then
+    PA_POOL_TRIED="${PA_POOL_TRIED:+$PA_POOL_TRIED }cooldown=$id"
+    printf 'proxy-agent: REFUSED primary %s (cooldown until=%s)\n' "$model" "${PA_COOLDOWN_UNTIL:-0}" >&2
     return 77
   fi
   if [[ "$id" == inkling-2-mini ]] && ! proxy_agent_inkling_served; then
@@ -2542,6 +2643,10 @@ proxy_agent_select() {
   if [[ "$requested" == sol && "$max_rung" -gt 0 ]]; then SELECT_RUNG="$max_rung"; fi
   local guard_rc=0 tried_id picked_reason
   PA_CAPACITY_SEEN=0; PA_POOL_TRIED=""; PA_FALLTHROUGH_SKIP=""; PA_LAST_POOL=""
+  # An exact explicit --model (tier still RAW here: not auto, not an alias lever; `sol`, `fable`, `astra` and raw ids) is a PIN (Rajiv D0AMF0XE6TS thread 1795921348.786679,
+  # ts 1795921496.807969 "ok"; trigger: pools full, so `--model gpt-6.1-terra` ran three lanes on hy4-flash-free). At capacity or cooldown it queues, never falls through.
+  PA_PIN_EXACT=0
+  if [[ "${MODEL_EXPLICIT:-0}" == 1 && "$requested" != auto && "$tier" == RAW ]]; then PA_PIN_EXACT=1; fi
   while :; do
     if [[ "$tier" != RAW ]]; then
       proxy_agent_pick_tier "$tier" || return 77
@@ -2553,7 +2658,8 @@ proxy_agent_select() {
     [[ "$guard_rc" != 0 ]] || break
     [[ "$guard_rc" == 77 ]] || return "$guard_rc"
     PA_CAPACITY_SEEN=1
-    if [[ -n "$RESUME_NAME" || ( "$MODEL_EXPLICIT" == 1 && "$requested" != auto && "${PROXY_AGENT_PIN_STRICT:-0}" == 1 ) ]]; then
+    if [[ -n "$RESUME_NAME" || "$PA_PIN_EXACT" == 1 || ( "$MODEL_EXPLICIT" == 1 && "$requested" != auto && "${PROXY_AGENT_PIN_STRICT:-0}" == 1 ) ]]; then
+      [[ "$PA_PIN_EXACT" != 1 ]] || printf 'proxy-agent: PIN_QUEUE model=%s (explicit --model is never replaced; the launch queues)\n' "$MODEL" >&2
       return 77
     fi
     read -r tried_id _ _ < <(resolve_model "$MODEL")
@@ -2591,7 +2697,8 @@ proxy_agent_no_capacity() {
   # QA, deletion/cleanup and resume must not move to an in-process session.
   local proxy_only=0
   case "$TYPE" in hd-proof-qa|*cleanup*|*delet*|*prun*|*retention*) proxy_only=1;; esac
-  if [[ -n "$RESUME_NAME" ]] || [[ "${PROXY_AGENT_PIN_STRICT:-0}" == 1 && "$MODEL_EXPLICIT" == 1 ]]; then proxy_only=1; fi
+  # A pinned model is never handed to an in-process session (that would run a different model than the one pinned).
+  if [[ -n "$RESUME_NAME" ]] || [[ "${PA_PIN_EXACT:-0}" == 1 ]] || [[ "${PROXY_AGENT_PIN_STRICT:-0}" == 1 && "$MODEL_EXPLICIT" == 1 ]]; then proxy_only=1; fi
   if [[ -r "$ROLE_BRIEF" ]] && grep -qiE '(^[[:space:]]*MODE:[[:space:]]*(cleanup|deletion|prune|retention)\b|(delete|trash|prune|clean up) (files|directories|worktrees|scratch|caches|artifacts))' "$ROLE_BRIEF"; then
     proxy_only=1
   fi
@@ -3491,6 +3598,12 @@ RESULT_CONTRACT
   # The case subject is the router-equivalent identity of the launched model (CTO REVISE ts 1794989163.540309), not the literal argument, so a
   # decorated name cannot slip past here either; the original MODEL_ID itself still flows to --model unchanged.
   printf 'case %q in %s) PROXY_AGENT_NO_CONTINUE=1;; esac\n' "$(proxy_agent_router_identity "$MODEL_ID")" "${PROXY_AGENT_FREE_TRIAL_IDS// /|}|auto"
+  # A save/sync lane (Rajiv D0AMF0XE6TS thread 1795921348.786679, ts 1795921496.807969 "ok") never continues on ANY hy4/muse-family identity either, not only the listed
+  # restricted ids. The family pattern equals the one in proxy_agent_free_guard_refuses; the lane lookup runs only for a family identity (no GitHub call otherwise).
+  case "$(proxy_agent_router_identity "$MODEL_ID")" in
+    hy4*|*/hy4*|muse*|*/muse*|opencode-go-hy4*|opencode-go-muse*)
+      if proxy_agent_is_save_sync_lane; then printf 'PROXY_AGENT_NO_CONTINUE=1\n'; fi;;
+  esac
   # Auto-continuation starts a fresh claude process after the previous one exits, so it is a new admission.
   # Re-check OPENCODE_PROXY_CAP at that spawn with the same identity, counter and pool_blocked decision (CTO REVISE ts 1795010788.320629).
   # The runner uses proxy_agent_resolve_opencode_cap: an explicit numeric launcher env is carried in and wins;

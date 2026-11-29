@@ -1044,7 +1044,7 @@
       "dependency_status": "closed",
       "mode": 493,
       "ownership_class": "shared-claude-proxy-launcher",
-      "sha256": "03e6407f0175c44ef047edc833c786f2b3e03b9025763bc1987d4ab1be2784bd",
+      "sha256": "48d743e50f40ae5801fbdc608cfc212e6fcda1ef56a91ec2293b9c011b13a625",
       "source_path": "claude/scripts/proxy-agent.sh"
     },
     {
@@ -1334,7 +1334,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-proxy-launcher",
-      "sha256": "04b03bbc0a8f85cc8902f7ea018dafa2634ff75ceec05618ed10d5842da6caa7",
+      "sha256": "c6579149ea6faa1a47e56199eaccca0c02371183609c1c1d3f00f8e1badf21b0",
       "source_path": "claude/scripts/tests/test_proxy_agent_opencode_rotation.py"
     },
     {
@@ -1343,7 +1343,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-proxy-launcher",
-      "sha256": "df9fe63c83b2eb5cc1c897b5df782e3664a1e9421a0978fad2ca720dc8958ac7",
+      "sha256": "580ca92f7bba8672e5109d3fb7ab0aeb8a42aefb0546886cada39d3a7c3c3a87",
       "source_path": "claude/scripts/tests/test_proxy_agent_sarvam_pool.py"
     },
     {
@@ -1352,7 +1352,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-proxy-launcher",
-      "sha256": "fd2add03fd33be0b212635ea748b40b18bdc860ef68e549b46a99ebc7e7d4972",
+      "sha256": "61692679cc11a57469792e3966212099e03d0c992dc587a252791b887d457ced",
       "source_path": "claude/scripts/tests/test_proxy_agent_tiers.py"
     },
     {
@@ -1820,7 +1820,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-proxy-skill",
-      "sha256": "fa37c6b7c9192effcd457661ff01241927c9f63f11e2907cbbaf0048fcd89674",
+      "sha256": "6a65c4dce586aff981b7040ddd5ab985a586b3b71e560ea5d9b31b8a9990b759",
       "source_path": "claude/skills/proxy-agent/SKILL.md"
     },
     {
