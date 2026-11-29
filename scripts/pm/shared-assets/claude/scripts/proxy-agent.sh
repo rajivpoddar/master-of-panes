@@ -1893,7 +1893,7 @@ proxy_agent_inkling_eligible() {
   # Unfenced allowed (Rajiv D0AMF0XE6TS thread 1795778423.893189, ts 1795784407.240529 "yes to unfenced allow"): MID builder/QA too; pool cap stays 2.
   proxy_agent_is_judgment_lane && return 1
   [[ "$(proxy_agent_type_level "$TYPE")" == LOW ]] && return 0
-  case "$TYPE" in docx-artifact-forensics|issue-contract-auditor|hd-builder|hd-proof-qa) return 0;; *) return 1;; esac
+  case "$TYPE" in docx-artifact-forensics|issue-contract-auditor|hd-builder|hd-proof-qa|remote-qa-runner) return 0;; *) return 1;; esac  # remote-qa-runner: Rajiv D0AMF0XE6TS thread 1795867385.172389 ts 1795918293.443859 "approved" (24h Inkling trial)
 }
 
 proxy_agent_unfenced_eligible() {
@@ -1901,7 +1901,7 @@ proxy_agent_unfenced_eligible() {
   case "$1" in
     gpt-*|claude-*|ultra/claude-*) return 0;;
     hy4-flash-free) case "$TYPE" in hd-builder|hd-proof-qa) return 0;; esac;;
-    pi/inkling-2-mini) case "$TYPE" in hd-builder|hd-proof-qa) return 0;; esac;;  # pi harness: heavy types run unfenced (fence_policy refuses them fenced)
+    pi/inkling-2-mini) case "$TYPE" in hd-builder|hd-proof-qa|remote-qa-runner) return 0;; esac;;  # pi harness: heavy types run unfenced (fence_policy refuses them fenced)
     inkling-2-mini) return 0;;  # local Spark; Rajiv ts 1795784407.240529 "yes to unfenced allow" (type gate in proxy_agent_inkling_eligible)
   esac
   return 1
