@@ -35,7 +35,7 @@ This skill and `heydonna-open-pr-status` are the CTO conveyor. Use only their bu
    proof blocks the merge with a typed result; request corrected proof without requiring Rajiv's reply. If exact-main integration changes the head or
    visual behavior, refresh the affected proof and rerun the gate on the new full head. Non-UI changes need no visual proof.
 3. Rule 62 main integration: the shared PM/CTO helper compares hunks within ±20 merge-base lines and top-level declaration ranges, not shared files.
-   Indeterminate symbol ownership requires integration; a missing diff/probe is a refusal. Conflicts go to the PR owner. Read-only preview, then apply:
+   Indeterminate symbol ownership is `RULE62_OWNERSHIP_UNKNOWN`: refuse without applying. A missing or failed diff/probe also refuses. Conflicts go to the PR owner. Read-only preview, then apply:
 
    ```bash
    python3 /Users/rajiv/.codex/skills/heydonna-cto-label-gated-ci/scripts/admit.py --pr PR --head FULL_HEAD --integrate-only

@@ -35,6 +35,10 @@ if [ -n "${CARRY_REAL_REPO:-}" ]; then
   esac
 fi
 case "$*" in
+  'init --quiet --bare '*) exec "$REAL_GIT" "$@" ;;
+  *'remote get-url origin') printf '%s\n' "$STUB_DIR/origin" ;;
+  *'rev-parse --path-format=absolute --git-path objects') printf '%s\n' "$STUB_DIR/objects" ;;
+  *'remote add origin '*) exit 0 ;;
   *'fetch -q --no-tags origin +refs/heads/main:'*) [ -z "${FETCH_FAIL:-}" ] ;;   # FETCH_FAIL=1: the inherited-override fetch fails (no inheritance)
   *'fetch -q --no-tags origin refs/pull/'*) [ -f "$STUB_DIR/updated" ] ;;
   *'rev-parse --verify origin/main^{commit}') printf '%s\n' "$STUB_MAIN_SHA" ;;   # the main that passes the overlap check; the stale-ref guard binds to it
@@ -218,7 +222,8 @@ fi
 if [[ "$*" = *pm-admit-hunk-overlap.py* ]]; then   # rule-62 hunk/symbol helper (its decision logic has its own temp-git test file): HUNK_STUB overrides the answer
   printf 'hunk-overlap %s\n' "$*" >> "$STUB_LOG"
   [ "${HUNK_STUB:-}" != fail ] || exit 1
-  if [ -n "${HUNK_STUB:-}" ]; then printf '%s\n' "$HUNK_STUB"
+  if [[ "${HUNK_STUB:-}" = unknown\ * ]]; then printf '%s\n' "$HUNK_STUB"; exit 3
+  elif [ -n "${HUNK_STUB:-}" ]; then printf '%s\n' "$HUNK_STUB"
   elif [ "${S166_CASE:-}" = overlap ]; then echo 'overlap 1 hunk lib/pr.ts:0'
   else echo 'no_overlap 0 none -'; fi
   exit 0
@@ -351,13 +356,13 @@ echo 'case: --merge-only, ordinary file overlap is unchanged (merge; the CI-inpu
 S166_CASE=overlap GATE_MODE=none run_script mo_overlap --merge-only 11173
 check 'mo_overlap: performed at the merged head with reason overlap, no stale-ref guard read, no helper call' '[ "$RC" = 0 ] && grep -qx "MAIN_MERGE: performed head=$STUB_MERGED_SHA reason=overlap files=1" <<<"$OUT" && ! grep -q "^ci-inputs " "$STUB_LOG" && ! grep -q "git/ref/heads/main" "$STUB_LOG"'
 
-echo 'case: --merge-only, Rule 62: far disjoint hunks skip, shared symbol or unknown ownership requires integration, broken helper refuses'
+echo 'case: --merge-only, Rule 62: far disjoint hunks skip, shared symbol requires integration, unknown ownership and broken helper refuse'
 S166_CASE=overlap HUNK_STUB='no_overlap 0 none lib/pr.ts:340' GATE_MODE=none run_script mo_hunk_far --merge-only 11173
 check 'mo_hunk_far: shared file, nearest hunk 340 lines away, no shared symbol -> skip, files=0, shared and nearest logged, no update-branch' '[ "$RC" = 0 ] && grep -qx "MAIN_MERGE_REASON: decision=skip reason=none rule=62 head=$SHA main=$STUB_MAIN_SHA files=0 shared=lib/pr.ts nearest=lib/pr.ts:340" <<<"$OUT" && ! grep -q update-branch "$STUB_LOG" && grep -q "^hunk-overlap -I .*pm-admit-hunk-overlap.py --repo .* --base $STUB_BASE_SHA --pr $SHA --main $STUB_MAIN_SHA --window 20" "$STUB_LOG"'
 S166_CASE=overlap HUNK_STUB='overlap 1 symbol lib/pr.ts:340@sym=saveDoc' GATE_MODE=none run_script mo_hunk_symbol --merge-only 11173
 check 'mo_hunk_symbol: far hunks but a shared top-level symbol -> merge, diagnostic=symbol, action=overlap' '[ "$RC" = 0 ] && grep -qx "MAIN_MERGE_REASON: decision=merge reason=symbol rule=62 head=$SHA main=$STUB_MAIN_SHA files=1 shared=lib/pr.ts nearest=lib/pr.ts:340@sym=saveDoc" <<<"$OUT" && grep -qx "MAIN_MERGE: performed head=$STUB_MERGED_SHA reason=overlap files=1" <<<"$OUT" && [ "$(grep -c update-branch "$STUB_LOG")" = 1 ]'
-S166_CASE=overlap HUNK_STUB='unknown 0 ownership lib/pr.ts:340' GATE_MODE=none run_script mo_hunk_ownership --merge-only 11173 --dry-run
-check 'mo_hunk_ownership: known diff, unknown ownership -> integration required' '[ "$RC" = 0 ] && grep -qx "MAIN_MERGE_REASON: decision=merge reason=ownership rule=62 head=$SHA main=$STUB_MAIN_SHA files=0 shared=lib/pr.ts nearest=lib/pr.ts:340" <<<"$OUT" && ! grep -q update-branch "$STUB_LOG"'
+S166_CASE=overlap HUNK_STUB='unknown 0 ownership lib/pr.ts:340' GATE_MODE=none run_script mo_hunk_ownership --merge-only 11173
+check 'mo_hunk_ownership: known diff, unknown ownership -> typed refusal before update-branch' '[ "$RC" = 2 ] && grep -qx "MAIN_MERGE_REASON: decision=refuse reason=ownership rule=62 head=$SHA main=$STUB_MAIN_SHA files=0 shared=lib/pr.ts nearest=lib/pr.ts:340" <<<"$OUT" && grep -q RULE62_OWNERSHIP_UNKNOWN <<<"$OUT" && ! grep -q update-branch "$STUB_LOG"'
 for hs in fail 'garbage line'; do
   S166_CASE=overlap HUNK_STUB="$hs" GATE_MODE=none run_script "mo_hunk_unknown_${hs// /_}" --merge-only 11173
   check "mo_hunk_unknown ($hs): no evidence -> refuse without update-branch" '[ "$RC" = 2 ] && grep -qx "MAIN_MERGE_REASON: decision=refuse reason=none rule=62 head=$SHA main=$STUB_MAIN_SHA files=0 shared=lib/pr.ts nearest=-" <<<"$OUT" && ! grep -q update-branch "$STUB_LOG"'

@@ -9,8 +9,8 @@
 #   from the live PR or head is refused (exit 10) before any ledger row, claim or label is written. The grant id stays cto:<slack ts> (ledger and claim file unchanged).
 # Pre-review: pm-admit-ci.sh --merge-only <PR> integrates main if S166 requires it; never admits CI/E2E.
 # Main merge is SEPARATE from CI admission (MoP S97; Rajiv D0AMF0XE6TS thread 1795811809.236479, ts 1795829276.231109: "merge main should be separated out from ci admit"; S173):
-#  - A plain `pm-admit-ci.sh <PR>` NEVER merges main. A conflict, hunk/symbol overlap, indeterminate symbol ownership, or changed trusted CI input stops it BEFORE any dispatch, label or PR write
-#    with ONE line `NEEDS_MAIN_MERGE pr=<n> reason=<conflict|overlap|ownership_unknown|ci_input_changed> files=<n>` and exit 20. With no merge needed it admits exactly as before.
+#  - A plain `pm-admit-ci.sh <PR>` NEVER merges main. A conflict, hunk/symbol overlap, or changed trusted CI input stops it BEFORE any dispatch, label or PR write
+#    with ONE line `NEEDS_MAIN_MERGE pr=<n> reason=<conflict|overlap|ci_input_changed> files=<n>` and exit 20. An unverified overlap decision refuses (exit 2).
 #  - The merge is the separate command `pm-admit-ci.sh --merge-only <PR>`: non-force update-branch pinned to the reviewed head, dispatches NO CI/E2E, verifies the PR's own diff is byte-identical
 #    (literal `git diff --no-ext-diff` hunks, before vs after, byte-compared; no whitespace normalization), requires the merged head's parents to be EXACTLY the pinned PR head and the probed origin/main sha (a descendant of it never carries) and its tree to equal `git merge-tree --write-tree <pinned head> <probed main>` (else one `CARRY_REFUSED` line and patch_id_same=no), and prints `MERGED_MAIN pr=<n> head=<sha> pre_head=<sha> main_parent=<sha> patch_id_same=<yes|no>`, binding the receipt to the pinned PR head and the verified main parent. Re-run plain admission on the resulting head afterwards.
 #  - Every other gate (12b, admission round breaker, cap override, MERGE_REF_VERIFIED) is unchanged. Exit 20 = needs main merge.
@@ -494,9 +494,26 @@ OVERLAP_TIMEOUT="${PM_ADMIT_OVERLAP_TIMEOUT:-25}"
 case "$OVERLAP_TIMEOUT" in ''|*[!0-9]*) OVERLAP_TIMEOUT=25 ;; esac
 # An environment override may shorten, never unbound, the advisory wait.
 if [ "${#OVERLAP_TIMEOUT}" -gt 2 ] || [ "$OVERLAP_TIMEOUT" -gt 25 ] || [ "$OVERLAP_TIMEOUT" -lt 1 ]; then OVERLAP_TIMEOUT=25; fi
-OVERLAP_OUT="" OVERLAP_PID=""
+OVERLAP_OUT="" OVERLAP_PID="" MERGE_PROBE_REPO=""
 overlap_cleanup() { [ -z "$OVERLAP_OUT" ] || rm -f "$OVERLAP_OUT" "$OVERLAP_OUT.rc" 2>/dev/null || true; }
-trap overlap_cleanup EXIT
+probe_cleanup() {
+  overlap_cleanup
+  # Only remove the exact disposable Git directory created below.
+  if [[ "$MERGE_PROBE_REPO" = /tmp/pm-admit-git.?????? ]]; then rm -rf -- "$MERGE_PROBE_REPO"; fi
+}
+trap probe_cleanup EXIT
+start_main_probe() {
+  [ -z "$MERGE_PROBE_REPO" ] || return 0
+  local repo="$MAIN_REPO" origin objects
+  # The CTO final-merge preview can use the local app checkout as an object donor.
+  if [ "$MERGE_ONLY" = 1 ] && [ "$DRY" = 1 ]; then repo="${PM_ADMIT_DRY_REPO:-$repo}"; fi
+  origin=$(git -C "$repo" remote get-url origin) || return 1
+  objects=$(git -C "$repo" rev-parse --path-format=absolute --git-path objects) || return 1
+  MERGE_PROBE_REPO=$(mktemp -d /tmp/pm-admit-git.XXXXXX) || return 1
+  git init --quiet --bare "$MERGE_PROBE_REPO" || return 1
+  printf '%s\n' "$objects" > "$MERGE_PROBE_REPO/objects/info/alternates" || return 1
+  git -C "$MERGE_PROBE_REPO" remote add origin "$origin" || return 1
+}
 overlap_start() {
   OVERLAP_OUT=$(mktemp /tmp/admit-overlap.XXXXXX 2>/dev/null) || { OVERLAP_OUT=""; return 0; }
   (
@@ -531,7 +548,8 @@ read_pr_head() {
 }
 
 main_merge_probe() {
-  local head="$1" mergeable="$2" main base pr_files main_files overlap count=0 rc=0 reason basis=none shared=- nearest=- hres hdec=no_overlap hn=0
+  local MAIN_REPO="$MERGE_PROBE_REPO"
+  local head="$1" mergeable="$2" main base pr_files main_files overlap count=0 rc=0 reason basis=none shared=- nearest=- hres hrc=0 hdec=no_overlap hn=0
   git -C "$MAIN_REPO" fetch -q --no-tags origin +refs/heads/main:refs/remotes/origin/main "refs/pull/$PR/head" || return 1
   main=$(git -C "$MAIN_REPO" rev-parse --verify 'origin/main^{commit}') || return 1
   base=$(git -C "$MAIN_REPO" merge-base --all "$main" "$head") || return 1
@@ -544,11 +562,12 @@ main_merge_probe() {
   if [ -n "$overlap" ]; then count=$(printf '%s\n' "$overlap" | wc -l | tr -d ' ') || return 1; fi
   # Rule 62 amendment (Rajiv D0AMF0XE6TS thread 1795963638.537719, ts 1795964694.861379 "Yes"): overlap is counted by changed HUNKS, not files.
   # A file both sides changed overlaps only when a main hunk lies within 20 lines of a PR hunk (merge-base coordinates) or both sides change the
-  # same top-level symbol. Indeterminate ownership requires integration; a failed diff or helper cannot authorize a write.
+  # same top-level symbol. Indeterminate ownership or an unreadable diff cannot authorize a write or a skip.
   if [ "$count" -gt 0 ]; then
     shared=$(printf '%s\n' "$overlap" | tr ' \t,' '___' | paste -sd, -)
-    if hres=$(timeout --kill-after=5 "$OVERLAP_TIMEOUT" python3 -I "$SCRIPT_DIR/pm-admit-hunk-overlap.py" --repo "$MAIN_REPO" --base "$base" --pr "$head" --main "$main" --window 20 2>/dev/null) \
-       && [[ "$hres" =~ ^(overlap\ [1-9][0-9]*\ (hunk|symbol)|no_overlap\ 0\ none|unknown\ 0\ (none|ownership))\ [^[:space:]]+$ ]]; then
+    hres=$(timeout --kill-after=5 "$OVERLAP_TIMEOUT" python3 -I "$SCRIPT_DIR/pm-admit-hunk-overlap.py" --repo "$MAIN_REPO" --base "$base" --pr "$head" --main "$main" --window 20 2>/dev/null) || hrc=$?
+    if { [ "$hrc" = 0 ] && [[ "$hres" =~ ^(overlap\ [1-9][0-9]*\ (hunk|symbol)|no_overlap\ 0\ none)\ [^[:space:]]+$ ]]; } ||
+       { [ "$hrc" = 3 ] && [[ "$hres" =~ ^unknown\ 0\ (ownership|none)\ [^[:space:]]+$ ]]; }; then
       read -r hdec hn basis nearest <<<"$hres"
     else hdec=unknown; fi
   fi
@@ -567,7 +586,7 @@ main_merge_probe() {
        esac ;;
     *) return 1 ;;  # A failed probe is not evidence of a conflict or a clean merge.
   esac
-  printf '%s %s %s %s %s %s\n' "$reason" "$count" "$main" "$basis" "$shared" "$nearest"
+  printf '%s %s %s %s %s %s %s\n' "$reason" "$count" "$main" "$basis" "$shared" "$nearest" "$base"
 }
 
 # MAIN_MERGE and NEEDS_MAIN_MERGE retain their legacy reason tokens for consumers.
@@ -575,8 +594,20 @@ merge_reason_line() { echo "MAIN_MERGE_REASON: decision=$1 reason=$MERGE_BASIS r
 
 plan_main_merge() {
   local plan
-  plan=$(main_merge_probe "$HEAD" "$MERGEABLE") || { echo 'REFUSE: main merge probe failed; retry admission'; exit 2; }
-  read -r MERGE_REASON MERGE_FILES MAIN_SHA MERGE_BASIS MERGE_SHARED MERGE_NEAREST <<<"$plan"
+  start_main_probe && plan=$(main_merge_probe "$HEAD" "$MERGEABLE") || { echo 'REFUSE: main merge probe failed; retry admission'; exit 2; }
+  read -r MERGE_REASON MERGE_FILES MAIN_SHA MERGE_BASIS MERGE_SHARED MERGE_NEAREST MERGE_BASE <<<"$plan"
+  if [ "$MERGE_ONLY" = 1 ] && [ "$DRY" = 1 ]; then
+    if [ "${PM_ADMIT_DRY_HEAD:-$HEAD}" != "$HEAD" ] || [ "${PM_ADMIT_DRY_MAIN:-$MAIN_SHA}" != "$MAIN_SHA" ]; then
+      echo 'REFUSE: RULE62_PIN_MOVED; refresh the exact head and main before retrying'
+      exit 2
+    fi
+    echo "MAIN_MERGE_BASE: head=$HEAD main=$MAIN_SHA base=$MERGE_BASE"
+  fi
+  if [ "$MERGE_REASON" = ownership_unknown ]; then
+    merge_reason_line refuse
+    echo 'REFUSE: RULE62_OWNERSHIP_UNKNOWN; verify the TypeScript parser and resolve changed-line ownership before retrying'
+    exit 2
+  fi
   if [ "$MERGE_REASON" = overlap_unverified ]; then
     merge_reason_line refuse
     echo 'REFUSE: Rule 62 hunk/symbol overlap could not be verified; retry admission'
@@ -696,6 +727,7 @@ lagging_ref_verify() {
   MERGE_REF_RULE_LINE="MERGE_REF_RULE rule=stale_merge_ref_waived:no_overlap pr=$PR head=$HEAD merge=$MERGE_SHA main_parent=$lagp main=$OVERLAP_MAIN_SHA pr_files=$n_pr main_files_since_parent=$n_main overlap=0 ci_inputs_changed=0"
 }
 merge_ref_guard() {
+  local MAIN_REPO="${MERGE_PROBE_REPO:-$MAIN_REPO}"
   OVERLAP_MAIN_SHA="$MAIN_SHA"
   MERGE_REF_LAGGING=0
   STALE_DEADLINE_SECS="${PM_ADMIT_STALE_DEADLINE:-30}"
@@ -736,10 +768,11 @@ merge_ref_guard() {
 # code and never writes (the guard's only write is the lagging-rule audit line, skipped when DRY=1).
 dry_merge_ref_verdict() {
   local out rc=0
+  start_main_probe || { echo 'DRY RUN merge_ref: UNKNOWN (could not start main merge probe)'; return 0; }
   out=$(
     read_pr_head
     plan=$(main_merge_probe "$HEAD" "$MERGEABLE") || { echo "UNKNOWN: main merge probe failed"; exit 3; }
-    read -r MERGE_REASON MERGE_FILES MAIN_SHA MERGE_BASIS MERGE_SHARED MERGE_NEAREST <<<"$plan"
+    read -r MERGE_REASON MERGE_FILES MAIN_SHA MERGE_BASIS MERGE_SHARED MERGE_NEAREST MERGE_BASE <<<"$plan"
     if [ "$MERGE_REASON" != no_conflict_no_overlap ]; then
       echo "main integration required reason=$MERGE_REASON files=$MERGE_FILES; the real run refuses before the merge-ref check"
       exit 2
@@ -770,6 +803,7 @@ ci_input_probe() {
 if [ "$MERGE_ONLY" = 1 ]; then
   read_pr_head
   plan_main_merge
+  MAIN_REPO="$MERGE_PROBE_REPO"
   # One machine-readable decision line for every outcome (rule 62: merge main only on conflict or overlap; lanes go through this overlap check, never merge main by hand).
   # MAIN_MERGE_REASON uses the diagnostic basis (conflict, hunk, symbol, ownership, ci_input, or none).
   # The legacy MAIN_MERGE lines separately use the action reason (e.g. overlap for hunk/symbol).

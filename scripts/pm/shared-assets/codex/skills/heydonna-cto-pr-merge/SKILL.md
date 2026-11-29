@@ -89,20 +89,25 @@ Use the same read-only Rule 62 decision as PM integration; do not substitute
 an any-shared-file check or Git's hunk headings:
 
 ```bash
+export PATH="$HOME/.local/share/master-of-panes/tools/rule62:$HOME/.local/bin:/opt/homebrew/bin:$PATH"
 MAIN_SHA=$(gh api "repos/$REPO/git/ref/heads/main" --jq .object.sha) || exit 1
-bash "$HOME/.claude/scripts/ci/pm-admit-ci.sh" --merge-only "$PR" --dry-run
+PM_ADMIT_DRY_REPO="$HOME/projects/heydonna-app" PM_ADMIT_DRY_HEAD="$AUTHORIZED_HEAD" PM_ADMIT_DRY_MAIN="$MAIN_SHA" \
+  bash "$HOME/.claude/scripts/ci/pm-admit-ci.sh" --merge-only "$PR" --dry-run
 ```
 
-Require exit 0 and exactly one `MAIN_MERGE_REASON` receipt with
-`head=$AUTHORIZED_HEAD`, `main=$MAIN_SHA`, `decision=skip`, and `reason=none`.
-Record the head, main, merge base and `shared`/`nearest` fields. A skip preserves
-the pinned head: same-file hunks farther than 20 base lines apart with no
-shared top-level symbol do not trigger integration. A conflict, near hunk,
-shared symbol, indeterminate ownership, or verified changed trusted CI input
-means `decision=merge`. Return `BLOCKED: MAIN_PR_DIFF_OVERLAP` with the reason
-and evidence to PM's integration owner. A missing, failed or mismatched probe
-is not a skip. Do not integrate, re-admit, rerun or waive this gate from the
-final-merge path. Refresh the probe if head or main moves before merging.
+On Superproofer the path is the local object donor; probing and exact-object
+fetches write only to disposable Git storage. On another host use its local
+app checkout as the donor. Require exit 0 and exactly one `MAIN_MERGE_REASON`
+receipt with `head=$AUTHORIZED_HEAD`, `main=$MAIN_SHA`, `decision=skip`, and
+`reason=none`. Record the matching `MAIN_MERGE_BASE` receipt and `shared`/`nearest`.
+A skip preserves the pinned head: same-file hunks farther than 20 base lines
+apart with no shared top-level symbol do not trigger integration. A conflict,
+near hunk, shared symbol, or verified changed trusted CI input means
+`decision=merge`; return `BLOCKED: MAIN_PR_DIFF_OVERLAP` with the evidence to PM's
+integration owner. Indeterminate ownership is `decision=refuse` (exit 2,
+`RULE62_OWNERSHIP_UNKNOWN`), not integration. A missing, failed or mismatched
+probe is not a skip. Do not integrate, re-admit, rerun or waive this gate from
+the final-merge path. Refresh the probe if head or main moves before merging.
 
 The separate PM admission waiver for an older GitHub test-merge ref remains
 whole-file strict (any common file against its verified older main parent

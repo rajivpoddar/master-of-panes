@@ -140,6 +140,9 @@ class AdmissionMainIntegrationTests(unittest.TestCase):
             ] + ['`;', '  // Display copy to the editor.', '  return { version, help };', '}',
                  'export const other = 1;']
 
+            if scenario == "unknown_ownership":
+                source = ['import { x } from "./x";'] + [f'// filler {i}' for i in range(47)] + ['export const other = 1;']
+
             def write_editor(line=None, replacement=None):
                 lines = list(source)
                 if line is not None:
@@ -156,6 +159,8 @@ class AdmissionMainIntegrationTests(unittest.TestCase):
                 shared.write_text("topic first\n" + middle + "last\n")
             elif scenario in ("template", "far"):
                 write_editor(2, '  const version = 2;')
+            elif scenario == "unknown_ownership":
+                write_editor(1, 'import { x } from "./y";')
             else:
                 (origin / "topic.txt").write_text("disjoint\n")
             local_git("-C", str(origin), "add", ".")
@@ -167,6 +172,8 @@ class AdmissionMainIntegrationTests(unittest.TestCase):
                 write_editor(45, '  return { help, version };')
             elif scenario == "far":
                 write_editor(47, 'export const other = 2;')
+            elif scenario == "unknown_ownership":
+                write_editor(49, 'export const other = 2;')
             else:
                 shared.write_text("main first\n" + middle + "last\n")
             local_git("-C", str(origin), "commit", "-qam", "main moved")
@@ -273,6 +280,14 @@ class AdmissionMainIntegrationTests(unittest.TestCase):
                     self.assertEqual(cto.returncode, 2, cto.stderr)
                     self.assertIn("CONFLICT_WITH_MAIN", receipt["reason"])
                     self.assertEqual((final, effects), (old, []))
+
+    def test_cto_apply_refuses_unknown_ownership_before_push(self):
+        result, old, final, effects = self.run_cli("cto", "unknown_ownership", False, integrate_only=True)
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        receipt = json.loads(result.stdout)
+        self.assertEqual(receipt["status"], "REFUSED")
+        self.assertIn("RULE62_OWNERSHIP_UNKNOWN: unknown 0 ownership editor.ts:48", receipt["reason"])
+        self.assertEqual((final, effects), (old, []))
 
     def test_pm_admission_only_labels_a_head_with_a_clean_or_confirmed_plan(self):
         for scenario in ("disjoint", "overlap", "conflict", "reported_conflict", "probe_error", "unconfirmed"):

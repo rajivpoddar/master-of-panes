@@ -82,20 +82,21 @@ class Fixture:
         with open(os.path.join(self.origin, self.path), 'w') as fh:
             fh.write('\n'.join(lines) + '\n')
 
-    def helper(self, window=20):
+    def helper(self, window=20, expected_rc=0):
         r = subprocess.run([sys.executable, '-I', HELPER, '--repo', self.origin, '--base', self.base, '--pr', self.head,
                             '--main', self.main, '--window', str(window)], capture_output=True, text=True, timeout=60)
-        assert r.returncode == 0, r.stderr
+        assert r.returncode == expected_rc, r.stdout + r.stderr
         return r.stdout.strip()
 
-    def merge_only_dry_run(self, mergeable='MERGEABLE'):
-        """Run the real pm-admit-ci.sh --merge-only --dry-run; git -C <anything> goes to a clone of origin, gh is read-only."""
+    def merge_only(self, mergeable='MERGEABLE', *, dry_run=True):
+        """Use a fixture donor and real disposable Git storage; gh is read-only."""
         checkout = os.path.join(self.root, 'checkout')
         subprocess.check_call([REAL_GIT, 'clone', '-q', self.origin, checkout])
         bin_dir = os.path.join(self.root, 'bin')
         os.makedirs(bin_dir)
         stubs = {
-            'git': '#!/bin/bash\nif [ "$1" = -C ]; then shift 2; fi\nexec "$REAL_GIT" -C "$CHECKOUT" "$@"\n',
+            'git': ('#!/bin/bash\nif [ "$1" = -C ] && [ "$2" = /Users/rajiv/Downloads/projects/heydonna-app ]; '\n'
+                    'then shift 2; set -- -C "$CHECKOUT" "$@"; fi\nexec "$REAL_GIT" "$@"\n'),
             'sleep': '#!/bin/sh\nexit 0\n',
             'gh': ('#!/bin/bash\nprintf "%s\\n" "$*" >> "$CALLS"\n'
                    'case "$*" in\n'
@@ -116,7 +117,8 @@ class Fixture:
         open(self.calls, 'w').close()
         env = dict(os.environ, PATH='%s:%s' % (bin_dir, os.environ['PATH']), HOME=home, TMPDIR=self.root, REAL_GIT=REAL_GIT,
                    CHECKOUT=checkout, CALLS=self.calls, FX_HEAD=self.head, FX_MERGEABLE=mergeable, PM_ADMIT_RETRY_SLEEP='0')
-        r = subprocess.run(['bash', SCRIPT, '--merge-only', '123', '--dry-run'], env=env, capture_output=True, text=True, timeout=120)
+        cmd = ['bash', SCRIPT, '--merge-only', '123'] + (['--dry-run'] if dry_run else [])
+        r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=120)
         return r
 
 
@@ -149,7 +151,7 @@ class HelperDecisionTest(unittest.TestCase):
     def test_indeterminate_typescript_ownership_is_unknown(self):
         b = ['// filler %d' % i for i in range(100)]
         f = self.fx(edit(b, 10, '// PR'), edit(b, 31, '// main'), base=b)
-        self.assertEqual(f.helper(), 'unknown 0 ownership lib/editor.ts:21')
+        self.assertEqual(f.helper(expected_rc=3), 'unknown 0 ownership lib/editor.ts:21')
 
     def test_c_far_hunks_share_symbol_from_source_ranges(self):
         b = base_lines()
@@ -195,7 +197,7 @@ class HelperDecisionTest(unittest.TestCase):
     def test_unreadable_repo_fails_safe(self):
         r = subprocess.run([sys.executable, '-I', HELPER, '--repo', os.path.join(self.tmp, 'missing'), '--base', 'a' * 40,
                             '--pr', 'b' * 40, '--main', 'c' * 40], capture_output=True, text=True, timeout=60)
-        self.assertEqual(r.returncode, 0)
+        self.assertEqual(r.returncode, 3)
         self.assertEqual(r.stdout.strip(), 'unknown 0 none <unreadable>:?')
 
 
@@ -210,7 +212,7 @@ class MergeOnlyDecisionTest(unittest.TestCase):
 
     def run_case(self, pr, main, mergeable='MERGEABLE', *, base=None):
         f = Fixture(self.tmp, pr, main, base=base)
-        r = f.merge_only_dry_run(mergeable)
+        r = f.merge_only(mergeable)
         with open(f.calls) as fh:
             calls = fh.read()
         self.assertNotIn('update-branch', calls)
@@ -240,11 +242,15 @@ class MergeOnlyDecisionTest(unittest.TestCase):
         self.assertIn('MAIN_MERGE: dry-run would attempt update-branch head=%s reason=overlap files=1 main=%s (nothing was changed)'
                       % (f.head, f.main), out.splitlines())
 
-    def test_indeterminate_ownership_requires_integration(self):
-        b = ['// filler %d' % i for i in range(100)]
-        f, out = self.run_case(edit(b, 10, '// PR'), edit(b, 31, '// main'), base=b)
-        self.assertEqual(reason_line(out), 'MAIN_MERGE_REASON: decision=merge reason=ownership rule=62 head=%s main=%s '
-                         'files=0 shared=lib/editor.ts nearest=lib/editor.ts:21' % (f.head, f.main))
+    def test_indeterminate_ownership_refuses_before_update_branch(self):
+        b = ['import { x } from "./x";'] + [f'// filler {i}' for i in range(47)] + ['export const other = 1;']
+        f = Fixture(self.tmp, edit(b, 1, 'import { x } from "./y";'), edit(b, 49, 'export const other = 2;'), base=b)
+        r = f.merge_only(dry_run=False)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertEqual(reason_line(r.stdout), 'MAIN_MERGE_REASON: decision=refuse reason=ownership rule=62 head=%s main=%s '
+                         'files=0 shared=lib/editor.ts nearest=lib/editor.ts:48' % (f.head, f.main))
+        with open(f.calls) as fh:
+            self.assertNotIn('update-branch', fh.read())
 
     def test_d_github_conflict_merges(self):
         b = base_lines()

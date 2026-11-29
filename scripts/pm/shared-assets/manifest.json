@@ -495,7 +495,7 @@
       "dependency_status": "closed",
       "mode": 493,
       "ownership_class": "shared-ci-admission",
-      "sha256": "f1d33f95397e4780bd2f7de66a7135aaed5c172710562fdc6c3c36d8d26934d6",
+      "sha256": "27c02a194e85e53afb708b5a66641ab7b926a90d1230d0360795a351c1357f05",
       "source_path": "claude/scripts/ci/pm-admit-ci.sh"
     },
     {
@@ -504,7 +504,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-ci-admission",
-      "sha256": "b9fd5f0cd2dc6fb82f32a23980faff9450c7fe7123380a845d6dbe4c37b567ed",
+      "sha256": "23d63a70094147b29aed118efbe625fc023a966fb0bd3bae06c4623a68d95d77",
       "source_path": "claude/scripts/ci/pm-admit-hunk-overlap.py"
     },
     {
@@ -540,7 +540,7 @@
       "dependency_status": "closed",
       "mode": 493,
       "ownership_class": "shared-ci-admission",
-      "sha256": "4300151269b4751f265ad151c33270b0e3cce803bf13616516a476da732ab820",
+      "sha256": "92525e15a8f6da34580ed9f9429d8cdf3dd747478db91fa268d071b9abdbb5b8",
       "source_path": "claude/scripts/ci/tests/test-pm-admit-ci.sh"
     },
     {
@@ -567,7 +567,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-ci-admission",
-      "sha256": "48d1efb1e4e28f4a98374468c71bbbe6677b513c0ca88868d188211caf70eda9",
+      "sha256": "6634008ac7b07a80d95ace736b89d5a36609988c542e3b941efa288be0597836",
       "source_path": "claude/scripts/ci/tests/test_pm_admit_hunk_overlap.py"
     },
     {
@@ -2340,7 +2340,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-codex-skill",
-      "sha256": "1abafcaae48ab17454fe76169da65596f4f9972d94365aa707e631017189cb21",
+      "sha256": "9de37027beee2e6a49d4543436965bab299001e99ee78252e38d5dcb48835f0e",
       "source_path": "codex/skills/heydonna-cto-label-gated-ci/SKILL.md"
     },
     {
@@ -2349,7 +2349,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-codex-skill-executable",
-      "sha256": "b95a038d2f961a44022208b6115edf50f44407a462e052709f439e723aeaebea",
+      "sha256": "35d740728f88353ed36f8008652308dd9a5459b8417a31d313f4b930d17c02a6",
       "source_path": "codex/skills/heydonna-cto-label-gated-ci/scripts/admit.py"
     },
     {
@@ -2367,7 +2367,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-codex-skill",
-      "sha256": "e0001b80c95eaf6e29a573e166b0e0822e09b43bfa818a24fea45f9646fbb07e",
+      "sha256": "4b452dca50ad6d401263cd7a5e724183639c0b738a1ba8e4ebab212d78c2a22d",
       "source_path": "codex/skills/heydonna-cto-pr-merge/SKILL.md"
     },
     {

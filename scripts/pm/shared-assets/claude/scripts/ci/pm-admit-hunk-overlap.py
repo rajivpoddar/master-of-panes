@@ -22,9 +22,9 @@ stdout, ONE line: `<overlap|no_overlap|unknown> <n> <basis> <nearest>`
   basis   = hunk | symbol | ownership | none (hunk wins when both apply)
   nearest = comma list of `path:distance` for every shared file (`path:?` when the diff is unreadable), `@sym=a|b` on a symbol match,
             `-` when nothing is shared. Paths have whitespace and commas replaced with `_` (log field only).
-`unknown ... ownership` requires integration: diffs are readable but declaration ownership is indeterminate.
-`unknown ... none` cannot authorize integration or a skip: the diff evidence itself is unavailable.
-Exit 2 for usage errors.
+Exit 0 for a decision and 2 for usage errors. Exit 3 is a typed refusal:
+`unknown 0 ownership <nearest>` means declaration ownership is indeterminate;
+`unknown 0 none <nearest>` means the diff evidence is unavailable. Neither authorizes a write or a skip.
 """
 import argparse
 import ast
@@ -81,8 +81,12 @@ def typescript_parser():
         parser = source.parents[6] / 'node_modules/typescript/lib/typescript.js'
         if parser.is_file():
             return parser.resolve()
-    return (Path(pwd.getpwuid(os.getuid()).pw_dir) / '.local/share/master-of-panes/current'
-            / 'node_modules/typescript/lib/typescript.js').resolve()
+    root = Path(pwd.getpwuid(os.getuid()).pw_dir) / '.local/share/master-of-panes'
+    for parser in (root / 'current/node_modules/typescript/lib/typescript.js',
+                   root / 'tools/rule62/typescript.js'):
+        if parser.is_file():
+            return parser.resolve()
+    raise FileNotFoundError('MoP TypeScript parser is not installed')
 
 
 class Unreadable(Exception):
@@ -137,6 +141,7 @@ def source_ranges(repo, sha, path):
             return list(python_ranges(source))
         if path.lower().endswith(JS_EXT):
             env = {k: v for k, v in os.environ.items() if k not in ('NODE_OPTIONS', 'NODE_PATH')}
+            env['PATH'] = env.get('PATH', os.defpath) + ':/opt/homebrew/bin'
             parsed = subprocess.run(['node', '-e', TS_RANGES, str(typescript_parser()),
                                      Path(path).name.lower()], input=source.encode('utf-8'), env=env,
                                     cwd=Path(__file__).resolve().parent, capture_output=True, timeout=5)
@@ -266,8 +271,9 @@ def main(argv=None):
         rows = evaluate(args.repo, args.base, args.pr, args.main, args.window)
     except Unreadable:
         rows = [('<unreadable>', 'unknown', None, set())]
-    print(render(rows))
-    return 0
+    receipt = render(rows)
+    print(receipt)
+    return 3 if receipt.startswith('unknown ') else 0
 
 
 if __name__ == '__main__':

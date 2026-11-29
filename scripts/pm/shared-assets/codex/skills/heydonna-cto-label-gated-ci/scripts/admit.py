@@ -332,15 +332,17 @@ def main_integration_reason(pr, main, expected_base, checkout):
             raise Refusal(result.stderr.strip() or f"merge-tree exited {result.returncode}")
         if not re.fullmatch(r"[0-9a-f]{40}", result.stdout.strip()):
             raise Refusal("MAIN_PROBE_INCOMPLETE_MERGE")
-        receipt = command(sys.executable, "-I", str(rule62_overlap_helper()), "--repo", checkout,
-                          "--base", expected_base, "--pr", head, "--main", main, "--window", "20",
-                          cwd=checkout, timeout=25).strip()
-        if re.fullmatch(r"no_overlap 0 none \S+", receipt):
-            return None
-        if re.fullmatch(r"overlap [1-9][0-9]* (hunk|symbol) \S+", receipt):
-            return "overlap"
-        if re.fullmatch(r"unknown 0 ownership \S+", receipt):
-            return "ownership_unknown"
+        probe = subprocess.run([sys.executable, "-I", str(rule62_overlap_helper()), "--repo", checkout,
+                                "--base", expected_base, "--pr", head, "--main", main, "--window", "20"],
+                               cwd=checkout, timeout=25, capture_output=True, text=True)
+        receipt = probe.stdout.strip()
+        if probe.returncode == 3 and re.fullmatch(r"unknown 0 ownership \S+", receipt):
+            raise Refusal(f"RULE62_OWNERSHIP_UNKNOWN: {receipt}")
+        if probe.returncode == 0:
+            if re.fullmatch(r"no_overlap 0 none \S+", receipt):
+                return None
+            if re.fullmatch(r"overlap [1-9][0-9]* (hunk|symbol) \S+", receipt):
+                return "overlap"
         raise Refusal("RULE62_OVERLAP_UNVERIFIED")
     except (Refusal, OSError, subprocess.TimeoutExpired) as exc:
         raise Refusal(f"MAIN_MERGE_PROBE_FAILED: {exc}") from exc
@@ -380,7 +382,7 @@ def admit(number, head, apply=False, integrate_only=False, no_update=False, *,
             reason = main_integration_reason(pr, main, base, checkout)
             if reason == "conflict":
                 raise Refusal("CONFLICT_WITH_MAIN: route to PR owner")
-            if reason in ("overlap", "ownership_unknown"):
+            if reason == "overlap":
                 if no_update:
                     raise Refusal(f"MAIN_INTEGRATION_REQUIRED: --no-update; rule62_reason={reason}")
                 # An unresolved run still owns its head. A stale label alone
