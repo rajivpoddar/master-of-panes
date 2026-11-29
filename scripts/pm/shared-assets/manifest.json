@@ -1044,7 +1044,7 @@
       "dependency_status": "closed",
       "mode": 493,
       "ownership_class": "shared-claude-proxy-launcher",
-      "sha256": "160a9143731546ea6bd57cebddf939710b674a9079e380a9126f9a0323f08b96",
+      "sha256": "c9c91ff100848a2bb7d65e66e7776cb42e4f59871424178f216fe130824fb98c",
       "source_path": "claude/scripts/proxy-agent.sh"
     },
     {
@@ -1093,6 +1093,15 @@
       "source_path": "claude/scripts/proxy-lease-check.py"
     },
     {
+      "canonical_target": "/Users/rajiv/.claude/scripts/proxy-pm-burn.py",
+      "dependencies": [],
+      "dependency_status": "closed",
+      "mode": 420,
+      "ownership_class": "shared-claude-proxy-launcher",
+      "sha256": "8d4bfb4ce2f5c2dfd8d1e5f315ff1aa5b8f177e10eb3ac294162a0e638912871",
+      "source_path": "claude/scripts/proxy-pm-burn.py"
+    },
+    {
       "canonical_target": "/Users/rajiv/.claude/scripts/proxy-preempt.py",
       "dependencies": [],
       "dependency_status": "closed",
@@ -1116,7 +1125,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-proxy-launcher",
-      "sha256": "745d278ffd6fe257494be217ac659b18cfdb45c7451fd0ad5f96fb5496f130c7",
+      "sha256": "73b66a0496f58fa0a7d3e1517547b44f0898fb926bb208d4426fed229b1a9dbe",
       "source_path": "claude/scripts/proxy-run-state.py"
     },
     {

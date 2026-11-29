@@ -145,14 +145,65 @@ def test_pin_with_room_and_no_cooldown_is_not_queued(launch, tmp_path):
     assert 'PIN_QUEUE' not in run.stderr and 'cooldown until' not in run.stderr and 'POOL_FALLTHROUGH' not in run.stderr
 
 
-def test_all_full_offers_pm_without_queuing(launch, tmp_path):
-    # `auto` (the tier walk) still offers an in-process slot; an exact pin never does (it would run a different model).
-    run = launch('auto', pm_live=0)
-    assert run.returncode == 75, run.stderr
-    assert 'IN_PROCESS_AVAILABLE live=0 cap=1' in run.stderr
-    assert 'agent_launch_queued' not in (tmp_path / 'ledger.jsonl').read_text()
-    assert 'proxy_relaunch' not in (tmp_path / 'ledger.jsonl').read_text()
-    assert not (tmp_path / 'dm.log').exists()
+def _burn_helper(tmp_path, line):
+    helper = tmp_path / 'burn-helper.py'
+    helper.write_text(f'print({line!r})\n')
+    return dict(PROXY_PM_BURN_HELPER=str(helper))
+
+
+def _no_queue_row(tmp_path):
+    ledger = tmp_path / 'ledger.jsonl'
+    text = ledger.read_text() if ledger.exists() else ''
+    return 'agent_launch_queued' not in text and 'proxy_relaunch' not in text and not (tmp_path / 'dm.log').exists()
+
+
+# Rajiv D0AMF0XE6TS thread 1795929741.230159, ts 1795930538.777379 ("ok. also check burn rate before returning"): a short housekeeping launch that would
+# queue returns rc 73 (IN_PROCESS_AVAILABLE, no queue row) only while a PM slot is free AND the live PM burn is at or below its ceiling.
+@pytest.mark.parametrize('typ,brief', (('growth', None), ('pm-triage-agent', None), ('cleanup-pr-runner', None),
+                                       ('claude', 'MODE: hourly heartbeat\nPost the hourly report.\n'),
+                                       ('claude', '\nMODE: pm-escalation-ladder\nDecide.\n')))
+def test_housekeeping_with_room_and_burn_ok_returns_in_process_without_queuing(launch, tmp_path, typ, brief):
+    run = launch('auto', pm_live=0, typ=typ, brief_text=brief, **_burn_helper(tmp_path, 'status=ok burn=0.31 ceiling=0.59'))
+    assert run.returncode == 73, run.stderr
+    assert f'IN_PROCESS_AVAILABLE type={typ} cap=1 live=0 burn=0.31 ceiling=0.59' in run.stdout
+    assert 'QUEUED_AWAITING_OVERRIDE' not in run.stderr
+    assert _no_queue_row(tmp_path)
+
+
+@pytest.mark.parametrize('helper_line,reason', (('status=over burn=1.02 ceiling=0.59', 'burn'), ('status=unreadable reason=burn_or_ceiling_missing', 'unreadable'),
+                                                ('', 'unreadable')))
+def test_housekeeping_over_burn_or_unreadable_still_queues(launch, tmp_path, helper_line, reason):
+    run = launch('auto', pm_live=0, typ='growth', **_burn_helper(tmp_path, helper_line))
+    assert run.returncode == 74, run.stderr
+    assert f'IN_PROCESS_REFUSED reason={reason}' in run.stderr
+    assert 'IN_PROCESS_AVAILABLE' not in run.stdout + run.stderr.replace('IN_PROCESS_REFUSED', '')
+    assert 'QUEUED_AWAITING_OVERRIDE' in run.stderr
+
+
+def test_housekeeping_with_no_free_pm_slot_queues_without_reading_burn(launch, tmp_path):
+    run = launch('auto', pm_live=1, typ='growth', **_burn_helper(tmp_path, 'status=ok burn=0.10 ceiling=0.59'))
+    assert run.returncode == 74, run.stderr
+    assert 'IN_PROCESS_AVAILABLE' not in run.stdout + run.stderr and 'IN_PROCESS_REFUSED' not in run.stderr
+
+
+@pytest.mark.parametrize('typ', ['hd-builder', 'hd-planner', 'pm-admission-reviewer', 'hd-investigator'])
+def test_builders_planners_and_reviewers_queue_even_with_room_and_burn_ok(launch, tmp_path, typ):
+    run = launch('auto', pm_live=0, typ=typ, **_burn_helper(tmp_path, 'status=ok burn=0.10 ceiling=0.59'))
+    assert run.returncode == 74, run.stderr
+    assert 'IN_PROCESS_AVAILABLE' not in run.stdout + run.stderr
+    assert 'QUEUED_AWAITING_OVERRIDE' in run.stderr
+
+
+def test_claude_brief_that_is_not_housekeeping_queues(launch, tmp_path):
+    run = launch('auto', pm_live=0, typ='claude', brief_text='MODE: implement\nBuild the thing.\n', **_burn_helper(tmp_path, 'status=ok burn=0.10 ceiling=0.59'))
+    assert run.returncode == 74, run.stderr
+    assert 'IN_PROCESS_AVAILABLE' not in run.stdout + run.stderr
+
+
+def test_cleanup_pr_runner_brief_that_deletes_files_stays_proxy_only(launch, tmp_path):
+    run = launch('auto', pm_live=0, typ='cleanup-pr-runner', brief_text='MODE: cleanup\nPrune worktrees.\n', **_burn_helper(tmp_path, 'status=ok burn=0.10 ceiling=0.59'))
+    assert run.returncode == 74, run.stderr
+    assert 'IN_PROCESS_AVAILABLE' not in run.stdout + run.stderr
 
 
 def test_all_full_queues_exact_launch_and_dedupes_dm(launch, tmp_path):

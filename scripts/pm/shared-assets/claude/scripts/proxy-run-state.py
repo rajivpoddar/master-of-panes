@@ -450,14 +450,15 @@ def main():
         return
     if a.cmd == 'abandon':
         # Launcher exit before the child started. rc 75 = refusal (pool cap, burn gate, no usable model): queue a CAPACITY_WAIT relaunch row.
+        # rc 73 = IN_PROCESS_AVAILABLE (short housekeeping, PM burn at or below ceiling): no queue row; PM launches the brief in-process.
         data = read_json(base / 'manifest.json')
         spec = read_json(base / 'active' / 'launch.json')
         owned = data.get('token') == a.token
         if owned or spec:
             now = now_iso()
             queued = a.rc == '74'
-            in_process = a.rc == '75' and a.in_process == '1'
-            refused = a.rc in ('74', '75')
+            in_process = a.rc in ('73', '75') and a.in_process == '1'  # rc 73 = IN_PROCESS_AVAILABLE (no queue row); rc 75 kept for older launchers
+            refused = a.rc in ('73', '74', '75')
             if not owned:
                 data = {'name': a.name, 'type': spec.get('type', ''), 'role': spec.get('type', ''), 'brief': spec.get('brief', ''),
                         'token': a.token, 'queued_at': spec.get('queued_at', now)}

@@ -2622,20 +2622,33 @@ proxy_agent_select() {
   proxy_agent_pick_tier TOP nested || true; OPUS_MODEL="$PICK_MODEL"
 }
 
-# Rajiv D0AMF0XE6TS ts 1795748164.173209: after exhausting the eligible tier, offer PM capacity or queue an override request.
+# Short PM housekeeping that may run in-process (Rajiv D0AMF0XE6TS thread 1795929741.230159, ts 1795930538.777379: "ok. also check burn rate before
+# returning"): the growth / cleanup-pr-runner / triage agents, plus `claude` briefs whose FIRST line is a morning-brief, growth, heartbeat, hourly,
+# digest or escalation-ladder MODE. Builders, QA, 12b, planners, investigators and P0 lanes are never housekeeping, so they never get the offer.
+proxy_agent_inprocess_housekeeping() {
+  case "$TYPE" in growth|cleanup-pr-runner|pm-triage-agent|pm-backlog-promoter) return 0;; esac
+  [[ "$TYPE" == claude && -r "$ROLE_BRIEF" ]] || return 1
+  local first
+  first="$(grep -m1 -v '^[[:space:]]*$' "$ROLE_BRIEF" 2>/dev/null || true)"
+  [[ "$first" =~ ^[[:space:]]*MODE:[[:space:]]*(morning-brief|growth|heartbeat|hourly|digest|pm-escalation-ladder|ladder)([^[:alnum:]_-]|$) ]]
+}
+
+# Rajiv D0AMF0XE6TS ts 1795748164.173209: after exhausting the eligible tier, queue an override request. A short housekeeping brief is first offered to
+# the PM pane in-process (rc 73, NO queue row) when a PM slot is free AND the PM-pane Claude burn is live-checked at or below its ceiling.
 proxy_agent_no_capacity() {
   local name="${PROXY_AGENT_NAME:-proxy-$TYPE-$$}" cap="${PM_SUBAGENT_CAP:-0}" live="" arg rc=0
   [[ "$cap" =~ ^[0-9]+$ ]] || cap=0
   local -a args=()
-  # QA, deletion/cleanup and resume must not move to an in-process session.
+  # QA, deletion/cleanup and resume must not move to an in-process session. cleanup-pr-runner (a housekeeping type that finalizes merged PRs)
+  # is the one cleanup-named type allowed; the brief guard below still refuses any brief that deletes or prunes files.
   local proxy_only=0
-  case "$TYPE" in hd-proof-qa|*cleanup*|*delet*|*prun*|*retention*) proxy_only=1;; esac
+  case "$TYPE" in cleanup-pr-runner) ;; hd-proof-qa|*cleanup*|*delet*|*prun*|*retention*) proxy_only=1;; esac
   # A pinned model is never handed to an in-process session (that would run a different model than the one pinned).
   if [[ -n "$RESUME_NAME" ]] || [[ "${PA_PIN_EXACT:-0}" == 1 ]] || [[ "${PROXY_AGENT_PIN_STRICT:-0}" == 1 && "$MODEL_EXPLICIT" == 1 ]]; then proxy_only=1; fi
   if [[ -r "$ROLE_BRIEF" ]] && grep -qiE '(^[[:space:]]*MODE:[[:space:]]*(cleanup|deletion|prune|retention)\b|(delete|trash|prune|clean up) (files|directories|worktrees|scratch|caches|artifacts))' "$ROLE_BRIEF"; then
     proxy_only=1
   fi
-  if [[ "$proxy_only" == 0 && "$cap" -gt 0 ]]; then
+  if [[ "$proxy_only" == 0 && "$cap" -gt 0 ]] && proxy_agent_inprocess_housekeeping; then
     live="$(python3 -I - "$HOME/.claude/state/pm-subagents.json" <<'PYCOUNT'
 import json, pathlib, sys
 try:
@@ -2650,9 +2663,20 @@ print(sum(1 for a in state["agents"] if isinstance(a, dict) and a.get("status") 
 PYCOUNT
 )" || live=""
     if [[ "$live" =~ ^[0-9]+$ && "$live" -lt "$cap" ]]; then
-      PA_IN_PROCESS_OFFERED=1
-      printf 'proxy-agent: IN_PROCESS_AVAILABLE live=%s cap=%s -> launch this brief in-process via the Agent tool (Skill launch-agent step 4)\n' "$live" "$cap" >&2
-      return 75
+      # Live burn check, never cached: the same keychain usage source proxy-burn-dial.py reads. Only status=ok returns the offer; over or
+      # unreadable queues exactly as before (the helper always exits 0, so an absent or crashing helper reads as unreadable).
+      local burn_line burn_status burn_val ceil_val
+      burn_line="$(python3 -I "${PROXY_PM_BURN_HELPER:-$(dirname "$0")/proxy-pm-burn.py}" 2>/dev/null | head -1)" || burn_line=""
+      burn_status="$(sed -n 's/.*status=\([a-z]*\).*/\1/p' <<<"$burn_line")"
+      burn_val="$(sed -n 's/.*burn=\([0-9.]*\).*/\1/p' <<<"$burn_line")"
+      ceil_val="$(sed -n 's/.*ceiling=\([0-9.]*\).*/\1/p' <<<"$burn_line")"
+      if [[ "$burn_status" == ok && -n "$burn_val" && -n "$ceil_val" ]]; then
+        PA_IN_PROCESS_OFFERED=1
+        printf 'IN_PROCESS_AVAILABLE type=%s cap=%s live=%s burn=%s ceiling=%s\n' "$TYPE" "$cap" "$live" "$burn_val" "$ceil_val"
+        printf 'proxy-agent: IN_PROCESS_AVAILABLE type=%s cap=%s live=%s burn=%s ceiling=%s -> launch this brief in-process via the Agent tool (Skill launch-agent step 4); no queue row created\n' "$TYPE" "$cap" "$live" "$burn_val" "$ceil_val" >&2
+        return 73
+      fi
+      printf 'proxy-agent: IN_PROCESS_REFUSED reason=%s burn=%s ceiling=%s; queueing\n' "$([[ "$burn_status" == over ]] && echo burn || echo unreadable)" "${burn_val:-na}" "${ceil_val:-na}" >&2
     fi
   fi
   for arg in ${PA_ORIG_ARGV[@]+"${PA_ORIG_ARGV[@]}"}; do args+=("--orig-arg=$arg"); done
