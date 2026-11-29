@@ -180,6 +180,54 @@ def test_housekeeping_over_burn_or_unreadable_still_queues(launch, tmp_path, hel
     assert 'QUEUED_AWAITING_OVERRIDE' in run.stderr
 
 
+# CTO REVISE C0ALZJHGE49 thread 1795922902.074579, ts 1795931186.348889: the REAL proxy-pm-burn.py runs here (no PROXY_PM_BURN_HELPER stub) against a fake
+# dial module and a fake snapshotter. status=ok needs refresh rc 0 AND a PM weekly sample stamped by that refresh or later; P0 is never offered rc 73.
+def _live_burn(tmp_path, *, refresh_rc, sample_age):
+    dial = tmp_path / 'fake-dial.py'
+    dial.write_text(f'''import time
+class _Mod:
+    LOG = "unused"
+def load_shared():
+    return _Mod()
+def pm_snapshot(mod, now):
+    return {{"burn": 0.20, "budget": 0.59, "ts": time.time() - {sample_age!r}, "decision": "below"}}
+def pm_burn_untrusted(pm):
+    return False
+''')
+    snap = tmp_path / 'fake-snapshotter.py'
+    snap.write_text(f'import sys\nsys.exit({refresh_rc!r})\n')
+    return dict(PROXY_BURN_DIAL=str(dial), PM_BURN_SNAPSHOTTER=str(snap))
+
+
+@pytest.mark.parametrize('refresh_rc,sample_age,why', ((1, 3600, 'failed refresh, older low-burn sample'),
+                                                       (0, 3600, 'empty refresh (rc 0, no new row), older low-burn sample')))
+def test_housekeeping_with_unfresh_burn_sample_queues(launch, tmp_path, refresh_rc, sample_age, why):
+    brief = 'MODE: hourly heartbeat\nPost the hourly report.\n'
+    run = launch('auto', pm_live=0, typ='claude', brief_text=brief, **_live_burn(tmp_path, refresh_rc=refresh_rc, sample_age=sample_age))
+    assert run.returncode == 74, f'{why}: {run.stderr}'
+    assert 'IN_PROCESS_REFUSED reason=unreadable' in run.stderr
+    assert 'IN_PROCESS_AVAILABLE' not in run.stdout + run.stderr.replace('IN_PROCESS_REFUSED', '')
+    assert 'QUEUED_AWAITING_OVERRIDE' in run.stderr
+
+
+def test_housekeeping_with_fresh_sample_below_ceiling_exits_73_without_a_queue_row(launch, tmp_path):
+    brief = 'MODE: hourly heartbeat\nPost the hourly report.\n'
+    run = launch('auto', pm_live=0, typ='claude', brief_text=brief, **_live_burn(tmp_path, refresh_rc=0, sample_age=0))
+    assert run.returncode == 73, run.stderr
+    assert 'IN_PROCESS_AVAILABLE type=claude cap=1 live=0 burn=0.20 ceiling=0.59' in run.stdout
+    assert 'QUEUED_AWAITING_OVERRIDE' not in run.stderr
+    assert _no_queue_row(tmp_path)
+
+
+def test_same_housekeeping_brief_tagged_p0_queues_and_is_never_offered(launch, tmp_path):
+    brief = 'MODE: hourly heartbeat\nPost the hourly report.\n'
+    run = launch('auto', pm_live=0, typ='claude', brief_text=brief, PROXY_AGENT_CAP_OVERRIDE='P0:15001',
+                 **_live_burn(tmp_path, refresh_rc=0, sample_age=0))
+    assert run.returncode == 74, run.stderr
+    assert 'IN_PROCESS_AVAILABLE' not in run.stdout + run.stderr and 'IN_PROCESS_REFUSED' not in run.stderr
+    assert 'QUEUED_AWAITING_OVERRIDE' in run.stderr
+
+
 def test_housekeeping_with_no_free_pm_slot_queues_without_reading_burn(launch, tmp_path):
     run = launch('auto', pm_live=1, typ='growth', **_burn_helper(tmp_path, 'status=ok burn=0.10 ceiling=0.59'))
     assert run.returncode == 74, run.stderr

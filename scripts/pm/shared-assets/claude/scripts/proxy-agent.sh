@@ -2648,7 +2648,8 @@ proxy_agent_no_capacity() {
   if [[ -r "$ROLE_BRIEF" ]] && grep -qiE '(^[[:space:]]*MODE:[[:space:]]*(cleanup|deletion|prune|retention)\b|(delete|trash|prune|clean up) (files|directories|worktrees|scratch|caches|artifacts))' "$ROLE_BRIEF"; then
     proxy_only=1
   fi
-  if [[ "$proxy_only" == 0 && "$cap" -gt 0 ]] && proxy_agent_inprocess_housekeeping; then
+  # A P0 identity (PA_P0_REF) is never offered in-process: P0 keeps the existing queue/preempt path (CTO C0ALZJHGE49 thread 1795922902.074579, ts 1795931186.348889).
+  if [[ "$proxy_only" == 0 && "$cap" -gt 0 && -z "${PA_P0_REF:-}" ]] && proxy_agent_inprocess_housekeeping; then
     live="$(python3 -I - "$HOME/.claude/state/pm-subagents.json" <<'PYCOUNT'
 import json, pathlib, sys
 try:
