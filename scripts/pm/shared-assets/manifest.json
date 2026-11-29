@@ -15,7 +15,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-review-agents",
-      "sha256": "b504715896d3e84297aa0d5f8adc17c1015d1edcc7da05743d21efb2f41b61dc",
+      "sha256": "6b327cf6c93307e81d4cae9baf2f818c19a9924e739e4d996e4bb11d5eadcfa9",
       "source_path": "claude/agents/codex-code-reviewer.md"
     },
     {
@@ -24,7 +24,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-review-agents",
-      "sha256": "ddbade5e7cb65e5297250d0d58b5dd0e99eedf009e7e75386af87987b545c7c3",
+      "sha256": "4e300862d5a175c16a4ff897b7ed4c0ae25c1898affe9498ff2d45cef2494b6e",
       "source_path": "claude/agents/codex-plan-reviewer.md"
     },
     {
@@ -375,7 +375,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-pm-review-agents",
-      "sha256": "e1447a4f1c129b19ec804b94401efd63b7b10d6b8197dbd3b35ceb25e5fe7a9d",
+      "sha256": "6da139a2ec9d2b73638e217bba53a642be3942d90161fcdf720f246a91b4be08",
       "source_path": "claude/project-agents/pm-plan-reviewer.md"
     },
     {
@@ -1487,7 +1487,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-codex-app-review-prompts",
-      "sha256": "9200b02fa6833d5cc52586b135ed6de7bd58c6a70fc349a6d30d905f6b5eb142",
+      "sha256": "aacd11da9fc2808cc8904428f01ccd9c553a98d43a25d35e29884dd53b5eeecf",
       "source_path": "claude/skills/codex-app-code-review/templates/prompt-rework.txt"
     },
     {
@@ -1496,7 +1496,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-codex-app-review-prompts",
-      "sha256": "209a49c28731cb92fddf41957f51b522ea6a9a4948acdcfdef647acd90ee04fc",
+      "sha256": "e5221a98a9060c85ba6a29ef5f7e0ec5b1cd6fda8d410caf8009ea1806199de2",
       "source_path": "claude/skills/codex-app-code-review/templates/prompt.txt"
     },
     {
@@ -1505,7 +1505,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-codex-app-review-prompts",
-      "sha256": "560656bc7775c503619293c5e26a115cb6ca753e9c227ef790df6048ec7d54de",
+      "sha256": "1eed49a3defe0d6084678b242c4fc71d3d6746c5d5f67b7ad69edf35db158f66",
       "source_path": "claude/skills/codex-app-plan-review/templates/prompt-rework.txt"
     },
     {
@@ -1514,7 +1514,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-codex-app-review-prompts",
-      "sha256": "a200147778e48550bdc32fde84264b0c9cbcc2d35526850d30baed0f4a5ae680",
+      "sha256": "e4ba19abb735d592127887e4cc96c56845bb4935495dac12f4c5a1288ab033eb",
       "source_path": "claude/skills/codex-app-plan-review/templates/prompt.txt"
     },
     {

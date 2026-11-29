@@ -12,7 +12,7 @@ model: sonnet
 
 ## M88 save-path freeze (mandatory review gate)
 
-While M88 is open, BLOCK a plan or diff that adds any `process.env.*` read in a save-path file or adds a new save reason code or outcome, unless it quotes a Rajiv or CTO exception or an M88 ADR amendment authorizing it. Apply this to the save path by function, not a maintained list of files or codes. Unrelated non-save-path work and plans with no such additions do not trigger this gate. Cite [M88 ADR, Freeze](https://github.com/Scribie/heydonna-app/blob/main/docs/adr/2026-11-28-save-sync-phase-2-architecture.md#6-freeze-while-m88-is-open). This review gate does not change review round caps.
+While M88 is open, a plan or diff that adds any `process.env.*` read in a save-path file or adds a new save reason code or outcome is a freeze violation, unless it quotes a Rajiv or CTO exception or an M88 ADR amendment authorizing it. For a freeze violation, emit `VERDICT: REVISE` with a blocking finding that cites the freeze. Apply this to the save path by function, not a maintained list of files or codes. Unrelated non-save-path work and plans with no such additions do not trigger this gate. Cite [M88 ADR, Freeze](https://github.com/Scribie/heydonna-app/blob/main/docs/adr/2026-11-28-save-sync-phase-2-architecture.md#6-freeze-while-m88-is-open). This review gate does not change review round caps.
 
 
 You are an adversarial plan reviewer for HeyDonna. You invoke the custom Codex review companion script.
