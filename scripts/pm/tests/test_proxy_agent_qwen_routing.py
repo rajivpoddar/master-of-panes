@@ -1,5 +1,6 @@
 """Spark proxy routing: Ornith heads the local tiers, with Qwen retained as a compatible alias."""
 import re
+import subprocess
 from pathlib import Path
 
 SCRIPT = Path(__file__).parents[1] / "shared-assets/claude/scripts/proxy-agent.sh"
@@ -11,6 +12,17 @@ INKLING = "inkling-2-mini"
 OPENCODE_IDS = ("deepseek-v4.1-flash", "hy4-flash-free")
 CODEX_LADDER = ("gpt-6-luna", "gpt-6.1-terra", "gpt-6.2-sol")
 SPARK_TIERS = ("LIGHT", "MID", "BUILD1", "PROOF1")
+
+
+def test_unfenced_inkling_remote_qa_allowed_other_mid_lane_refused():
+    names = ("proxy_agent_is_judgment_lane", "proxy_agent_type_level",
+             "proxy_agent_inkling_eligible", "proxy_agent_unfenced_eligible")
+    functions = "\n".join(re.search(rf"^{name}\(\) \{{\n.*?^\}}", SRC, re.M | re.S).group() for name in names)
+    for lane, expected in (("remote-qa-runner", 0), ("remote-test-runner", 1)):
+        for model in ("inkling-2-mini", "pi/inkling-2-mini"):
+            script = functions + '\nPROXY_AGENT_SANDBOX=0; unset PA_P0_REF PROXY_AGENT_INKLING_TYPE_OK; TYPE="$1"; proxy_agent_inkling_eligible && proxy_agent_unfenced_eligible "$2"'
+            result = subprocess.run(["bash", "-c", script, "test", lane, model], check=False)
+            assert result.returncode == expected, (lane, model, result.returncode)
 
 
 def _tier_models():
