@@ -11,11 +11,12 @@ tagged `other` (no `data-loss/security`, `behavior-regression` or `product` find
 round, in either stage; its reservation token is released too. Only the verdict's findings section is read (a
 heading line naming "findings" up to the next heading); proof bullets elsewhere in the comment never matter. Every
 finding in that section needs an explicit class tag: an untagged finding, a missing section or any other tag keeps
-the round. A posted REVISE cannot be edited, so `disposition` renders (and with `--post` publishes) the same-head
-PASS in the S153 disposition format, but ONLY for the latest verdict of the stage, when it is trusted (author
-OWNER/MEMBER/COLLABORATOR), all-`other`, bound to the PR's live full head and has none yet. An older verdict, an
-older head, or a verdict superseded by any newer one (blocker, PASS, another REVISE) never posts; unreadable GitHub
-state posts nothing.
+the round. A posted REVISE cannot be edited, so `disposition` RENDERS (never posts; `--post` is permanently refused,
+CTO REVISE on 4065b11a, C0ALZJHGE49 thread 1795930587.095219) a candidate same-head PASS in the S153 disposition
+format, but ONLY for the latest verdict of the stage, when it is trusted (author OWNER/MEMBER/COLLABORATOR),
+all-`other`, bound to the FULL 40-hex head sha (a prefix is rejected) that is the PR's live head, and has none yet.
+An older verdict, an older head, or a verdict superseded by any newer one (blocker, PASS, another REVISE) renders
+nothing; unreadable GitHub state renders nothing. PM publishes the candidate through the existing review path.
 """
 import json
 import os
@@ -28,6 +29,7 @@ import uuid
 
 STAGES = {"pm-admission-reviewer": "12b", "hd-proof-qa": "qa"}
 SHA = r"[0-9a-fA-F]{7,40}"
+FULL_SHA = r"[0-9a-fA-F]{40}"  # a disposition binds the full head sha, never a prefix
 PM = re.compile(rf"^#{{0,6}} ?PM 12b( delta)?: (PASS|REVISE|BLOCK|FAIL) at {SHA}(?=$|[\s.,;)])")
 PM_RECEIPT_FIELD = re.compile(r"^(?:PR|HEAD_SHA|VERDICT|REVIEWER|TIMESTAMP):")
 QA = re.compile(
@@ -143,7 +145,7 @@ def disposition_body(stage, comment_id, first):
 
     Line two deliberately does not start with S153_REVISE: this waiver is zero rounds, not an attested round two.
     """
-    sha = re.search(rf"\b(?:at |head=)({SHA})\b", first)
+    sha = re.search(rf"\b(?:at |head=)({FULL_SHA})\b", first)
     if not sha:
         return None
     label = "12b" if stage == "12b" else "QA"
@@ -170,18 +172,18 @@ def latest_verdict(stage, pages):
 
 
 def pending_dispositions(stage, pages, live_head):
-    """The disposition to publish: only for the LATEST verdict, only when it is trusted, all-`other`, bound to the PR's
-    live full head and has no disposition yet. An older verdict, an older head, or a verdict superseded by any newer
-    verdict (a blocker, a PASS, another REVISE) never posts.
+    """The candidate disposition to render: only for the LATEST verdict, only when it is trusted, all-`other`, bound to
+    the full 40-hex sha of the PR's live head and has no disposition yet. An older verdict, an older head, a prefix
+    sha, or a verdict superseded by any newer verdict (a blocker, a PASS, another REVISE) renders nothing.
     """
     read_receipts(stage, pages)  # validates the record shape
     latest = latest_verdict(stage, pages)
     if latest is None or not re.fullmatch(r"[0-9a-fA-F]{40}", live_head or ""):
         return []
     comment, lines = latest
-    sha = re.search(rf"\b(?:at |head=)({SHA})\b", lines[0])
+    sha = re.search(rf"\b(?:at |head=)({FULL_SHA})\b", lines[0])
     if (comment.get("author_association") not in TRUSTED_ASSOCIATIONS or not findings_all_other(lines)
-            or not sha or len(sha.group(1)) < 7 or not live_head.lower().startswith(sha.group(1).lower())):
+            or not sha or sha.group(1).lower() != live_head.lower()):
         return []
     done = {m for page in pages for c in page for m in re.findall(r"^S153_WAIVED_COMMENT: (\d+)$", c["body"], re.M)
             if "(S153 disposition)" in (c["body"].splitlines() or [""])[0]}
@@ -293,24 +295,23 @@ def live_head(pr):
 
 
 def disposition(stage, pr, post):
+    """Render-only. `--post` never publishes: PM publishes a rendered candidate through the existing review path."""
+    if post:
+        print(f"proxy-agent: DISPOSITION_POST_REFUSED stage={stage} pr={pr}; disposition only renders a candidate, "
+              "PM publishes it through the existing review path; nothing was posted", file=sys.stderr)
+        return 76
     try:
         pages = _gh_json(f"repos/Scribie/heydonna-app/issues/{pr}/comments?per_page=100", "--paginate", "--slurp")
         head = live_head(pr)
         bodies = pending_dispositions(stage, pages, head)
-        if post and bodies and live_head(pr) != head:
-            bodies = []  # the head moved while deciding: the verdict no longer binds the live head
     except (OSError, ValueError, subprocess.SubprocessError):
-        print(f"proxy-agent: DISPOSITION_UNKNOWN stage={stage} pr={pr} reason=github_state_unavailable; nothing posted",
+        print(f"proxy-agent: DISPOSITION_UNKNOWN stage={stage} pr={pr} reason=github_state_unavailable; nothing rendered",
               file=sys.stderr)
         return 76
     for body in bodies:
-        if post:
-            subprocess.run(["gh", "api", "--hostname", "github.com", "-X", "POST",
-                            f"repos/Scribie/heydonna-app/issues/{pr}/comments", "-f", f"body={body}"],
-                           check=True, capture_output=True, timeout=30)
         print(body + "\n")
-    print(f"proxy-agent: S153_DISPOSITIONS stage={stage} pr={pr} head={head[:8]} pending={len(bodies)} "
-          f"posted={len(bodies) if post else 0}", file=sys.stderr)
+    print(f"proxy-agent: S153_DISPOSITIONS stage={stage} pr={pr} head={head} pending={len(bodies)} posted=0",
+          file=sys.stderr)
     return 0
 
 

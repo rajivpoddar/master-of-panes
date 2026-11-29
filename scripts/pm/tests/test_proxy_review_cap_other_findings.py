@@ -153,12 +153,30 @@ class OtherFindingTests(unittest.TestCase):
         counted = self.run_helper("check", agent="hd-proof-qa")
         self.assertIn("revise_rounds=0 receipts=0", counted.stderr)
 
-    def test_disposition_posts_for_the_latest_all_other_verdict_at_the_live_head(self):
+    def test_disposition_post_is_permanently_refused(self):
         self.post(QA_15265)
-        posted = self.run_helper("disposition", agent="hd-proof-qa", flags=("--post",))
-        self.assertEqual(posted.returncode, 0, posted.stderr)
-        self.assertIn("pending=1 posted=1", posted.stderr)
-        self.assertEqual(self.posts(), 1)
+        refused = self.run_helper("disposition", agent="hd-proof-qa", flags=("--post",))
+        self.assertEqual(refused.returncode, 76, refused.stderr)
+        self.assertIn("DISPOSITION_POST_REFUSED", refused.stderr)
+        self.assertEqual(refused.stdout.strip(), "")
+        self.assertEqual(self.posts(), 0)
+
+    def test_disposition_renders_the_latest_all_other_verdict_at_the_live_full_head(self):
+        self.post(QA_15265)
+        shown = self.run_helper("disposition", agent="hd-proof-qa")
+        self.assertEqual(shown.returncode, 0, shown.stderr)
+        self.assertIn(f"PM QA: PASS at {SHA40} (S153 disposition)", shown.stdout)
+        self.assertIn(f"head={SHA40} pending=1 posted=0", shown.stderr)
+        self.assertEqual(self.posts(), 0)
+
+    def test_disposition_rejects_a_prefix_sha(self):
+        short = QA_15265.replace(f"REVISE at {SHA40}", f"REVISE at {SHA40[:7]}", 1)
+        self.post(short)  # the live head still starts with that prefix
+        shown = self.run_helper("disposition", agent="hd-proof-qa")
+        self.assertIn("pending=0", shown.stderr)
+        self.assertEqual(shown.stdout.strip(), "")
+        self.post(QA_15265.replace(f"REVISE at {SHA40}", f"REVISE at {SHA40[:39]}", 1))
+        self.assertIn("pending=0", self.run_helper("disposition", agent="hd-proof-qa").stderr)
 
     def test_disposition_only_waives_the_newest_of_two_all_other_verdicts(self):
         self.post(QA_15265, QA_15265.replace("the P4", "the P4 case,"))
@@ -169,18 +187,18 @@ class OtherFindingTests(unittest.TestCase):
     def test_disposition_never_posts_for_a_stale_head_verdict(self):
         self.post(QA_15265)
         self.set_head("1" * 40)
-        stale = self.run_helper("disposition", agent="hd-proof-qa", flags=("--post",))
+        stale = self.run_helper("disposition", agent="hd-proof-qa")
         self.assertEqual(stale.returncode, 0, stale.stderr)
         self.assertIn("pending=0 posted=0", stale.stderr)
-        self.assertEqual(self.posts(), 0)
+        self.assertEqual(stale.stdout.strip(), "")
 
     def test_disposition_never_posts_when_a_newer_blocker_sits_at_the_same_head(self):
         blocker = (f"hd-proof-qa: REVISE at {SHA40}\n\n**Findings:**\n"
                    "1. [product] one-click recovery needs two clicks")
         self.post(QA_15265, blocker)
-        superseded = self.run_helper("disposition", agent="hd-proof-qa", flags=("--post",))
+        superseded = self.run_helper("disposition", agent="hd-proof-qa")
         self.assertIn("pending=0 posted=0", superseded.stderr)
-        self.assertEqual(self.posts(), 0)
+        self.assertEqual(superseded.stdout.strip(), "")
         # A newer PASS also supersedes the all-other REVISE.
         self.post(QA_15265, f"hd-proof-qa: PASS at {SHA40}")
         self.assertIn("pending=0", self.run_helper("disposition", agent="hd-proof-qa").stderr)
@@ -190,10 +208,10 @@ class OtherFindingTests(unittest.TestCase):
         self.assertIn("pending=0", self.run_helper("disposition", agent="hd-proof-qa").stderr)
         self.post(QA_15265)
         self.head.write_text("not json")
-        unknown = self.run_helper("disposition", agent="hd-proof-qa", flags=("--post",))
+        unknown = self.run_helper("disposition", agent="hd-proof-qa")
         self.assertEqual(unknown.returncode, 76, unknown.stderr)
         self.assertIn("DISPOSITION_UNKNOWN", unknown.stderr)
-        self.assertEqual(self.posts(), 0)
+        self.assertEqual(unknown.stdout.strip(), "")
 
     def test_disposition_skips_verdicts_that_count_a_round(self):
         self.post(MIXED, UNTAGGED, BEHAVIOR)
