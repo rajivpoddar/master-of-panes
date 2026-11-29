@@ -48,7 +48,7 @@ OPENCODE_RING = var_value('PROXY_AGENT_OPENCODE_RING')
 TIER_FUNCS = [
     'proxy_agent_pick_tier', 'proxy_agent_tier_models', 'proxy_agent_is_capped', 'proxy_agent_is_judgment_lane',
     'proxy_agent_is_opencode_id', 'proxy_agent_router_identity', 'proxy_agent_is_free_trial_id',
-    'proxy_agent_free_guard_refuses', 'proxy_agent_is_save_sync_lane', 'proxy_agent_issue_milestone',
+    'proxy_agent_free_guard_refuses', 'proxy_agent_lane_class', 'proxy_agent_lane_classify', 'proxy_agent_in_cooldown', 'proxy_agent_state_dir', 'proxy_agent_exhausted_until', 'proxy_agent_read_until',
     'proxy_agent_is_emergency_muse', 'proxy_agent_opencode_rotation_file',
     'proxy_agent_opencode_rotate', 'proxy_agent_opencode_record', 'proxy_agent_ring_rotate', 'proxy_agent_is_sarvam_id',
     'proxy_agent_sarvam_kimi_state_file', 'proxy_agent_sarvam_kimi_flag', 'proxy_agent_sarvam_kimi_gated',

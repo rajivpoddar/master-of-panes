@@ -343,6 +343,7 @@ def main():
     p.add_argument('--predecessor-out', default='')
     p.add_argument('--inherited-head', default='')
     p.add_argument('--escalations', default='')
+    p.add_argument('--lane-class', default='')
     a = p.parse_args()
     if a.cmd == 'quota':
         last_event = None
@@ -494,7 +495,8 @@ def main():
         progress = data['out']
         brief = base / 'active' / 'resume-brief.txt'
         atomic(brief, 'Continue from the existing worktree state. Read the progress file first: ' + progress + '\nIf the progress file is unavailable, inspect the worktree and report that fact.\n\n--- Original brief ---\n' + original)
-        for key, value in [('TYPE', data['type']), ('CWD', data['cwd']), ('PROMPT_FILE', str(brief)), ('PROXY_RESUME_ORIGINAL', data['original_brief']), ('PM_ROLE', data['pm_role'])]:
+        for key, value in [('TYPE', data['type']), ('CWD', data['cwd']), ('PROMPT_FILE', str(brief)), ('PROXY_RESUME_ORIGINAL', data['original_brief']), ('PM_ROLE', data['pm_role']),
+                       ('PROXY_LANE_CLASS_PRIOR', str(data.get('lane_class') or ''))]:
             print(key + '=' + shlex.quote(value))
         return
     if a.cmd == 'start':
@@ -532,6 +534,9 @@ def main():
         data['predecessor_out'] = a.predecessor_out or previous.get('predecessor_out') or ''
         data['inherited_head'] = a.inherited_head or previous.get('inherited_head') or ''
         data['escalations'] = int_or(a.escalations, int_or(previous.get('escalations'), 0))
+        # Lane class from proxy-agent.sh (proxy_agent_lane_class), carried into every resume. Sticky: save_sync and unclassified keep refusing hy4/muse and are never
+        # overwritten by a later `other`; an empty value means the launch never needed the classification.
+        data['lane_class'] = next((c for c in ('save_sync', 'unclassified', 'other') if c in (a.lane_class, previous.get('lane_class'))), '')
         data.update(brief_refs(brief_text, a.name))
         data['suppress_until'] = deadline
         # Lane state machine + lease: queued until the child process is confirmed (running); lease renewed only by objective progress.

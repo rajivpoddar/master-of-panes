@@ -40,7 +40,7 @@ def var(name):
 
 FUNCS = [
     'proxy_agent_type_level', 'proxy_agent_tier_models', 'proxy_agent_is_judgment_lane', 'proxy_agent_router_identity',
-    'proxy_agent_is_free_trial_id', 'proxy_agent_free_guard_refuses', 'proxy_agent_is_save_sync_lane', 'proxy_agent_issue_milestone',
+    'proxy_agent_is_free_trial_id', 'proxy_agent_free_guard_refuses', 'proxy_agent_lane_class', 'proxy_agent_lane_classify', 'proxy_agent_in_cooldown', 'proxy_agent_state_dir', 'proxy_agent_exhausted_until', 'proxy_agent_read_until',
     'proxy_agent_is_opencode_id', 'proxy_agent_is_emergency_muse',
     'proxy_agent_opencode_rotation_file', 'proxy_agent_opencode_rotate', 'proxy_agent_opencode_record', 'proxy_agent_ring_rotate',
     'proxy_agent_is_sarvam_id', 'proxy_agent_sarvam_kimi_state_file', 'proxy_agent_sarvam_kimi_flag', 'proxy_agent_sarvam_kimi_gated',
@@ -104,6 +104,21 @@ UNLISTED_TYPES = ['vendor-new-agent', 'plan-agent', 'fullstack-dev', 'pm-hotfix-
 JUDGMENT_MID = ['ci-repair-agent', 'e2e-failure-investigator', 'customer-artifact-investigator']
 RETIRED_TIERS = ['PLAN', 'LIGHT', 'BUILD1', 'BUILD2', 'BUILD3', 'PROOF1', 'PROOF2', 'REVIEW', 'RAW']
 
+
+
+# The lane classifier (proxy_agent_lane_class) asks `PROXY_AGENT_ISSUE_LANE_CMD <issue>` for `number<TAB>lane<TAB>milestone` rows instead of calling GitHub.
+_LANE_DIR = pathlib.Path(tempfile.mkdtemp(prefix='tiers-lane-stub-'))
+
+
+def _lane_stub(name, lane):
+    path = _LANE_DIR / name
+    path.write_text('#!/bin/bash\nprintf "%s\\t' + lane + '\\t\\n" "$1"\n')
+    path.chmod(0o755)
+    return str(path)
+
+
+LANE_GENERAL = _lane_stub('lane-general', 'general')
+LANE_SYNC = _lane_stub('lane-sync', 'sync')
 
 def base_env(home, **extra):
     env = {k: v for k, v in os.environ.items() if k not in DROP}
@@ -260,10 +275,18 @@ class Selection(unittest.TestCase):
         got = route('cleanup-pr-runner', spark=False)
         self.assertEqual((got.model, got.reason), ('sarvam-glm-5.3', 'cooled:ornith-1.5-35b-a3b:host_down'))
 
-    def test_free_model_guard_keeps_hy4_for_builders_and_provers_only(self):
+    def test_free_model_guard_keeps_hy4_for_classified_builders_and_provers_only(self):
+        # 29 Nov (CTO REVISE ts 1795922982.463589): hy4 needs a lane CLASSIFIED as non-save/sync (ready-pool `lane:` of the brief's issue). Unclassified and save/sync lanes refuse.
         cooled = ['glm-5.3', 'deepseek-v4.1-flash']
-        self.assertEqual(route('hd-builder', unavailable=cooled).model, 'hy4-flash-free')
-        self.assertEqual(route('hd-proof-qa', unavailable=cooled).model, 'hy4-flash-free')
+        classified = dict(first_line='ISSUE: #15301', PROXY_AGENT_ISSUE_LANE_CMD=LANE_GENERAL)
+        self.assertEqual(route('hd-builder', unavailable=cooled, **classified).model, 'hy4-flash-free')
+        self.assertEqual(route('hd-proof-qa', unavailable=cooled, **classified).model, 'hy4-flash-free')
+        for kwargs in (dict(), dict(first_line='ISSUE: #15301', PROXY_AGENT_ISSUE_LANE_CMD=LANE_SYNC)):
+            for role in ('hd-builder', 'hd-proof-qa'):
+                with self.subTest(role=role, kwargs=sorted(kwargs)):
+                    got = route(role, unavailable=cooled, **kwargs)
+                    self.assertEqual(got.model, 'claude-sonnet-5-5')
+                    self.assertIn('hy4-flash-free:free_model_guard', got.reason)
         got = route('claude', unavailable=cooled)
         self.assertEqual(got.model, 'claude-sonnet-5-5')
         self.assertIn('hy4-flash-free:free_model_guard', got.reason)
@@ -373,17 +396,16 @@ class Escalation(unittest.TestCase):
         got = route('hd-builder', rung=2, blocked=MID)
         self.assertEqual((got.rc, got.tier, got.model), ('0', 'TOP', 'claude-opus-5-5'))
 
-    def test_explicit_opus_is_a_top_lever(self):
+    def test_explicit_opus_is_an_exact_pin_not_a_top_walk(self):
+        # 29 Nov (Rajiv D0AMF0XE6TS ts 1795921496.807969 "ok"; "explicit --model is honored, exception none"): the alias is the exact claude-opus-5-5, tier RAW. The reported rung keeps
+        # the TOP level for the conveyor roles, and a cooled Opus never walks Ultra/Fable/Sol/Kimi/Grok: the pin queues in the launcher instead.
         for role, rung in (('hd-builder', '3'), ('hd-proof-qa', '2'), ('growth', ''), ('claude', '')):
             with self.subTest(role=role):
                 got = route(role, model='opus')
-                self.assertEqual((got.tier, got.model, got.rung), ('TOP', 'claude-opus-5-5', rung))
-                # With Opus cooled the same lever walks the rest of TOP in the value-per-$ order (24 Nov): Fable, Sol, Kimi, then Grok.
-                self.assertEqual(route(role, model='opus', unavailable=['claude-opus-5-5']).model, ULTRA_OPUS)  # 25 Nov: the Ultra Opus is the overflow behind the team Opus
-                self.assertEqual(route(role, model='opus', unavailable=OPUS_DOWN).model, 'claude-fable-5-2')
-                self.assertEqual(route(role, model='opus', unavailable=OPUS_DOWN + ['claude-fable-5-2']).model, 'gpt-6.2-sol')
-                self.assertEqual(route(role, model='opus', unavailable=OPUS_DOWN + ['claude-fable-5-2', 'gpt-6.2-sol']).model, KIMI)
-                self.assertEqual(route(role, model='opus', unavailable=OPUS_DOWN + ['claude-fable-5-2', 'gpt-6.2-sol', KIMI]).model, 'grok-4.7')
+                self.assertEqual((got.tier, got.model, got.rung, got.rc), ('RAW', 'opus', rung, '0'))
+                for unavailable in (['claude-opus-5-5'], OPUS_DOWN, OPUS_DOWN + ['claude-fable-5-2']):
+                    self.assertEqual(route(role, model='opus', unavailable=unavailable).model, 'opus')
+        self.assertEqual(sh('resolve_model opus'), 'claude-opus-5-5 200000 64000')
 
     def test_explicit_sol_is_the_exact_62_id_and_stays_raw(self):
         for role, rung in (('hd-builder', '3'), ('hd-proof-qa', '2'), ('hd-planner', ''), ('growth', '')):
@@ -416,21 +438,27 @@ class Escalation(unittest.TestCase):
 
 
 class Aliases(unittest.TestCase):
-    def test_luna_and_haiku_are_low(self):
+    # 29 Nov: every explicit alias is an exact model and a PIN (tier RAW); only `auto` walks a level. The rung the run state reports keeps the alias's old level.
+    def test_luna_and_haiku_are_exact_pins(self):
         for alias in ('luna', 'haiku'):
             with self.subTest(alias=alias):
-                self.assertEqual(route('hd-builder', model=alias).tier, 'LOW')
-        # With Spark up, the LOW start is ornith; with Spark down the walk continues into the Sarvam ids before luna.
-        self.assertEqual(route('growth', model='luna', spark=False, unavailable=SARVAM_IDS).model, 'gpt-6-luna')
+                got = route('hd-builder', model=alias)
+                self.assertEqual((got.tier, got.model, got.rc), ('RAW', alias, '0'))
+        self.assertEqual(sh('resolve_model luna'), 'gpt-6-luna 1050000 128000')
+        self.assertEqual(sh('resolve_model haiku'), 'claude-haiku-5-5 200000 64000')
+        # a cooled luna never walks LOW (ornith, Sarvam, haiku): the pin is kept and the launcher queues it
+        self.assertEqual(route('growth', model='luna', spark=False, unavailable=SARVAM_IDS + ['gpt-6-luna']).model, 'luna')
 
-    def test_terra_and_sonnet_are_mid(self):
+    def test_terra_and_sonnet_are_exact_pins(self):
         for alias in ('terra', 'sonnet'):
             with self.subTest(alias=alias):
-                self.assertEqual(route('growth', model=alias).tier, 'MID')
+                self.assertEqual(route('growth', model=alias).tier, 'RAW')
+        self.assertEqual(sh('resolve_model terra'), 'gpt-6.1-terra 1050000 128000')
+        self.assertEqual(sh('resolve_model sonnet'), 'claude-sonnet-5-5 200000 64000')
         self.assertEqual(route('hd-builder', model='terra').rung, '1')
 
-    def test_opus_is_top_and_sol_stays_exact(self):
-        self.assertEqual(route('claude', model='opus').tier, 'TOP')
+    def test_opus_and_sol_are_exact_pins(self):
+        self.assertEqual(route('claude', model='opus').tier, 'RAW')
         self.assertEqual(route('claude', model='sol').tier, 'RAW')
 
     def test_nested_alias_exports_follow_the_levels_without_opencode_or_spark(self):
