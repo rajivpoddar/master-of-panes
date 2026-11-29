@@ -62,6 +62,7 @@ The PM thread reply does NOT @-mention the CTO by default (Rajiv D0AMF0XE6TS thr
 - [ ] 12. Step 3b training progress and Step 3d social digest receipts, when present.
 - [ ] 13. Issue lifecycle dispositions and unblockables (Step 3d), with each issue's next action.
 - [ ] 14. Obligations: actionable rows classified (no bulk re-dating); new commitments recorded. Then run `Skill(pm-handoff)» mode `checkpoint» (rewrites the PM session handoff note with pm-ops row ids; checkpoint only, never gates input) and cite its HANDOFF_FRESH line in the reply.
+- [ ] 14a. **Holds carry a dated unblock owner; infra reds carry a fix issue** (Rajiv retro ask, C0ALZJHGE49 thread 1795930587.095219; PM summary ts 1795932108.775819: hold 38486 sat 4 days past green on #13766; classifier >300-file crash, unit-gate race and E2E-0-specs recurred with no owner). Every open merge_hold / pm-blocked / product hold lists owner + dated recheck; a hold whose lift condition is met is released THIS hour. Every infra/tooling red class seen this hour has an open fix issue with an owner before any S171 admin ask cites it; none → file it the same turn.
 - [ ] 15. RETIRED: no +5m CTO checklist-review reminder and no CTO checklist audit (Rajiv C0ALZJHGE49 thread 1794836804.990559, ts 1794837337.978459: "stop the cto review of checklist items"; disabled in pm-hourly-post.sh). Ordinary operational alerts are unchanged.
 
 A reply missing any line is an incomplete processing record: add the missing lines in the same thread the same turn.

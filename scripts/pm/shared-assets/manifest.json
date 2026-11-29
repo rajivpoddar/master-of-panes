@@ -1739,7 +1739,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-hourly-heartbeat",
-      "sha256": "fe0884b61d839a06b3df633c44573b9f938387ce7ad6bb9a42e563dba9eab6dd",
+      "sha256": "a024236d2eea7f074a95fba3347b2550329a767c31756700cb984a4a28572d60",
       "source_path": "claude/skills/hourly-report-processing/SKILL.md"
     },
     {
