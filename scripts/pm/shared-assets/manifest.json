@@ -37,6 +37,15 @@
       "source_path": "claude/agents/plan-agent.md"
     },
     {
+      "canonical_target": "/Users/rajiv/.claude/agents/pm-admission-reviewer.md",
+      "dependencies": [],
+      "dependency_status": "closed",
+      "mode": 420,
+      "ownership_class": "shared-claude-review-agents",
+      "sha256": "0047cfe688b34fb87951d931017db28434f162b8cb088149e3bdccca7cfb1a1a",
+      "source_path": "claude/agents/pm-admission-reviewer.md"
+    },
+    {
       "canonical_target": "/Users/rajiv/.claude/agents/remote-qa-runner.md",
       "dependencies": [],
       "dependency_status": "closed",
@@ -2376,7 +2385,7 @@
         "path": "~/.codex/skills/codex-stdio-send-message/.git"
       }
     ],
-    "selected_count": 260,
+    "selected_count": 261,
     "source_roots": [
       "~/.claude/dev-slot-rules/22-slot-pushya.md",
       "~/.claude/dev-slot-rules/22-slot-revati.md",
