@@ -12,7 +12,10 @@ round, in either stage; its reservation token is released too. Only the verdict'
 heading line naming "findings" up to the next heading); proof bullets elsewhere in the comment never matter. Every
 finding in that section needs an explicit class tag: an untagged finding, a missing section or any other tag keeps
 the round. A posted REVISE cannot be edited, so `disposition` renders (and with `--post` publishes) the same-head
-PASS in the S153 disposition format for each all-`other` verdict that has none yet.
+PASS in the S153 disposition format, but ONLY for the latest verdict of the stage, when it is trusted (author
+OWNER/MEMBER/COLLABORATOR), all-`other`, bound to the PR's live full head and has none yet. An older verdict, an
+older head, or a verdict superseded by any newer one (blocker, PASS, another REVISE) never posts; unreadable GitHub
+state posts nothing.
 """
 import json
 import os
@@ -41,6 +44,7 @@ _TAGS = "data-loss/security|data-loss|security|behavior-regression|behavior|prod
 FINDING_TAG = re.compile(
     rf"^(?:[-*\u2022]\s+|\d+[.)]\s+)?(?:\*\*)?(?:\[({_TAGS})\]|\(({_TAGS})\)|`({_TAGS})`|({_TAGS})\s*:)", re.I)
 FINDING_BULLET = re.compile(r"^(?:[-*\u2022]|\d+[.)])\s+\S")
+TRUSTED_ASSOCIATIONS = {"OWNER", "MEMBER", "COLLABORATOR"}  # GitHub author_association of a verdict author
 
 
 _EMPHASIS = re.compile(r"^(?:#{1,6}\s*)?(?:\*\*|__)?|(?:\*\*|__)?:?(?:\*\*|__)?\s*$")
@@ -88,7 +92,25 @@ def findings_all_other(lines):
     return bool(findings)
 
 
-def read_receipts(stage, pages, waived=None):
+def is_verdict(stage, lines, tokens):
+    """True when the comment is a review verdict of this stage (the shape the counter counts)."""
+    first, last = lines[0], lines[-1]
+    if stage == "12b":
+        verdict = PM.match(first)
+        if not verdict:
+            return False
+        # Only evidence-only PASS markers are carry-forwards. A negative
+        # verdict can cite carried proof without ceasing to be a review.
+        details = [line.strip() for line in lines[1:]
+                   if line.strip() and not PM_RECEIPT_FIELD.match(line)]
+        return not (verdict[2] == "PASS" and not tokens and (
+            verdict[1] or (details and all(line.startswith("CARRY_FORWARD:") for line in details))
+        ))
+    # Codex companion comments and REVIEW_CAP_2 summaries are not QA verdicts.
+    return bool(QA.fullmatch(first) or QA.fullmatch(last) or QA_PASS.fullmatch(last))
+
+
+def read_receipts(stage, pages):
     if not isinstance(pages, list) or not pages or any(not isinstance(page, list) for page in pages):
         raise ValueError("unexpected comment pages")
     receipts = {}
@@ -100,34 +122,18 @@ def read_receipts(stage, pages, waived=None):
             lines = body.splitlines()
             if not lines:
                 continue
-            first, last = lines[0], lines[-1]
+            first = lines[0]
             if "(S153 disposition)" in first:
                 if (stage == "12b" and S153_DISPOSITION.fullmatch(first)
                         and len(lines) > 1 and lines[1].startswith(S153_REVISE)):
                     receipts[S153_ROUND_TWO] = None
                 continue
             tokens = set(TOKEN.findall(body))
-            if stage == "12b":
-                verdict = PM.match(first)
-                if not verdict:
-                    continue
-                # Only evidence-only PASS markers are carry-forwards. A negative
-                # verdict can cite carried proof without ceasing to be a review.
-                details = [line.strip() for line in lines[1:]
-                           if line.strip() and not PM_RECEIPT_FIELD.match(line)]
-                if verdict[2] == "PASS" and not tokens and (
-                    verdict[1] or (details and all(line.startswith("CARRY_FORWARD:") for line in details))
-                ):
-                    continue
-            else:
-                # Codex companion comments and REVIEW_CAP_2 summaries are not QA verdicts.
-                if not (QA.fullmatch(first) or QA.fullmatch(last) or QA_PASS.fullmatch(last)):
-                    continue
+            if not is_verdict(stage, lines, tokens):
+                continue
             key = str(comment["id"])
             if findings_all_other(lines):
                 key = WAIVED + key
-                if waived is not None:
-                    waived.append((comment["id"], first))
             receipts[key] = tokens.pop() if len(tokens) == 1 else None
     return receipts
 
@@ -147,14 +153,42 @@ def disposition_body(stage, comment_id, first):
             f"S153_WAIVED_COMMENT: {comment_id}")
 
 
-def pending_dispositions(stage, pages):
-    """Disposition bodies still to publish: one per all-`other` verdict with no disposition naming its comment."""
-    waived = []
-    read_receipts(stage, pages, waived)
+def latest_verdict(stage, pages):
+    """The newest verdict-shaped comment of this stage, whoever wrote it, as (comment, lines); else None.
+
+    Comments arrive oldest first. A disposition is never a verdict. An untrusted newer verdict still counts as newer,
+    so it can only stop a disposition, never allow one.
+    """
+    latest = None
+    for page in pages:
+        for comment in page:
+            lines = comment["body"].rstrip().splitlines()
+            if (lines and "(S153 disposition)" not in lines[0]
+                    and is_verdict(stage, lines, set(TOKEN.findall(comment["body"])))):
+                latest = (comment, lines)
+    return latest
+
+
+def pending_dispositions(stage, pages, live_head):
+    """The disposition to publish: only for the LATEST verdict, only when it is trusted, all-`other`, bound to the PR's
+    live full head and has no disposition yet. An older verdict, an older head, or a verdict superseded by any newer
+    verdict (a blocker, a PASS, another REVISE) never posts.
+    """
+    read_receipts(stage, pages)  # validates the record shape
+    latest = latest_verdict(stage, pages)
+    if latest is None or not re.fullmatch(r"[0-9a-fA-F]{40}", live_head or ""):
+        return []
+    comment, lines = latest
+    sha = re.search(rf"\b(?:at |head=)({SHA})\b", lines[0])
+    if (comment.get("author_association") not in TRUSTED_ASSOCIATIONS or not findings_all_other(lines)
+            or not sha or len(sha.group(1)) < 7 or not live_head.lower().startswith(sha.group(1).lower())):
+        return []
     done = {m for page in pages for c in page for m in re.findall(r"^S153_WAIVED_COMMENT: (\d+)$", c["body"], re.M)
             if "(S153 disposition)" in (c["body"].splitlines() or [""])[0]}
-    bodies = [disposition_body(stage, cid, first) for cid, first in waived if str(cid) not in done]
-    return [body for body in bodies if body]
+    if str(comment["id"]) in done:
+        return []
+    body = disposition_body(stage, comment["id"], lines[0])
+    return [body] if body else []
 
 
 def merge_receipts(saved, current):
@@ -243,27 +277,40 @@ def reserve_allowed(environ):
     return environ.get("PROXY_REVIEW_CAP_CALLER") == "proxy-agent" or environ.get("PROXY_REVIEW_CAP_INPROCESS") == "1"
 
 
-DISPOSITION_POST_ENABLED = False  # Paused 29 Nov (CTO REVISE on 7831f620) until only the latest live-head verdict posts.
+def _gh_json(path, *extra):
+    response = subprocess.run(["gh", "api", "--hostname", "github.com", *extra, path],
+                              check=True, capture_output=True, timeout=30)
+    return json.loads(response.stdout)
+
+
+def live_head(pr):
+    """The PR's current full head sha; anything unreadable raises ValueError (so the caller fails closed)."""
+    pull = _gh_json(f"repos/Scribie/heydonna-app/pulls/{pr}")
+    sha = pull.get("head", {}).get("sha") if isinstance(pull, dict) and isinstance(pull.get("head"), dict) else None
+    if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
+        raise ValueError("unexpected head sha")
+    return sha
 
 
 def disposition(stage, pr, post):
-    if post and not DISPOSITION_POST_ENABLED:
-        print(f"proxy-agent: DISPOSITION_POST_PAUSED stage={stage} pr={pr}; --post is paused, nothing was posted "
-              "(render without --post)", file=sys.stderr)
+    try:
+        pages = _gh_json(f"repos/Scribie/heydonna-app/issues/{pr}/comments?per_page=100", "--paginate", "--slurp")
+        head = live_head(pr)
+        bodies = pending_dispositions(stage, pages, head)
+        if post and bodies and live_head(pr) != head:
+            bodies = []  # the head moved while deciding: the verdict no longer binds the live head
+    except (OSError, ValueError, subprocess.SubprocessError):
+        print(f"proxy-agent: DISPOSITION_UNKNOWN stage={stage} pr={pr} reason=github_state_unavailable; nothing posted",
+              file=sys.stderr)
         return 76
-    response = subprocess.run(
-        ["gh", "api", "--hostname", "github.com", "--paginate", "--slurp",
-         f"repos/Scribie/heydonna-app/issues/{pr}/comments?per_page=100"],
-        check=True, capture_output=True, timeout=30)
-    bodies = pending_dispositions(stage, json.loads(response.stdout))
     for body in bodies:
         if post:
             subprocess.run(["gh", "api", "--hostname", "github.com", "-X", "POST",
                             f"repos/Scribie/heydonna-app/issues/{pr}/comments", "-f", f"body={body}"],
                            check=True, capture_output=True, timeout=30)
         print(body + "\n")
-    print(f"proxy-agent: S153_DISPOSITIONS stage={stage} pr={pr} pending={len(bodies)} posted={len(bodies) if post else 0}",
-          file=sys.stderr)
+    print(f"proxy-agent: S153_DISPOSITIONS stage={stage} pr={pr} head={head[:8]} pending={len(bodies)} "
+          f"posted={len(bodies) if post else 0}", file=sys.stderr)
     return 0
 
 

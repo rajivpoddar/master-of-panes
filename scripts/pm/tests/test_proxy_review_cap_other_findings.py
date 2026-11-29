@@ -59,15 +59,31 @@ class OtherFindingTests(unittest.TestCase):
         self.bin = base / "bin"
         self.bin.mkdir()
         self.comments = base / "comments.json"
+        self.head = base / "head.json"
+        self.posted = base / "posted.log"
+        self.set_head(SHA40)
+        # gh stub: POSTs are logged, pulls/<n> serves the live head, anything else serves the comment pages.
         gh = self.bin / "gh"
-        gh.write_text(f"#!/bin/sh\nexec /bin/cat '{self.comments}'\n")
+        gh.write_text("#!/bin/sh\n"
+                      'case "$*" in\n'
+                      f"  *POST*) echo \"$*\" >> '{self.posted}'; echo '{{}}';;\n"
+                      f"  *pulls/*) /bin/cat '{self.head}';;\n"
+                      f"  *) /bin/cat '{self.comments}';;\n"
+                      "esac\n")
         gh.chmod(0o755)
         self.brief = base / "brief"
         self.brief.write_text("PR: 321\n")
         self.db = self.home / ".claude/state/proxy-review-cap.sqlite3"
 
-    def post(self, *bodies):
-        self.comments.write_text(json.dumps([[{"id": i + 1, "body": body} for i, body in enumerate(bodies)]]))
+    def post(self, *bodies, association="MEMBER"):
+        self.comments.write_text(json.dumps(
+            [[{"id": i + 1, "body": body, "author_association": association} for i, body in enumerate(bodies)]]))
+
+    def set_head(self, sha):
+        self.head.write_text(json.dumps({"head": {"sha": sha}}))
+
+    def posts(self):
+        return self.posted.read_text().count("POST") if self.posted.exists() else 0
 
     def run_helper(self, mode, agent="pm-admission-reviewer", flags=(), **extra):
         env = {k: v for k, v in os.environ.items() if k != CALLER_ENV}
@@ -137,12 +153,47 @@ class OtherFindingTests(unittest.TestCase):
         counted = self.run_helper("check", agent="hd-proof-qa")
         self.assertIn("revise_rounds=0 receipts=0", counted.stderr)
 
-    def test_disposition_post_is_paused_by_default(self):
+    def test_disposition_posts_for_the_latest_all_other_verdict_at_the_live_head(self):
         self.post(QA_15265)
-        paused = self.run_helper("disposition", agent="hd-proof-qa", flags=("--post",))
-        self.assertEqual(paused.returncode, 76, paused.stderr)
-        self.assertIn("DISPOSITION_POST_PAUSED", paused.stderr)
-        self.assertEqual(paused.stdout.strip(), "")
+        posted = self.run_helper("disposition", agent="hd-proof-qa", flags=("--post",))
+        self.assertEqual(posted.returncode, 0, posted.stderr)
+        self.assertIn("pending=1 posted=1", posted.stderr)
+        self.assertEqual(self.posts(), 1)
+
+    def test_disposition_only_waives_the_newest_of_two_all_other_verdicts(self):
+        self.post(QA_15265, QA_15265.replace("the P4", "the P4 case,"))
+        shown = self.run_helper("disposition", agent="hd-proof-qa")
+        self.assertIn("S153_WAIVED_COMMENT: 2", shown.stdout)
+        self.assertNotIn("S153_WAIVED_COMMENT: 1", shown.stdout)
+
+    def test_disposition_never_posts_for_a_stale_head_verdict(self):
+        self.post(QA_15265)
+        self.set_head("1" * 40)
+        stale = self.run_helper("disposition", agent="hd-proof-qa", flags=("--post",))
+        self.assertEqual(stale.returncode, 0, stale.stderr)
+        self.assertIn("pending=0 posted=0", stale.stderr)
+        self.assertEqual(self.posts(), 0)
+
+    def test_disposition_never_posts_when_a_newer_blocker_sits_at_the_same_head(self):
+        blocker = (f"hd-proof-qa: REVISE at {SHA40}\n\n**Findings:**\n"
+                   "1. [product] one-click recovery needs two clicks")
+        self.post(QA_15265, blocker)
+        superseded = self.run_helper("disposition", agent="hd-proof-qa", flags=("--post",))
+        self.assertIn("pending=0 posted=0", superseded.stderr)
+        self.assertEqual(self.posts(), 0)
+        # A newer PASS also supersedes the all-other REVISE.
+        self.post(QA_15265, f"hd-proof-qa: PASS at {SHA40}")
+        self.assertIn("pending=0", self.run_helper("disposition", agent="hd-proof-qa").stderr)
+
+    def test_disposition_needs_a_trusted_author_and_readable_github_state(self):
+        self.post(QA_15265, association="NONE")
+        self.assertIn("pending=0", self.run_helper("disposition", agent="hd-proof-qa").stderr)
+        self.post(QA_15265)
+        self.head.write_text("not json")
+        unknown = self.run_helper("disposition", agent="hd-proof-qa", flags=("--post",))
+        self.assertEqual(unknown.returncode, 76, unknown.stderr)
+        self.assertIn("DISPOSITION_UNKNOWN", unknown.stderr)
+        self.assertEqual(self.posts(), 0)
 
     def test_disposition_skips_verdicts_that_count_a_round(self):
         self.post(MIXED, UNTAGGED, BEHAVIOR)
