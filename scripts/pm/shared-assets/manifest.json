@@ -495,8 +495,17 @@
       "dependency_status": "closed",
       "mode": 493,
       "ownership_class": "shared-ci-admission",
-      "sha256": "e2636e9e2c14c74aa00a9159e65594d9ee12e0efa371bfee39b1949a363d521d",
+      "sha256": "c408bdc4d4727b100f5e964709a3c738775cc82aafc4bd372e9ad4f8be7b4128",
       "source_path": "claude/scripts/ci/pm-admit-ci.sh"
+    },
+    {
+      "canonical_target": "/Users/rajiv/.claude/scripts/ci/pm-admit-hunk-overlap.py",
+      "dependencies": [],
+      "dependency_status": "closed",
+      "mode": 420,
+      "ownership_class": "shared-ci-admission",
+      "sha256": "583fd071165ce0bda40610217007122e75039cbc7a49e3e16faf0b61cdf7e1f8",
+      "source_path": "claude/scripts/ci/pm-admit-hunk-overlap.py"
     },
     {
       "canonical_target": "/Users/rajiv/.claude/scripts/ci/pm-admit-paid-round.py",
@@ -531,7 +540,7 @@
       "dependency_status": "closed",
       "mode": 493,
       "ownership_class": "shared-ci-admission",
-      "sha256": "1e309647d8044bfcb69e9d00fd41528540a3a1d17b361b0ba1caede72f24db16",
+      "sha256": "771a13f78c3391aa369dae1a4ff5ffe37558c4741a22bc1358791e0bb37cd7f7",
       "source_path": "claude/scripts/ci/tests/test-pm-admit-ci.sh"
     },
     {
@@ -551,6 +560,15 @@
       "ownership_class": "shared-ci-admission",
       "sha256": "587409e528dcbe89756767270a790f66a2f756e208776494979c856a2c101bb2",
       "source_path": "claude/scripts/ci/tests/test_pm_admit_ci_inputs.py"
+    },
+    {
+      "canonical_target": "/Users/rajiv/.claude/scripts/ci/tests/test_pm_admit_hunk_overlap.py",
+      "dependencies": [],
+      "dependency_status": "closed",
+      "mode": 420,
+      "ownership_class": "shared-ci-admission",
+      "sha256": "98675e2dda4c4e4dc3f15f8083c7dc148f6f39ab1163bfb0b8e6a5aea7cbad10",
+      "source_path": "claude/scripts/ci/tests/test_pm_admit_hunk_overlap.py"
     },
     {
       "canonical_target": "/Users/rajiv/.claude/scripts/ci/tests/test_pm_admit_paid_round.py",
@@ -2484,7 +2502,7 @@
         "path": "~/.codex/skills/codex-stdio-send-message/.git"
       }
     ],
-    "selected_count": 272,
+    "selected_count": 274,
     "source_roots": [
       "~/.claude/dev-slot-rules/22-slot-pushya.md",
       "~/.claude/dev-slot-rules/22-slot-revati.md",

@@ -531,7 +531,7 @@ read_pr_head() {
 }
 
 main_merge_probe() {
-  local head="$1" mergeable="$2" main base pr_files main_files overlap count=0 rc=0 reason
+  local head="$1" mergeable="$2" main base pr_files main_files overlap count=0 rc=0 reason basis=none shared=- nearest=- hres hdec=no_overlap hn=0
   git -C "$MAIN_REPO" fetch -q --no-tags origin +refs/heads/main:refs/remotes/origin/main "refs/pull/$PR/head" || return 1
   main=$(git -C "$MAIN_REPO" rev-parse --verify 'origin/main^{commit}') || return 1
   base=$(git -C "$MAIN_REPO" merge-base "$main" "$head") || return 1
@@ -541,23 +541,45 @@ main_merge_probe() {
   main_files=$(git -C "$MAIN_REPO" -c core.quotePath=true diff --no-renames --name-only "$base" "$main" -- | LC_ALL=C sort -u) || return 1
   overlap=$(LC_ALL=C comm -12 <(printf '%s\n' "$pr_files") <(printf '%s\n' "$main_files")) || return 1
   if [ -n "$overlap" ]; then count=$(printf '%s\n' "$overlap" | wc -l | tr -d ' ') || return 1; fi
+  # Rule 62 amendment (Rajiv D0AMF0XE6TS thread 1795963638.537719, ts 1795964694.861379 "Yes"): overlap is counted by changed HUNKS, not files.
+  # A file both sides changed overlaps only when a main hunk lies within 20 lines of a PR hunk (merge-base coordinates) or both sides change the
+  # same top-level symbol. Missing evidence can refuse the decision, but cannot authorize an update-branch.
+  if [ "$count" -gt 0 ]; then
+    shared=$(printf '%s\n' "$overlap" | tr ' \t,' '___' | paste -sd, -)
+    if hres=$(timeout --kill-after=5 "$OVERLAP_TIMEOUT" python3 -I "$SCRIPT_DIR/pm-admit-hunk-overlap.py" --repo "$MAIN_REPO" --base "$base" --pr "$head" --main "$main" --window 20 2>/dev/null) \
+       && [[ "$hres" =~ ^(overlap\ [1-9][0-9]*\ (hunk|symbol)|(no_overlap|unknown)\ 0\ none)\ [^[:space:]]+$ ]]; then
+      read -r hdec hn basis nearest <<<"$hres"
+    else hdec=unknown; fi
+  fi
   if [ "$mergeable" = CONFLICTING ]; then
     rc=1
   elif [ "$base" != "$head" ] && [ "$base" != "$main" ]; then
     git -C "$MAIN_REPO" merge-tree --write-tree "$head" "$main" >/dev/null || rc=$?
   fi
   case "$rc" in
-    1) reason=conflict ;;
-    0) if [ "$count" -gt 0 ]; then reason=overlap; else reason=no_conflict_no_overlap; fi ;;
+    1) reason=conflict; basis=conflict ;;
+    0) case "$hdec" in
+         overlap) reason=overlap; count=$hn ;;
+         no_overlap) reason=no_conflict_no_overlap; count=0 ;;
+         unknown) reason=overlap_unverified; count=0 ;;
+       esac ;;
     *) return 1 ;;  # A failed probe is not evidence of a conflict or a clean merge.
   esac
-  printf '%s %s %s\n' "$reason" "$count" "$main"
+  printf '%s %s %s %s %s %s\n' "$reason" "$count" "$main" "$basis" "$shared" "$nearest"
 }
+
+# MAIN_MERGE and NEEDS_MAIN_MERGE retain their legacy reason tokens for consumers.
+merge_reason_line() { echo "MAIN_MERGE_REASON: decision=$1 reason=$MERGE_BASIS rule=62 head=$HEAD main=$MAIN_SHA files=$MERGE_FILES shared=$MERGE_SHARED nearest=$MERGE_NEAREST"; }
 
 plan_main_merge() {
   local plan
   plan=$(main_merge_probe "$HEAD" "$MERGEABLE") || { echo 'REFUSE: main merge probe failed; retry admission'; exit 2; }
-  read -r MERGE_REASON MERGE_FILES MAIN_SHA <<<"$plan"
+  read -r MERGE_REASON MERGE_FILES MAIN_SHA MERGE_BASIS MERGE_SHARED MERGE_NEAREST <<<"$plan"
+  if [ "$MERGE_REASON" = overlap_unverified ]; then
+    merge_reason_line refuse
+    echo 'REFUSE: Rule 62 hunk/symbol overlap could not be verified; retry admission'
+    exit 2
+  fi
   if [ "$MERGE_ONLY" = 0 ] && [ "$MERGE_REASON" != no_conflict_no_overlap ]; then
     # Admission never merges main (Rajiv D0AMF0XE6TS thread 1795811809.236479, ts 1795829276.231109: "merge main should be separated out from ci admit";
     # S173: a merge-only re-admit runs on a remote box, not CI/E2E). Stop before ANY dispatch, label or PR write with ONE machine-readable line and exit 20.
@@ -714,7 +736,7 @@ dry_merge_ref_verdict() {
   out=$(
     read_pr_head
     plan=$(main_merge_probe "$HEAD" "$MERGEABLE") || { echo "UNKNOWN: main merge probe failed"; exit 3; }
-    read -r MERGE_REASON MERGE_FILES MAIN_SHA <<<"$plan"
+    read -r MERGE_REASON MERGE_FILES MAIN_SHA MERGE_BASIS MERGE_SHARED MERGE_NEAREST <<<"$plan"
     if [ "$MERGE_REASON" != no_conflict_no_overlap ]; then
       echo "main integration required reason=$MERGE_REASON files=$MERGE_FILES; the real run refuses before the merge-ref check"
       exit 2
@@ -748,14 +770,13 @@ if [ "$MERGE_ONLY" = 1 ]; then
   # One machine-readable decision line for every outcome (rule 62: merge main only on conflict or overlap; lanes go through this overlap check, never merge main by hand).
   # reason= is conflict | overlap | ci_input_changed (main changed a trusted CI input, see the stale-ref guard) | no_conflict_no_overlap (skip). files= is the overlap count
   # (the changed CI input count for ci_input_changed). The existing MAIN_MERGE: lines below are unchanged.
-  merge_reason_line() { echo "MAIN_MERGE_REASON: decision=$1 reason=$MERGE_REASON rule=62 head=$HEAD main=$MAIN_SHA files=$MERGE_FILES"; }
   if [ "$MERGE_REASON" = no_conflict_no_overlap ]; then
     if ci_input_probe; then
       # A changed trusted CI input is an overlap-class reason: the PR's lagging test merge ran the older selection, GitHub will not rebuild it, and only a
       # main merge into the PR head clears it. MERGE_FILES = the number of changed CI input files (the probe line's n=).
       echo "$CI_PROBE_LINE"
       MERGE_FILES="${CI_PROBE_LINE#STALE_REF_PROBE ci_inputs_changed n=}"; MERGE_FILES="${MERGE_FILES%% *}"
-      MERGE_REASON=ci_input_changed
+      MERGE_REASON=ci_input_changed; MERGE_BASIS=ci_input
     else
       merge_reason_line skip
       echo "MAIN_MERGE: skipped head=$HEAD reason=$MERGE_REASON"

@@ -215,6 +215,14 @@ if [[ "$*" = *pm-admit-ci-inputs.py* ]]; then   # the trusted-CI-input helper: c
   printf '%b' "${LAG_CI_INPUTS_CHANGED:-}"
   exit 0
 fi
+if [[ "$*" = *pm-admit-hunk-overlap.py* ]]; then   # rule-62 hunk/symbol helper (its decision logic has its own temp-git test file): HUNK_STUB overrides the answer
+  printf 'hunk-overlap %s\n' "$*" >> "$STUB_LOG"
+  [ "${HUNK_STUB:-}" != fail ] || exit 1
+  if [ -n "${HUNK_STUB:-}" ]; then printf '%s\n' "$HUNK_STUB"
+  elif [ "${S166_CASE:-}" = overlap ]; then echo 'overlap 1 hunk lib/pr.ts:0'
+  else echo 'no_overlap 0 none -'; fi
+  exit 0
+fi
 if [[ "$*" = *pm-admit-paid-round.py* && -n "${PAID_STUB:-}" ]]; then   # PAID_STUB=<none|in_flight|...>: stubs the paid-round helper's answer (its decision logic has its own python test file)
   printf 'paid-round-stub %s\n' "$PAID_STUB" >> "$STUB_LOG"
   echo "paid_round: stubbed same-head state"; echo "paid_round_same_head=$PAID_STUB"; exit 0
@@ -272,9 +280,9 @@ for fixture in no_overlap overlap; do
   fi
   # Fix 2 (Rajiv ts 1795761962.862319): every merge-only outcome prints one MAIN_MERGE_REASON line (rule 62 decision + reason) BEFORE the legacy MAIN_MERGE: line.
   if [ "$fixture" = no_overlap ]; then
-    check 'merge-only/no overlap: MAIN_MERGE_REASON decision=skip reason=no_conflict_no_overlap, rule 62, bound to head and main, printed before MAIN_MERGE: skipped' 'grep -qx "MAIN_MERGE_REASON: decision=skip reason=no_conflict_no_overlap rule=62 head=$SHA main=$STUB_MAIN_SHA files=0" <<<"$OUT" && [ "$(grep -n "^MAIN_MERGE_REASON" <<<"$OUT" | head -1 | cut -d: -f1)" -lt "$(grep -n "^MAIN_MERGE: " <<<"$OUT" | head -1 | cut -d: -f1)" ]'
+    check 'merge-only/no overlap: MAIN_MERGE_REASON decision=skip reason=none, rule 62, bound to head and main, printed before MAIN_MERGE: skipped' 'grep -qx "MAIN_MERGE_REASON: decision=skip reason=none rule=62 head=$SHA main=$STUB_MAIN_SHA files=0 shared=- nearest=-" <<<"$OUT" && [ "$(grep -n "^MAIN_MERGE_REASON" <<<"$OUT" | head -1 | cut -d: -f1)" -lt "$(grep -n "^MAIN_MERGE: " <<<"$OUT" | head -1 | cut -d: -f1)" ]'
   else
-    check 'merge-only/overlap: MAIN_MERGE_REASON decision=merge reason=overlap files=1, printed before MAIN_MERGE: performed' 'grep -qx "MAIN_MERGE_REASON: decision=merge reason=overlap rule=62 head=$SHA main=$STUB_MAIN_SHA files=1" <<<"$OUT" && [ "$(grep -c "^MAIN_MERGE_REASON" <<<"$OUT")" = 1 ] && [ "$(grep -n "^MAIN_MERGE_REASON" <<<"$OUT" | head -1 | cut -d: -f1)" -lt "$(grep -n "^MAIN_MERGE: " <<<"$OUT" | head -1 | cut -d: -f1)" ]'
+    check 'merge-only/overlap: MAIN_MERGE_REASON decision=merge reason=hunk files=1, printed before MAIN_MERGE: performed' 'grep -qx "MAIN_MERGE_REASON: decision=merge reason=hunk rule=62 head=$SHA main=$STUB_MAIN_SHA files=1 shared=lib/pr.ts nearest=lib/pr.ts:0" <<<"$OUT" && [ "$(grep -c "^MAIN_MERGE_REASON" <<<"$OUT")" = 1 ] && [ "$(grep -n "^MAIN_MERGE_REASON" <<<"$OUT" | head -1 | cut -d: -f1)" -lt "$(grep -n "^MAIN_MERGE: " <<<"$OUT" | head -1 | cut -d: -f1)" ]'
   fi
   # The merge-only stale-ref probe (CI-input deadlock fix) adds read-only guard reads: pulls/N, git/ref/heads/main and the test merge's commit.
   check "merge-only/$fixture: no 12b, labels or CI/E2E dispatch" '! grep "^gh " "$STUB_LOG" | grep -qvE "^gh (pr view .*--json (state|headRefOid,mergeable|baseRefName) |api -X PUT .*/update-branch |api repos/[^ ]*/(pulls/[0-9]+|git/ref/heads/main|commits/[0-9a-f]{40}) )" && ! grep -qE "12B_GATE|ADMITTED" <<<"$OUT"'
@@ -322,26 +330,38 @@ check 'mo_ci_changed: the probe line names the count, the older main parent, the
 check 'mo_ci_changed: exactly one update-branch, non-force, pinned to the original head, after every guard read' '[ "$(grep -c update-branch "$STUB_LOG")" = 1 ] && grep -q "^gh api -X PUT repos/.*/pulls/11173/update-branch -f expected_head_sha=$SHA$" "$STUB_LOG" && [ "$(grep -n "git/ref/heads/main" "$STUB_LOG" | tail -1 | cut -d: -f1)" -lt "$(grep -n update-branch "$STUB_LOG" | head -1 | cut -d: -f1)" ]'
 check 'mo_ci_changed: the helper ran once, read-only, bound to the older parent and the overlap-checked main' '[ "$(grep -c "^ci-inputs " "$STUB_LOG")" = 1 ] && grep -q "^ci-inputs -I .*pm-admit-ci-inputs.py --repo .* --base $STUB_LAG_SHA --main $STUB_MAIN_SHA" "$STUB_LOG"'
 check 'mo_ci_changed: the probe wrote nothing else: no label/PR/branch write, no skip-log audit line, no waiver or admission output, no refusal' '! grep -qE "$CI_WRITES" "$STUB_LOG" && [ "$(skiplog_lines)" = "$SKIPLOG_N" ] && ! grep -qE "12B_GATE|ADMITTED|MERGE_REF_RULE|MERGE_REF_VERIFIED|REFUSE" <<<"$OUT"'
-check 'mo_ci_changed: exactly one MAIN_MERGE_REASON, decision=merge reason=ci_input_changed files=2 (the CI input count), after the probe line and before MAIN_MERGE: performed' '[ "$(grep -c "^MAIN_MERGE_REASON" <<<"$OUT")" = 1 ] && grep -qx "MAIN_MERGE_REASON: decision=merge reason=ci_input_changed rule=62 head=$SHA main=$STUB_MAIN_SHA files=2" <<<"$OUT" && [ "$(grep -n "^STALE_REF_PROBE" <<<"$OUT" | cut -d: -f1)" -lt "$(grep -n "^MAIN_MERGE_REASON" <<<"$OUT" | cut -d: -f1)" ] && [ "$(grep -n "^MAIN_MERGE_REASON" <<<"$OUT" | cut -d: -f1)" -lt "$(grep -n "^MAIN_MERGE: performed" <<<"$OUT" | cut -d: -f1)" ]'
+check 'mo_ci_changed: exactly one MAIN_MERGE_REASON, decision=merge reason=ci_input files=2 (the CI input count), after the probe line and before MAIN_MERGE: performed' '[ "$(grep -c "^MAIN_MERGE_REASON" <<<"$OUT")" = 1 ] && grep -qx "MAIN_MERGE_REASON: decision=merge reason=ci_input rule=62 head=$SHA main=$STUB_MAIN_SHA files=2 shared=- nearest=-" <<<"$OUT" && [ "$(grep -n "^STALE_REF_PROBE" <<<"$OUT" | cut -d: -f1)" -lt "$(grep -n "^MAIN_MERGE_REASON" <<<"$OUT" | cut -d: -f1)" ] && [ "$(grep -n "^MAIN_MERGE_REASON" <<<"$OUT" | cut -d: -f1)" -lt "$(grep -n "^MAIN_MERGE: performed" <<<"$OUT" | cut -d: -f1)" ]'
 
 echo 'case: --merge-only, lagging test merge but no changed trusted CI input (and no overlap): skipped, nothing written'
 SKIPLOG_N=$(skiplog_lines)
 UPDATE_OK=1 LAG_CI_INPUTS_CHANGED='' run_mo mo_ci_unchanged
 assert_mo_skipped mo_ci_unchanged
 check 'mo_ci_unchanged: the guard did consult the helper once (the skip is a decision, not a shortcut), and the lagging waiver left no audit line' '[ "$(grep -c "^ci-inputs " "$STUB_LOG")" = 1 ]'
-check 'mo_ci_unchanged: MAIN_MERGE_REASON decision=skip (rule 62: no conflict, no overlap, no changed CI input), never decision=merge' 'grep -qx "MAIN_MERGE_REASON: decision=skip reason=no_conflict_no_overlap rule=62 head=$SHA main=$STUB_MAIN_SHA files=0" <<<"$OUT" && ! grep -q "decision=merge" <<<"$OUT"'
+check 'mo_ci_unchanged: MAIN_MERGE_REASON decision=skip (rule 62: no conflict, no overlap, no changed CI input), never decision=merge' 'grep -qx "MAIN_MERGE_REASON: decision=skip reason=none rule=62 head=$SHA main=$STUB_MAIN_SHA files=0 shared=- nearest=-" <<<"$OUT" && ! grep -q "decision=merge" <<<"$OUT"'
 
 echo 'case: --merge-only, conflict with main: still the non-force update-branch (conflict is a merge reason; the CI-input probe is not consulted)'
 HM_VALUE="$SHA CONFLICTING" S166_CASE=conflict GATE_MODE=none UPDATE_OK=1 run_script mo_conflict --merge-only 11173
 check 'mo_conflict: performed at the merged head with reason conflict' '[ "$RC" = 0 ] && grep -qx "MAIN_MERGE: performed head=$STUB_MERGED_SHA reason=conflict files=0" <<<"$OUT"'
 check 'mo_conflict: one update-branch pinned to the original head; no stale-ref guard read, no helper call' '[ "$(grep -c update-branch "$STUB_LOG")" = 1 ] && grep -q "update-branch -f expected_head_sha=$SHA$" "$STUB_LOG" && ! grep -q "^ci-inputs " "$STUB_LOG" && ! grep -q "git/ref/heads/main" "$STUB_LOG"'
-check 'mo_conflict: MAIN_MERGE_REASON decision=merge reason=conflict' 'grep -qx "MAIN_MERGE_REASON: decision=merge reason=conflict rule=62 head=$SHA main=$STUB_MAIN_SHA files=0" <<<"$OUT"'
+check 'mo_conflict: MAIN_MERGE_REASON decision=merge reason=conflict' 'grep -qx "MAIN_MERGE_REASON: decision=merge reason=conflict rule=62 head=$SHA main=$STUB_MAIN_SHA files=0 shared=- nearest=-" <<<"$OUT"'
 HM_VALUE="$SHA CONFLICTING" S166_CASE=conflict GATE_MODE=none run_script mo_conflict_rejected --merge-only 11173
 check 'mo_conflict_rejected: GitHub refuses the update -> REFUSE conflict, route to slot (exit 2), one update-branch attempt, no helper call' '[ "$RC" = 2 ] && grep -qx "REFUSE: conflict with main; route to slot" <<<"$OUT" && [ "$(grep -c update-branch "$STUB_LOG")" = 1 ] && ! grep -q "^ci-inputs " "$STUB_LOG"'
 
 echo 'case: --merge-only, ordinary file overlap is unchanged (merge; the CI-input probe is not consulted)'
 S166_CASE=overlap GATE_MODE=none run_script mo_overlap --merge-only 11173
 check 'mo_overlap: performed at the merged head with reason overlap, no stale-ref guard read, no helper call' '[ "$RC" = 0 ] && grep -qx "MAIN_MERGE: performed head=$STUB_MERGED_SHA reason=overlap files=1" <<<"$OUT" && ! grep -q "^ci-inputs " "$STUB_LOG" && ! grep -q "git/ref/heads/main" "$STUB_LOG"'
+
+echo 'case: --merge-only, rule-62 hunk amendment (Rajiv ts 1795964694.861379): a shared file whose hunks are far apart is not overlap; symbol and helper failure merge'
+S166_CASE=overlap HUNK_STUB='no_overlap 0 none lib/pr.ts:340' GATE_MODE=none run_script mo_hunk_far --merge-only 11173
+check 'mo_hunk_far: shared file, nearest hunk 340 lines away, no shared symbol -> skip, files=0, shared and nearest logged, no update-branch' '[ "$RC" = 0 ] && grep -qx "MAIN_MERGE_REASON: decision=skip reason=none rule=62 head=$SHA main=$STUB_MAIN_SHA files=0 shared=lib/pr.ts nearest=lib/pr.ts:340" <<<"$OUT" && ! grep -q update-branch "$STUB_LOG" && grep -q "^hunk-overlap -I .*pm-admit-hunk-overlap.py --repo .* --base $STUB_BASE_SHA --pr $SHA --main $STUB_MAIN_SHA --window 20" "$STUB_LOG"'
+S166_CASE=overlap HUNK_STUB='overlap 1 symbol lib/pr.ts:340@sym=saveDoc' GATE_MODE=none run_script mo_hunk_symbol --merge-only 11173
+check 'mo_hunk_symbol: far hunks but a shared top-level symbol -> merge, basis=symbol' '[ "$RC" = 0 ] && grep -qx "MAIN_MERGE_REASON: decision=merge reason=symbol rule=62 head=$SHA main=$STUB_MAIN_SHA files=1 shared=lib/pr.ts nearest=lib/pr.ts:340@sym=saveDoc" <<<"$OUT" && [ "$(grep -c update-branch "$STUB_LOG")" = 1 ]'
+for hs in fail 'garbage line'; do
+  S166_CASE=overlap HUNK_STUB="$hs" GATE_MODE=none run_script "mo_hunk_unknown_${hs// /_}" --merge-only 11173
+  check "mo_hunk_unknown ($hs): no evidence -> refuse without update-branch" '[ "$RC" = 2 ] && grep -qx "MAIN_MERGE_REASON: decision=refuse reason=none rule=62 head=$SHA main=$STUB_MAIN_SHA files=0 shared=lib/pr.ts nearest=-" <<<"$OUT" && ! grep -q update-branch "$STUB_LOG"'
+done
+S166_CASE=overlap HUNK_STUB='no_overlap 0 none lib/pr.ts:340' GATE_MODE=exempt run_script admission_hunk_far 11173
+check 'admission_hunk_far: far hunks are not overlap, so admission does not stop with NEEDS_MAIN_MERGE' '! grep -q NEEDS_MAIN_MERGE <<<"$OUT" && [ "$RC" != 20 ]'
 
 echo 'case: --merge-only, every other guard outcome stays the old no-write skip (fail closed): unreadable helper, overlap with the older parent, older parent not an ancestor, unreadable PR, main moved, timeout'
 SKIPLOG_N=$(skiplog_lines)
@@ -364,7 +384,7 @@ echo 'case: --merge-only --dry-run previews the decision and never calls update-
 SKIPLOG_N=$(skiplog_lines)
 UPDATE_OK=1 LAG_CI_INPUTS_CHANGED="$CI_TWO" run_mo mo_dry_ci --dry-run
 check 'mo_dry_ci: would attempt update-branch for ci_input_changed (2 inputs) at the current head and main, exit 0, nothing changed' '[ "$RC" = 0 ] && grep -qx "MAIN_MERGE: dry-run would attempt update-branch head=$SHA reason=ci_input_changed files=2 main=$STUB_MAIN_SHA (nothing was changed)" <<<"$OUT" && grep -q "^STALE_REF_PROBE ci_inputs_changed n=2 " <<<"$OUT"'
-check 'mo_dry_ci: the dry run prints the same MAIN_MERGE_REASON (decision=merge reason=ci_input_changed files=2) before the dry-run line' 'grep -qx "MAIN_MERGE_REASON: decision=merge reason=ci_input_changed rule=62 head=$SHA main=$STUB_MAIN_SHA files=2" <<<"$OUT" && [ "$(grep -n "^MAIN_MERGE_REASON" <<<"$OUT" | cut -d: -f1)" -lt "$(grep -n "^MAIN_MERGE: dry-run" <<<"$OUT" | cut -d: -f1)" ]'
+check 'mo_dry_ci: the dry run prints the same MAIN_MERGE_REASON (decision=merge reason=ci_input files=2) before the dry-run line' 'grep -qx "MAIN_MERGE_REASON: decision=merge reason=ci_input rule=62 head=$SHA main=$STUB_MAIN_SHA files=2 shared=- nearest=-" <<<"$OUT" && [ "$(grep -n "^MAIN_MERGE_REASON" <<<"$OUT" | cut -d: -f1)" -lt "$(grep -n "^MAIN_MERGE: dry-run" <<<"$OUT" | cut -d: -f1)" ]'
 check 'mo_dry_ci: no update-branch, no PR/label/branch write, no skip-log audit line, no fetch of the PR head after a merge' '! grep -q update-branch "$STUB_LOG" && ! grep -qE "$CI_WRITES" "$STUB_LOG" && [ "$(skiplog_lines)" = "$SKIPLOG_N" ] && ! grep -q "fetch -q --no-tags origin refs/pull/" "$STUB_LOG"'
 UPDATE_OK=1 LAG_CI_INPUTS_CHANGED='' run_mo mo_dry_unchanged --dry-run
 assert_mo_skipped mo_dry_unchanged
@@ -1223,7 +1243,7 @@ mk_pr_inputs_repo mo_perf; real_main_change .github/workflows/perf.yml
 SKIPLOG_N=$(skiplog_lines)
 LAG_REAL_REPO="$REAL_REPO" LAG_REAL_BASE="$REAL_BASE" LAG_REAL_MAIN="$REAL_MAIN" MO_MAIN_FILES='.github/workflows/perf.yml\n' run_mo mo_real_perf_only
 assert_mo_skipped mo_real_perf_only
-check 'mo_real_perf_only: the real helper ran once; the reason line is decision=skip, and the lagging waiver left no audit line' '[ "$(grep -c "^ci-inputs " "$STUB_LOG")" = 1 ] && grep -qx "MAIN_MERGE_REASON: decision=skip reason=no_conflict_no_overlap rule=62 head=$SHA main=$STUB_MAIN_SHA files=0" <<<"$OUT"'
+check 'mo_real_perf_only: the real helper ran once; the reason line is decision=skip, and the lagging waiver left no audit line' '[ "$(grep -c "^ci-inputs " "$STUB_LOG")" = 1 ] && grep -qx "MAIN_MERGE_REASON: decision=skip reason=none rule=62 head=$SHA main=$STUB_MAIN_SHA files=0 shared=- nearest=-" <<<"$OUT"'
 mk_pr_inputs_repo mo_ci; real_main_change .github/workflows/ci.yml
 SKIPLOG_N=$(skiplog_lines)
 UPDATE_OK=1 LAG_REAL_REPO="$REAL_REPO" LAG_REAL_BASE="$REAL_BASE" LAG_REAL_MAIN="$REAL_MAIN" MO_MAIN_FILES='.github/workflows/ci.yml\n' run_mo mo_real_ci_yml
