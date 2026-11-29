@@ -1003,3 +1003,7 @@ The corruption-only rule governs rejection of model content on content/quality g
 
 ## No in-memory downloads in the web tier (Mandatory; rule 63)
 Source: Rajiv, C0ALZJHGE49 thread 1795181725.229099, ts 1795188984.117549: "add a product rule. no in memory downloads. all downloads should be in modal backend.". BLOCK/REQUEST_CHANGES any plan or diff that downloads/streams external content (user/partner URLs, documents, audio, drafts) inside app/api/**, app/actions/**, middleware or a Cloudflare Worker. Required: the web tier validates shape and stores/forwards the URL or R2 key; Modal downloads (cap, no redirects, private IPs refused) → R2 → process; browser uploads go direct to R2. Test shape: route test proves no fetch of the supplied URL; Modal test enforces cap/redirect/private-IP refusal. See ~/.claude/rules/63-heydonna-downloads-in-modal.md.
+
+
+## Rule-citation gate (Rajiv D0AMF0XE6TS thread 1795925515.846139, ts 1795931352.298049)
+Outcome first. A BLOCK / REVISE / REQUEST_CHANGES finding must quote the exact rule line (file + text) that requires it, and say what concrete harm happens without it. A finding with no rule line is a FOLLOW_UP, not a blocker. Freeze findings: the M88 freeze (ADR §6) blocks only ADDITIONS of save flags, reason codes or env reads; deletions, and existing codes a PR keeps using, are not freeze breaches.

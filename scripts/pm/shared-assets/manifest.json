@@ -15,7 +15,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-review-agents",
-      "sha256": "6b327cf6c93307e81d4cae9baf2f818c19a9924e739e4d996e4bb11d5eadcfa9",
+      "sha256": "5563237da136bdc81f33e1227cc610b7a0ca5d9e1ac929032e840d25e23906a0",
       "source_path": "claude/agents/codex-code-reviewer.md"
     },
     {
@@ -24,7 +24,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-review-agents",
-      "sha256": "4e300862d5a175c16a4ff897b7ed4c0ae25c1898affe9498ff2d45cef2494b6e",
+      "sha256": "e985e511fc049bef3305a81c409bba99bf4c82421127d38de1a8b1d60db81d6d",
       "source_path": "claude/agents/codex-plan-reviewer.md"
     },
     {
@@ -42,7 +42,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-planning-agents",
-      "sha256": "e07b83471b0941762c5381714d376d77da6f98bbf8e6b12dd64d7996b32167ac",
+      "sha256": "ef425729c8fddf507b1085db55f09921a733b3b5cad64f2c9c2a46988431a0b7",
       "source_path": "claude/agents/hd-planner.md"
     },
     {
@@ -60,7 +60,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-review-agents",
-      "sha256": "a02507cac03bfcc74f1e9d09384a4741bb9a3914bd788cd94c4a77db2848a38e",
+      "sha256": "ec5d3a320374bf468e4eceda53b6de2885f1f1c1ff33465d1a9651334402cc8f",
       "source_path": "claude/agents/pm-admission-reviewer.md"
     },
     {
@@ -402,7 +402,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-pm-buddhi",
-      "sha256": "5b8eee3debb6113886de1fc04e22d2d88b9f1708145a934658961b2c65c58bc3",
+      "sha256": "ed6d3ed5a64d0cd60d8f92b8325c251fdf684bfe3d5f00243ddfb9539537ba49",
       "source_path": "claude/rules/20-buddhi-pm.md"
     },
     {

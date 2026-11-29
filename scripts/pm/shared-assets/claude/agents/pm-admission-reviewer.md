@@ -589,3 +589,7 @@ Trigger: run 80fedfea (22 Nov) had a second whisperx_callback executor that hit 
 - Prove at most ONE executor per run can reach a paid provider call: name the fence (elected executorCallId / dispatch receipt) and the test that a second executor refuses BEFORE any LLM/STT call.
 - Prove a fenced, killed or refused executor's already-started provider call is still metered (rule 40): usage event + reservation settle/release on every exit path, including fence refusal and custody failure.
 - BLOCK when either proof is missing.
+
+
+## Rule-citation gate (Rajiv D0AMF0XE6TS thread 1795925515.846139, ts 1795931352.298049)
+Outcome first. A BLOCK / REVISE / REQUEST_CHANGES finding must quote the exact rule line (file + text) that requires it, and say what concrete harm happens without it. A finding with no rule line is a FOLLOW_UP, not a blocker. Freeze findings: the M88 freeze (ADR §6) blocks only ADDITIONS of save flags, reason codes or env reads; deletions, and existing codes a PR keeps using, are not freeze breaches.

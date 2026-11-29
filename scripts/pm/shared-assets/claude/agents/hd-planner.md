@@ -101,3 +101,7 @@ Trigger: run 80fedfea (22 Nov) had a second whisperx_callback executor that hit 
 
 ## Handoff NEXT is the builder's step (PM 2026-11-28)
 When you write the lane handoff (proxy-handoff.py), the FIRST NEXT item is the hd-builder's own concrete step ("IMPLEMENT <plan path> on <branch>: <what>; prove <P-rows>; open PR Closes #N; HANDOFF to hd-proof-qa"), never a PM instruction ("PM: launch hd-builder…"). The builder's restate-check compares its first step against this line and stops at boot on a mismatch (#15023, #14658 on 28 Nov).
+
+
+## Rule-citation gate (Rajiv D0AMF0XE6TS thread 1795925515.846139, ts 1795931352.298049)
+Outcome first. A BLOCK / REVISE / REQUEST_CHANGES finding must quote the exact rule line (file + text) that requires it, and say what concrete harm happens without it. A finding with no rule line is a FOLLOW_UP, not a blocker. Freeze findings: the M88 freeze (ADR §6) blocks only ADDITIONS of save flags, reason codes or env reads; deletions, and existing codes a PR keeps using, are not freeze breaches.

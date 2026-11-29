@@ -902,3 +902,7 @@ Enumerate EVERY new or changed `raise`, validator failure, strict-parse reject, 
 
 ## Rule 36 check (Rajiv 2026-11-20, C0ALZJHGE49 thread 1795181725.229099; #14295 → #14393)
 BLOCK any plan or diff that downloads, fetches, parses or processes external content (or calls an LLM/provider) inside a Next route, server action or Cloudflare Worker. The web tier only authenticates, validates shape and forwards; the work runs in Modal (rule 36). Compare with the existing audioUrl path (URL stored, Modal fetches) and cite it.
+
+
+## Rule-citation gate (Rajiv D0AMF0XE6TS thread 1795925515.846139, ts 1795931352.298049)
+Outcome first. A BLOCK / REVISE / REQUEST_CHANGES finding must quote the exact rule line (file + text) that requires it, and say what concrete harm happens without it. A finding with no rule line is a FOLLOW_UP, not a blocker. Freeze findings: the M88 freeze (ADR §6) blocks only ADDITIONS of save flags, reason codes or env reads; deletions, and existing codes a PR keeps using, are not freeze breaches.
