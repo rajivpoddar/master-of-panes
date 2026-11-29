@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Integrate main into an overlapping PR head (merge-only helper). It NEVER dispatches CI/E2E.
+"""Integrate main when the shared Rule 62 probe requires it (merge-only helper). Never dispatches CI/E2E.
 
 CI/E2E admission is PM-owned (Rajiv ts 1795848120.047269: "cto is not supposed to admit ci at all, only do merges"):
 run ~/.claude/scripts/ci/pm-admit-ci.sh <PR>, the only path that dispatches CI/E2E (one paid round per PR).
@@ -304,15 +304,18 @@ def _fetch_head_and_main(checkout, head, main, branch):
                    cwd=checkout, timeout=remaining)
 
 
+def rule62_overlap_helper():
+    # The manifest installs the same helper PM uses, not a CTO copy or code from the app checkout.
+    if CODEX_ROOT.parent.name == "shared-assets":
+        claude = CODEX_ROOT.parent / "claude"
+    else:
+        claude = CODEX_ROOT.parent / ".claude"
+    return claude / "scripts/ci/pm-admit-hunk-overlap.py"
+
+
 def main_integration_reason(pr, main, expected_base, checkout):
-    """Fetch the pinned commits once; reuse them if an overlap needs integration."""
+    """Fetch the pinned commits once; reuse them if Rule 62 requires integration."""
     head, branch = pr["head"]["sha"], pr["head"]["ref"]
-
-    def paths(base, tip):
-        # C-quoted paths are one record per line, including embedded newlines.
-        return set(command("git", "-c", "core.quotePath=true", "diff", "--no-renames",
-                           "--name-only", base, tip, "--", cwd=checkout).splitlines())
-
     try:
         command("git", "init", "--quiet", checkout)
         command("git", "remote", "add", "origin", f"https://github.com/{REPO}.git", cwd=checkout)
@@ -329,7 +332,16 @@ def main_integration_reason(pr, main, expected_base, checkout):
             raise Refusal(result.stderr.strip() or f"merge-tree exited {result.returncode}")
         if not re.fullmatch(r"[0-9a-f]{40}", result.stdout.strip()):
             raise Refusal("MAIN_PROBE_INCOMPLETE_MERGE")
-        return "overlap" if paths(expected_base, head) & paths(expected_base, main) else None
+        receipt = command(sys.executable, "-I", str(rule62_overlap_helper()), "--repo", checkout,
+                          "--base", expected_base, "--pr", head, "--main", main, "--window", "20",
+                          cwd=checkout, timeout=25).strip()
+        if re.fullmatch(r"no_overlap 0 none \S+", receipt):
+            return None
+        if re.fullmatch(r"overlap [1-9][0-9]* (hunk|symbol) \S+", receipt):
+            return "overlap"
+        if re.fullmatch(r"unknown 0 ownership \S+", receipt):
+            return "ownership_unknown"
+        raise Refusal("RULE62_OVERLAP_UNVERIFIED")
     except (Refusal, OSError, subprocess.TimeoutExpired) as exc:
         raise Refusal(f"MAIN_MERGE_PROBE_FAILED: {exc}") from exc
 
@@ -368,16 +380,17 @@ def admit(number, head, apply=False, integrate_only=False, no_update=False, *,
             reason = main_integration_reason(pr, main, base, checkout)
             if reason == "conflict":
                 raise Refusal("CONFLICT_WITH_MAIN: route to PR owner")
-            if reason == "overlap":
+            if reason in ("overlap", "ownership_unknown"):
                 if no_update:
-                    raise Refusal("MAIN_INTEGRATION_REQUIRED: --no-update cannot admit an overlapping head")
+                    raise Refusal(f"MAIN_INTEGRATION_REQUIRED: --no-update; rule62_reason={reason}")
                 # An unresolved run still owns its head. A stale label alone
                 # does not block a required integration.
                 prior = existing(pr)
                 if prior and prior.get("runs"):
                     return {"status": "ALREADY_ADMITTED", "head": head, **prior}
                 if not apply:
-                    return {"status": "MAIN_INTEGRATION_REQUIRED", "head": head, "main": main}
+                    return {"status": "MAIN_INTEGRATION_REQUIRED", "head": head, "main": main,
+                            "rule62_reason": reason}
                 head = integrate(pr, main, checkout)
                 if integrate_only:
                     if api("git/ref/heads/main")["object"]["sha"] != main:

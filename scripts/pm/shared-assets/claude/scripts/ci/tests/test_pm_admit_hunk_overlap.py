@@ -34,6 +34,12 @@ def base_lines():
     return out
 
 
+def template_lines():
+    return ['export function editorConfig() {', '  const version = 1;', '  const help = `'] + [
+        'Line of help copy %d' % i for i in range(1, 40)
+    ] + ['`;', '  // Display copy to the editor.', '  return { version, help };', '}']
+
+
 def edit(lines, lineno, text):
     new = list(lines)
     new[lineno - 1] = text
@@ -135,7 +141,17 @@ class HelperDecisionTest(unittest.TestCase):
         f = self.fx(edit(b, 10, '  const v8 = 800;'), edit(b, 150, '  const v48 = 4800;'))
         self.assertEqual(f.helper(), 'no_overlap 0 none lib/editor.ts:140')
 
-    def test_c_far_hunks_share_symbol_from_hunk_headers(self):
+    def test_template_literal_does_not_hide_enclosing_symbol(self):
+        b = template_lines()
+        f = self.fx(edit(b, 2, '  const version = 2;'), edit(b, 45, '  return { help, version };'), base=b)
+        self.assertEqual(f.helper(), 'overlap 1 symbol lib/editor.ts:43@sym=editorConfig')
+
+    def test_indeterminate_typescript_ownership_is_unknown(self):
+        b = ['// filler %d' % i for i in range(100)]
+        f = self.fx(edit(b, 10, '// PR'), edit(b, 31, '// main'), base=b)
+        self.assertEqual(f.helper(), 'unknown 0 ownership lib/editor.ts:21')
+
+    def test_c_far_hunks_share_symbol_from_source_ranges(self):
         b = base_lines()
         f = self.fx(edit(b, 10, '  const v8 = 800;'), edit(b, 90, '  const v88 = 8800;'))
         self.assertEqual(f.helper(), 'overlap 1 symbol lib/editor.ts:80@sym=alpha')
@@ -147,8 +163,8 @@ class HelperDecisionTest(unittest.TestCase):
 
     def test_b_window_boundary_21_lines_is_not_overlap(self):
         b = ['// filler %d' % i for i in range(100)]
-        f = self.fx(edit(b, 10, '// PR'), edit(b, 31, '// main'), base=b)
-        self.assertEqual(f.helper(), 'no_overlap 0 none lib/editor.ts:21')
+        f = self.fx(edit(b, 10, '// PR'), edit(b, 31, '// main'), path='lib/editor.txt', base=b)
+        self.assertEqual(f.helper(), 'no_overlap 0 none lib/editor.txt:21')
 
     def test_b_pure_insertion_next_to_edit_overlaps(self):
         b = base_lines()
@@ -192,8 +208,8 @@ class MergeOnlyDecisionTest(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def run_case(self, pr, main, mergeable='MERGEABLE'):
-        f = Fixture(self.tmp, pr, main)
+    def run_case(self, pr, main, mergeable='MERGEABLE', *, base=None):
+        f = Fixture(self.tmp, pr, main, base=base)
         r = f.merge_only_dry_run(mergeable)
         with open(f.calls) as fh:
             calls = fh.read()
@@ -204,23 +220,31 @@ class MergeOnlyDecisionTest(unittest.TestCase):
     def test_a_shared_file_disjoint_hunks_skips(self):
         b = base_lines()
         f, out = self.run_case(edit(b, 10, '  const v8 = 800;'), edit(b, 150, '  const v48 = 4800;'))
-        self.assertEqual(reason_line(out), 'MAIN_MERGE_REASON: decision=skip reason=no_conflict_no_overlap rule=62 head=%s main=%s '
+        self.assertEqual(reason_line(out), 'MAIN_MERGE_REASON: decision=skip reason=none rule=62 head=%s main=%s '
                          'files=0 shared=lib/editor.ts nearest=lib/editor.ts:140' % (f.head, f.main))
         self.assertIn('MAIN_MERGE: skipped head=%s reason=no_conflict_no_overlap' % f.head, out.splitlines())
 
     def test_b_hunks_within_20_merges(self):
         b = base_lines()
         f, out = self.run_case(edit(b, 10, '  const v8 = 800;'), edit(b, 25, '  const v23 = 2300;'))
-        self.assertEqual(reason_line(out), 'MAIN_MERGE_REASON: decision=merge reason=overlap rule=62 head=%s main=%s '
+        self.assertEqual(reason_line(out), 'MAIN_MERGE_REASON: decision=merge reason=hunk rule=62 head=%s main=%s '
                          'files=1 shared=lib/editor.ts nearest=lib/editor.ts:15' % (f.head, f.main))
         self.assertIn('MAIN_MERGE: dry-run would attempt update-branch head=%s reason=overlap files=1 main=%s (nothing was changed)'
                       % (f.head, f.main), out.splitlines())
 
     def test_c_shared_symbol_far_apart_merges(self):
-        b = base_lines()
-        f, out = self.run_case(edit(b, 90, '  const v88 = 8800;'), edit(b, 1, 'export function alpha(opts) {'))
-        self.assertEqual(reason_line(out), 'MAIN_MERGE_REASON: decision=merge reason=overlap rule=62 head=%s main=%s '
-                         'files=1 shared=lib/editor.ts nearest=lib/editor.ts:89@sym=alpha' % (f.head, f.main))
+        b = template_lines()
+        f, out = self.run_case(edit(b, 2, '  const version = 2;'), edit(b, 45, '  return { help, version };'), base=b)
+        self.assertEqual(reason_line(out), 'MAIN_MERGE_REASON: decision=merge reason=symbol rule=62 head=%s main=%s '
+                         'files=1 shared=lib/editor.ts nearest=lib/editor.ts:43@sym=editorConfig' % (f.head, f.main))
+        self.assertIn('MAIN_MERGE: dry-run would attempt update-branch head=%s reason=overlap files=1 main=%s (nothing was changed)'
+                      % (f.head, f.main), out.splitlines())
+
+    def test_indeterminate_ownership_requires_integration(self):
+        b = ['// filler %d' % i for i in range(100)]
+        f, out = self.run_case(edit(b, 10, '// PR'), edit(b, 31, '// main'), base=b)
+        self.assertEqual(reason_line(out), 'MAIN_MERGE_REASON: decision=merge reason=ownership rule=62 head=%s main=%s '
+                         'files=0 shared=lib/editor.ts nearest=lib/editor.ts:21' % (f.head, f.main))
 
     def test_d_github_conflict_merges(self):
         b = base_lines()

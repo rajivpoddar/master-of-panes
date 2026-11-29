@@ -54,8 +54,9 @@ into dashboard-shell or repeated image-inspection requirements, and non-UI
 PR Merges remains the sole merge executor. Ordinary merges use this skill's
 `scripts/merge.py`: require genuine exact-head required CI/E2E execution green
 or its supported exact-head classifier exemption, plus the existing review,
-product-safety and later-main overlap checks. Do not invoke retired `.claude`
-PM-conveyor or pre-merge guard layers.
+product-safety and the [shared Rule 62 final-merge probe](../heydonna-cto-pr-merge/SKILL.md#required-non-overlap-gate).
+Use that same pinned-head probe on the emergency path below. Do not invoke
+retired PM-conveyor or pre-merge guard layers.
 
 An emergency exception requires verified current human Rajiv authority
 (`UEQTTB97A`), bound to the source channel/thread/event, requested PR, approved

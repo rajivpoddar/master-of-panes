@@ -9,8 +9,8 @@
 #   from the live PR or head is refused (exit 10) before any ledger row, claim or label is written. The grant id stays cto:<slack ts> (ledger and claim file unchanged).
 # Pre-review: pm-admit-ci.sh --merge-only <PR> integrates main if S166 requires it; never admits CI/E2E.
 # Main merge is SEPARATE from CI admission (MoP S97; Rajiv D0AMF0XE6TS thread 1795811809.236479, ts 1795829276.231109: "merge main should be separated out from ci admit"; S173):
-#  - A plain `pm-admit-ci.sh <PR>` NEVER merges main. When rule 62 says a merge is needed (conflict, file overlap, or a changed trusted CI input) it stops BEFORE any dispatch, label or PR write
-#    with ONE line `NEEDS_MAIN_MERGE pr=<n> reason=<conflict|overlap|ci_input_changed> files=<n>` and exits 20. With no merge needed it admits exactly as before.
+#  - A plain `pm-admit-ci.sh <PR>` NEVER merges main. A conflict, hunk/symbol overlap, indeterminate symbol ownership, or changed trusted CI input stops it BEFORE any dispatch, label or PR write
+#    with ONE line `NEEDS_MAIN_MERGE pr=<n> reason=<conflict|overlap|ownership_unknown|ci_input_changed> files=<n>` and exit 20. With no merge needed it admits exactly as before.
 #  - The merge is the separate command `pm-admit-ci.sh --merge-only <PR>`: non-force update-branch pinned to the reviewed head, dispatches NO CI/E2E, verifies the PR's own diff is byte-identical
 #    (literal `git diff --no-ext-diff` hunks, before vs after, byte-compared; no whitespace normalization), requires the merged head's parents to be EXACTLY the pinned PR head and the probed origin/main sha (a descendant of it never carries) and its tree to equal `git merge-tree --write-tree <pinned head> <probed main>` (else one `CARRY_REFUSED` line and patch_id_same=no), and prints `MERGED_MAIN pr=<n> head=<sha> pre_head=<sha> main_parent=<sha> patch_id_same=<yes|no>`, binding the receipt to the pinned PR head and the verified main parent. Re-run plain admission on the resulting head afterwards.
 #  - Every other gate (12b, admission round breaker, cap override, MERGE_REF_VERIFIED) is unchanged. Exit 20 = needs main merge.
@@ -534,7 +534,8 @@ main_merge_probe() {
   local head="$1" mergeable="$2" main base pr_files main_files overlap count=0 rc=0 reason basis=none shared=- nearest=- hres hdec=no_overlap hn=0
   git -C "$MAIN_REPO" fetch -q --no-tags origin +refs/heads/main:refs/remotes/origin/main "refs/pull/$PR/head" || return 1
   main=$(git -C "$MAIN_REPO" rev-parse --verify 'origin/main^{commit}') || return 1
-  base=$(git -C "$MAIN_REPO" merge-base "$main" "$head") || return 1
+  base=$(git -C "$MAIN_REPO" merge-base --all "$main" "$head") || return 1
+  [[ "$base" =~ ^[0-9a-f]{40}$ ]] || return 1
   # C-quoted names are one path per line even with embedded newlines. Include both sides of renames.
   # Check the sorts directly: a failure inside process substitution is invisible to comm.
   pr_files=$(git -C "$MAIN_REPO" -c core.quotePath=true diff --no-renames --name-only "$base" "$head" -- | LC_ALL=C sort -u) || return 1
@@ -543,11 +544,11 @@ main_merge_probe() {
   if [ -n "$overlap" ]; then count=$(printf '%s\n' "$overlap" | wc -l | tr -d ' ') || return 1; fi
   # Rule 62 amendment (Rajiv D0AMF0XE6TS thread 1795963638.537719, ts 1795964694.861379 "Yes"): overlap is counted by changed HUNKS, not files.
   # A file both sides changed overlaps only when a main hunk lies within 20 lines of a PR hunk (merge-base coordinates) or both sides change the
-  # same top-level symbol. Missing evidence can refuse the decision, but cannot authorize an update-branch.
+  # same top-level symbol. Indeterminate ownership requires integration; a failed diff or helper cannot authorize a write.
   if [ "$count" -gt 0 ]; then
     shared=$(printf '%s\n' "$overlap" | tr ' \t,' '___' | paste -sd, -)
     if hres=$(timeout --kill-after=5 "$OVERLAP_TIMEOUT" python3 -I "$SCRIPT_DIR/pm-admit-hunk-overlap.py" --repo "$MAIN_REPO" --base "$base" --pr "$head" --main "$main" --window 20 2>/dev/null) \
-       && [[ "$hres" =~ ^(overlap\ [1-9][0-9]*\ (hunk|symbol)|(no_overlap|unknown)\ 0\ none)\ [^[:space:]]+$ ]]; then
+       && [[ "$hres" =~ ^(overlap\ [1-9][0-9]*\ (hunk|symbol)|no_overlap\ 0\ none|unknown\ 0\ (none|ownership))\ [^[:space:]]+$ ]]; then
       read -r hdec hn basis nearest <<<"$hres"
     else hdec=unknown; fi
   fi
@@ -561,7 +562,8 @@ main_merge_probe() {
     0) case "$hdec" in
          overlap) reason=overlap; count=$hn ;;
          no_overlap) reason=no_conflict_no_overlap; count=0 ;;
-         unknown) reason=overlap_unverified; count=0 ;;
+         unknown) if [ "$basis" = ownership ]; then reason=ownership_unknown; count=0
+                  else reason=overlap_unverified; count=0; fi ;;
        esac ;;
     *) return 1 ;;  # A failed probe is not evidence of a conflict or a clean merge.
   esac
@@ -615,9 +617,10 @@ plan_main_merge() {
 # is UNKNOWN and refuses (fail closed): the helper resolves the FULL operand, including a REV:PATH held in a shell variable or a step env entry, and exits 1 with no
 # stdout for anything it cannot resolve (CTO REVISE of MoP ce4f381b, ts 1795629066.866119: an unresolved variable-held read was skipped and the empty result read as eligible). The ancestry, file and input reads are local git reads under the
 # same deadline (no new GitHub read). The rule that admitted the PR is printed as MERGE_REF_RULE and, for the waiver, appended to pm-admit-skip.log; the waiver's
-# receipt is rule=stale_merge_ref_waived:no_overlap.
+# receipt is rule=stale_merge_ref_waived:no_overlap. This is deliberately a whole-file CI evidence boundary, NOT a Rule 62 integration decision.
+# A disjoint same-file edit can preserve the head but still disqualify an older test merge. The trusted-CI-input guard stays independent of hunk ownership.
 stale_refuse() {
-  echo "REFUSE stale_merge_ref #$PR: $1. Admission needs the PR's test merge built on the overlap-checked main $OVERLAP_MAIN_SHA, or on an older ancestor of it whose later changes touch none of this PR's files, and made NO change to the PR (no PR state change, no main merge, no push). Re-run admission; if the overlap list above is non-empty, merge main into the PR branch (non-force); if it keeps refusing, report it to the CTO"
+  echo "REFUSE stale_merge_ref #$PR: $1. Admission needs the PR's test merge built on the overlap-checked main $OVERLAP_MAIN_SHA, or an older ancestor that passes the whole-file and trusted-CI-input checks. This refusal made NO change to the PR. Re-run admission once GitHub refreshes the test merge; if it keeps refusing, report it to the CTO. A shared file alone does not authorize main integration"
   exit 3
 }
 # stale_read <cmd...>: ONE read bounded by the remaining deadline. Prints stdout; returns 1 (UNKNOWN) when there is no timeout binary, the
@@ -768,8 +771,8 @@ if [ "$MERGE_ONLY" = 1 ]; then
   read_pr_head
   plan_main_merge
   # One machine-readable decision line for every outcome (rule 62: merge main only on conflict or overlap; lanes go through this overlap check, never merge main by hand).
-  # reason= is conflict | overlap | ci_input_changed (main changed a trusted CI input, see the stale-ref guard) | no_conflict_no_overlap (skip). files= is the overlap count
-  # (the changed CI input count for ci_input_changed). The existing MAIN_MERGE: lines below are unchanged.
+  # MAIN_MERGE_REASON uses the diagnostic basis (conflict, hunk, symbol, ownership, ci_input, or none).
+  # The legacy MAIN_MERGE lines separately use the action reason (e.g. overlap for hunk/symbol).
   if [ "$MERGE_REASON" = no_conflict_no_overlap ]; then
     if ci_input_probe; then
       # A changed trusted CI input is an overlap-class reason: the PR's lagging test merge ran the older selection, GitHub will not rebuild it, and only a

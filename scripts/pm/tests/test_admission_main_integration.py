@@ -30,7 +30,7 @@ def record(*args):
 
 
 def stub_git(args):
-    if args[:1] == ["-C"]:
+    if args[:2] == ["-C", "/Users/rajiv/Downloads/projects/heydonna-app"]:
         args[1] = os.environ["FIXTURE_CLONE"]
     if args[:3] == ["remote", "add", "origin"]:
         args[3] = os.environ["FIXTURE_ORIGIN"]
@@ -108,7 +108,7 @@ def stub_gh(args):
 
 class AdmissionMainIntegrationTests(unittest.TestCase):
     def run_cli(self, lane, scenario, no_update, *, rounds=0, override=None, wrong_head=False,
-                audit_available=True, apply=True, integrate_only=False):
+                audit_available=True, apply=True, integrate_only=False, merge_only_dry=False):
         with tempfile.TemporaryDirectory(prefix="mop-admission-fixture-") as directory:
             root = Path(directory)
             origin, checkout, bin_dir = (root / name for name in ("origin", "checkout", "bin"))
@@ -134,6 +134,19 @@ class AdmissionMainIntegrationTests(unittest.TestCase):
             shared = origin / "shared.txt"
             middle = "\n".join(f"unchanged {n}" for n in range(12)) + "\n"
             shared.write_text("first\n" + middle + "last\n")
+            editor = origin / "editor.ts"
+            source = ['export function editorConfig() {', '  const version = 1;', '  const help = `'] + [
+                f'Line of help copy {i}' for i in range(1, 40)
+            ] + ['`;', '  // Display copy to the editor.', '  return { version, help };', '}',
+                 'export const other = 1;']
+
+            def write_editor(line=None, replacement=None):
+                lines = list(source)
+                if line is not None:
+                    lines[line - 1] = replacement
+                editor.write_text('\n'.join(lines) + '\n')
+
+            write_editor()
             local_git("-C", str(origin), "add", ".")
             local_git("-C", str(origin), "commit", "-qm", "base")
             local_git("-C", str(origin), "switch", "-qc", "topic")
@@ -141,6 +154,8 @@ class AdmissionMainIntegrationTests(unittest.TestCase):
                 shared.write_text("first\n" + middle + "topic last\n")
             elif scenario == "conflict":
                 shared.write_text("topic first\n" + middle + "last\n")
+            elif scenario in ("template", "far"):
+                write_editor(2, '  const version = 2;')
             else:
                 (origin / "topic.txt").write_text("disjoint\n")
             local_git("-C", str(origin), "add", ".")
@@ -148,7 +163,12 @@ class AdmissionMainIntegrationTests(unittest.TestCase):
             old = local_git("-C", str(origin), "rev-parse", "HEAD")
             local_git("-C", str(origin), "update-ref", PR_REF, old)
             local_git("-C", str(origin), "switch", "-q", "main")
-            shared.write_text("main first\n" + middle + "last\n")
+            if scenario == "template":
+                write_editor(45, '  return { help, version };')
+            elif scenario == "far":
+                write_editor(47, 'export const other = 2;')
+            else:
+                shared.write_text("main first\n" + middle + "last\n")
             local_git("-C", str(origin), "commit", "-qam", "main moved")
             main = local_git("-C", str(origin), "rev-parse", "HEAD")
             local_git("clone", "-q", str(origin), str(checkout))
@@ -159,7 +179,10 @@ class AdmissionMainIntegrationTests(unittest.TestCase):
                 shim.write_text(f"#!/bin/sh\n{target}\n")
                 shim.chmod(0o700)
             env["PATH"] = str(bin_dir) + os.pathsep + env["PATH"]
-            if lane == "pm":
+            if lane == "pm" and merge_only_dry:
+                # This is also the exact production command used by the final-merge skill.
+                cmd = ["bash", str(PM), "--merge-only", PR, "--dry-run"]
+            elif lane == "pm":
                 # Stub only the independent 12b check; execute the unmodified admission CLI bytes.
                 shutil.copyfile(PM, root / PM.name)
                 for helper in ("pm-admit-cap.py", "pm-admit-paid-round.py", "pm-admit-verdict.py"):
@@ -224,6 +247,32 @@ class AdmissionMainIntegrationTests(unittest.TestCase):
         result, old, final, effects = self.run_cli("cto", "disjoint", False, integrate_only=True, apply=False)
         self.assertEqual(json.loads(result.stdout)["status"], "READY_TO_ADMIT")
         self.assertEqual(effects, [])
+
+    def test_rule62_integration_and_final_merge_agree(self):
+        for scenario, decision, reason in (("template", "merge", "symbol"), ("far", "skip", "none"),
+                                            ("conflict", "merge", "conflict"),
+                                            ("reported_conflict", "merge", "conflict")):
+            with self.subTest(scenario=scenario):
+                pm, old, final, effects = self.run_cli("pm", scenario, False, merge_only_dry=True)
+                self.assertEqual(pm.returncode, 0, pm.stdout + pm.stderr)
+                self.assertIn(f"MAIN_MERGE_REASON: decision={decision} reason={reason} rule=62 head={old}", pm.stdout)
+                self.assertEqual((final, effects), (old, []))
+
+                cto, old, final, effects = self.run_cli("cto", scenario, False, integrate_only=True)
+                receipt = json.loads(cto.stdout)
+                if scenario == "template":
+                    self.assertEqual(cto.returncode, 0, cto.stderr)
+                    self.assertEqual(receipt["status"], "MAIN_INTEGRATED")
+                    self.assertNotEqual(final, old)
+                    self.assertEqual(effects, [["integration", final]])
+                elif scenario == "far":
+                    self.assertEqual(cto.returncode, 0, cto.stderr)
+                    self.assertEqual(receipt["status"], "MAIN_INTEGRATION_NOT_REQUIRED")
+                    self.assertEqual((receipt["head"], final, effects), (old, old, []))
+                else:
+                    self.assertEqual(cto.returncode, 2, cto.stderr)
+                    self.assertIn("CONFLICT_WITH_MAIN", receipt["reason"])
+                    self.assertEqual((final, effects), (old, []))
 
     def test_pm_admission_only_labels_a_head_with_a_clean_or_confirmed_plan(self):
         for scenario in ("disjoint", "overlap", "conflict", "reported_conflict", "probe_error", "unconfirmed"):

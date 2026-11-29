@@ -85,33 +85,29 @@ a resolved reviewer patch is not a fabricated literal PASS.
 
 ### Required non-overlap gate
 
-Bind the current remote `main` commit and its actual merge base with the
-authorized PR head. Compare **two diffs from that same base**: base-to-PR
-authored changes and base-to-current-main changes. Do not use a two-dot
-main-to-PR diff that misattributes main's advancement to the PR.
+Use the same read-only Rule 62 decision as PM integration; do not substitute
+an any-shared-file check or Git's hunk headings:
 
 ```bash
-MAIN_SHA=$(gh api "repos/$REPO/commits/main" --jq .sha) || exit 1
-BASE=$(git merge-base "$AUTHORIZED_HEAD" "$MAIN_SHA") || exit 1
-git diff --no-ext-diff --find-renames --unified=0 "$BASE" "$AUTHORIZED_HEAD"
-git diff --no-ext-diff --find-renames --unified=0 "$BASE" "$MAIN_SHA"
+MAIN_SHA=$(gh api "repos/$REPO/git/ref/heads/main" --jq .object.sha) || exit 1
+bash "$HOME/.claude/scripts/ci/pm-admit-ci.sh" --merge-only "$PR" --dry-run
 ```
 
-Use committed objects only, not the dirty checkout/index. Read-only fetching
-of missing exact objects is allowed; never change the branch/head. Require
-no overlapping changed base-line ranges, including insertions at the same
-base anchor. Track both sides of renames; shared binary changes, conflicting
-path additions/deletions, or an indeterminate comparison are blocking.
-Touching the same file in disjoint hunks is not itself overlap, unless Rajiv
-explicitly requests the stricter any-shared-file rule. Unrelated later-main
-changes or evidence age alone do not invalidate the pair.
+Require exit 0 and exactly one `MAIN_MERGE_REASON` receipt with
+`head=$AUTHORIZED_HEAD`, `main=$MAIN_SHA`, `decision=skip`, and `reason=none`.
+Record the head, main, merge base and `shared`/`nearest` fields. A skip preserves
+the pinned head: same-file hunks farther than 20 base lines apart with no
+shared top-level symbol do not trigger integration. A conflict, near hunk,
+shared symbol, indeterminate ownership, or verified changed trusted CI input
+means `decision=merge`. Return `BLOCKED: MAIN_PR_DIFF_OVERLAP` with the reason
+and evidence to PM's integration owner. A missing, failed or mismatched probe
+is not a skip. Do not integrate, re-admit, rerun or waive this gate from the
+final-merge path. Refresh the probe if head or main moves before merging.
 
-Record the main SHA, merge base, compared paths/hunks and overlap verdict.
-An overlap is `BLOCKED: MAIN_PR_DIFF_OVERLAP` even if GitHub reports CLEAN or
-can auto-merge; prior green runs do not prove the overlapping combined bytes.
-Return the exact file/base-line ranges to PM's existing integration owner.
-Do not integrate, re-admit, rerun or waive this gate in a final-merge request.
-Refresh this bounded comparison if main moves before the merge action.
+The separate PM admission waiver for an older GitHub test-merge ref remains
+whole-file strict (any common file against its verified older main parent
+refuses the waiver), and still checks changed trusted CI inputs. A final-merge
+overlap skip does not grant that waiver or replace exact-head CI evidence.
 
 ### 2. Both genuine required workflows are green
 

@@ -34,7 +34,8 @@ This skill and `heydonna-open-pr-status` are the CTO conveyor. Use only their bu
    in the declared PR/head/AC thread, while retaining valid legacy durable artifact receipts. A missing, stale, malformed, inaccessible, or mismatched
    proof blocks the merge with a typed result; request corrected proof without requiring Rajiv's reply. If exact-main integration changes the head or
    visual behavior, refresh the affected proof and rerun the gate on the new full head. Non-UI changes need no visual proof.
-3. Rule-62 main integration (merge only when GitHub reports a conflict or the PR's files overlap files main changed). Read-only preview, then apply:
+3. Rule 62 main integration: the shared PM/CTO helper compares hunks within ±20 merge-base lines and top-level declaration ranges, not shared files.
+   Indeterminate symbol ownership requires integration; a missing diff/probe is a refusal. Conflicts go to the PR owner. Read-only preview, then apply:
 
    ```bash
    python3 /Users/rajiv/.codex/skills/heydonna-cto-label-gated-ci/scripts/admit.py --pr PR --head FULL_HEAD --integrate-only
@@ -45,5 +46,6 @@ This skill and `heydonna-open-pr-status` are the CTO conveyor. Use only their bu
    QA to it and rerun the visual gate), `MAIN_INTEGRATION_NOT_REQUIRED`, `READY_TO_ADMIT` (no integration needed; hand back to PM), and
    `ALREADY_ADMITTED` (an existing request or runs; consume workflow events, do not poll or retrigger). A conflict or failed probe never touches the head;
    send conflicts to the existing owner. `*_UNCERTAIN` means reconcile the named effect before any retry. Integration never dispatches CI/E2E and
-   never merges the PR; a CI-input integration is a separate step followed by a remote-box run, never a second CI/E2E round (rule 62).
+   never merges the PR. For a changed trusted CI input, keep the existing PM `--merge-only` probe and its separate lagging-test-merge guard;
+   any integration after the paid round is followed by a remote-box run, never a second CI/E2E round (rule 62).
 4. Merge: after PM's remote-box proof and the Slack-posted QA videos, do the head-pinned S167 admin merge (enforce_admins off, merge the pinned head, on, readback).

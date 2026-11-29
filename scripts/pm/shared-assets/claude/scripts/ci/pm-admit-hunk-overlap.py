@@ -8,8 +8,10 @@ not files. For a file both sides changed since the merge-base, main is merged on
   * symbol: both sides change the same top-level symbol (function/const/class/interface/type/enum/def/shell function).
 File-only overlap with disjoint hunks and no shared symbol is NOT overlap. Conflicts and changed CI inputs are decided by the caller.
 
-Symbols are identified from top-level declarations in changed lines and in Git's hunk context headers.
-A declaration must name the same symbol on both sides of the shared path.
+Resolve changed base lines against parsed top-level declaration ranges in the merge-base source; resolve changed
+new lines in each tip as well, so new and renamed declarations participate. Git hunk headings are never evidence.
+JavaScript/TypeScript use MoP's installed TypeScript parser, Python uses ast, and shell ownership is unknown
+(no trusted shell parser). Unsupported file types use hunk proximity only.
 
 A hunk `@@ -a,b` covers old lines [a, a+b-1]. For a pure insertion (b == 0), use the base anchor `a`
 (the line immediately before the insertion, or 0 at the start). The distance is 0 for overlapping ranges,
@@ -17,29 +19,70 @@ A hunk `@@ -a,b` covers old lines [a, a+b-1]. For a pure insertion (b == 0), use
 
 stdout, ONE line: `<overlap|no_overlap|unknown> <n> <basis> <nearest>`
   n       = number of shared files with a confirmed hunk or symbol match
-  basis   = hunk | symbol | none (hunk wins when both apply)
-  nearest = comma list of `path:distance` for every shared file (`path:?` when unknown), `@sym=a|b` appended on a symbol match,
+  basis   = hunk | symbol | ownership | none (hunk wins when both apply)
+  nearest = comma list of `path:distance` for every shared file (`path:?` when the diff is unreadable), `@sym=a|b` on a symbol match,
             `-` when nothing is shared. Paths have whitespace and commas replaced with `_` (log field only).
-`unknown` means some diff evidence was unavailable and no match was confirmed; it is not itself a reason to merge.
+`unknown ... ownership` requires integration: diffs are readable but declaration ownership is indeterminate.
+`unknown ... none` cannot authorize integration or a skip: the diff evidence itself is unavailable.
 Exit 2 for usage errors.
 """
 import argparse
+import ast
+import json
 import os
+from pathlib import Path
+import pwd
 import re
 import subprocess
 import sys
 
 DEFAULT_WINDOW = 20
 MAX_COMMON = 200
-HUNK = re.compile(r'^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@ ?(.*)$')
+HUNK = re.compile(r'^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?: |$)')
 REGULAR = {'100644', '100755'}
 JS_EXT = ('.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.mts', '.cts')
-PY_EXT = ('.py',)
-SH_EXT = ('.sh', '.bash')
-JS_DECL = re.compile(r'^(?:export\s+)?(?:default\s+)?(?:declare\s+)?(?:async\s+)?'
-                     r'(?:function\s*\*?|abstract\s+class|class|const|let|var|interface|type|enum|namespace)\s+([A-Za-z_$][\w$]*)')
-PY_DECL = re.compile(r'^(?:async\s+)?(?:def|class)\s+([A-Za-z_]\w*)|^([A-Z][A-Z0-9_]*)\s*(?::[^=]*)?=(?!=)')
-SH_DECL = re.compile(r'^(?:function\s+)?([A-Za-z_][\w:-]*)\s*\(\)\s*\{?|^function\s+([A-Za-z_][\w:-]*)')
+SUPPORTED = JS_EXT + ('.py', '.sh', '.bash')
+
+# Parse committed bytes from stdin. Never load a tsconfig, module or parser from the target checkout.
+TS_RANGES = r'''
+const ts = require(process.argv[1]);
+const source = ts.createSourceFile(process.argv[2], require('node:fs').readFileSync(0, 'utf8'),
+                                   ts.ScriptTarget.Latest, true);
+if (source.parseDiagnostics.length) process.exit(2);
+function names(node) {
+  if (ts.isIdentifier(node)) return [node.text];
+  if (ts.isObjectBindingPattern(node) || ts.isArrayBindingPattern(node)) {
+    return node.elements.filter(ts.isBindingElement).flatMap(e => names(e.name));
+  }
+  return [];
+}
+const owners = [];
+const line = pos => source.getLineAndCharacterOfPosition(pos).line + 1;
+for (const stmt of source.statements) {
+  let ids = [];
+  if (ts.isVariableStatement(stmt)) {
+    ids = stmt.declarationList.declarations.flatMap(d => names(d.name));
+  } else if (ts.isFunctionDeclaration(stmt) || ts.isClassDeclaration(stmt) ||
+             ts.isInterfaceDeclaration(stmt) || ts.isTypeAliasDeclaration(stmt) ||
+             ts.isEnumDeclaration(stmt) || ts.isModuleDeclaration(stmt)) {
+    if (stmt.name) ids = names(stmt.name);
+  }
+  if (stmt.modifiers?.some(m => m.kind === ts.SyntaxKind.DefaultKeyword)) ids.push('default');
+  if (ids.length) owners.push([line(stmt.getStart(source)), line(stmt.getEnd() - 1), ids]);
+}
+process.stdout.write(JSON.stringify(owners));
+'''
+
+
+def typescript_parser():
+    source = Path(__file__).resolve()
+    if source.parts[-7:-1] == ('scripts', 'pm', 'shared-assets', 'claude', 'scripts', 'ci'):
+        # Source or staged release. The installed helper uses the immutable active release below.
+        parser = source.parents[6] / 'node_modules/typescript/lib/typescript.js'
+        if parser.is_file():
+            return parser.resolve()
+    return (Path(pwd.getpwuid(os.getuid()).pw_dir) / '.local/share/master-of-panes/current'
+            / 'node_modules/typescript/lib/typescript.js').resolve()
 
 
 class Unreadable(Exception):
@@ -75,56 +118,65 @@ def raw_changes(repo, base, new):
     return rows
 
 
-def decl_regex(path):
-    low = path.lower()
-    if low.endswith(JS_EXT):
-        return JS_DECL
-    if low.endswith(PY_EXT):
-        return PY_DECL
-    if low.endswith(SH_EXT):
-        return SH_DECL
+def python_ranges(source):
+    for node in ast.parse(source).body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            yield min([node.lineno, *(d.lineno for d in node.decorator_list)]), node.end_lineno, [node.name]
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            yield node.lineno, node.end_lineno, [t.id for t in targets if isinstance(t, ast.Name)]
+
+
+def source_ranges(repo, sha, path):
+    """None if a trusted parse cannot supply ranges on Git's LF line grid."""
+    try:
+        source = git(repo, 'cat-file', 'blob', f'{sha}:{path}').replace('\r\n', '\n')
+        if '\r' in source or ' ' in source or ' ' in source:
+            return None
+        if path.lower().endswith('.py'):
+            return list(python_ranges(source))
+        if path.lower().endswith(JS_EXT):
+            env = {k: v for k, v in os.environ.items() if k not in ('NODE_OPTIONS', 'NODE_PATH')}
+            parsed = subprocess.run(['node', '-e', TS_RANGES, str(typescript_parser()),
+                                     Path(path).name.lower()], input=source.encode('utf-8'), env=env,
+                                    cwd=Path(__file__).resolve().parent, capture_output=True, timeout=5)
+            if parsed.returncode == 0:
+                return json.loads(parsed.stdout)
+    except (SyntaxError, ValueError, OSError, Unreadable, subprocess.SubprocessError):
+        pass
     return None
 
 
-def decl_name(rx, text):
-    if rx is None or not text or text[0] in ' \t':
-        return None
-    m = rx.match(text)
-    if not m:
-        return None
-    return next((g for g in m.groups() if g), None)
-
-
-def parse_diff(out, path):
-    """(intervals, decl, hdr) for one path's -U0 diff text."""
-    if re.search(r'^(Binary files .* differ|GIT binary patch)$', out, re.M):
-        raise Unreadable('binary')
-    rx = decl_regex(path)
-    ivs, decl, hdr = [], set(), set()
-    in_hunk = False
-    for line in out.splitlines():
+def file_diff(repo, base, new, path):
+    """(old start/length, new start/length) for each hunk; ignore heading text."""
+    out = git(repo, 'diff', '-U0', '--inter-hunk-context=0', '--no-renames', '--no-color', '--no-ext-diff',
+              '--no-textconv', base, new, '--', ':(literal)' + path)
+    hunks = []
+    for line in out.split('\n'):
         m = HUNK.match(line)
         if m:
-            in_hunk = True
-            a = int(m.group(1))
-            b = 1 if m.group(2) is None else int(m.group(2))
-            ivs.append((a, a + max(0, b - 1)))
-            name = decl_name(rx, m.group(5))
-            if name:
-                hdr.add(name)
-            continue
-        if in_hunk and line[:1] in '+-' and not line.startswith(('+++ ', '--- ')):
-            name = decl_name(rx, line[1:])
-            if name:
-                decl.add(name)
-    if not ivs:
+            hunks.append(tuple(int(x) if x is not None else 1 for x in m.groups()))
+    if not hunks:
         raise Unreadable('no hunks')
-    return ivs, decl, hdr
+    return hunks
 
 
-def file_diff(repo, base, new, path):
-    out = git(repo, 'diff', '-U0', '--no-renames', '--no-color', '--no-ext-diff', '--no-textconv', base, new, '--', ':(literal)' + path)
-    return parse_diff(out, path)
+def owners(hunks, old_ranges, new_ranges):
+    """Return known names plus a flag for any changed line without a known owner."""
+    found, unknown = set(), False
+    for old, old_len, new, new_len in hunks:
+        for start, length, ranges in ((old, old_len, old_ranges), (new, new_len, new_ranges)):
+            if not length:
+                continue
+            end = start + length - 1
+            covered_until = start - 1
+            for lo, hi, names in ranges or ():
+                if names and lo <= end and start <= hi:
+                    unknown |= lo > covered_until + 1
+                    covered_until = max(covered_until, hi)
+                    found.update(names)
+            unknown |= covered_until < end
+    return found, unknown
 
 
 def distance(x, y):
@@ -132,24 +184,26 @@ def distance(x, y):
     return max(0, max(x[0], y[0]) - min(x[1], y[1]))
 
 
-def nearest(pr_ivs, main_ivs):
-    return min(distance(x, y) for x in pr_ivs for y in main_ivs)
+def intervals(hunks):
+    return [(start, start + max(0, length - 1)) for start, length, _, _ in hunks]
 
 
-def shared_symbols(p, m):
-    _, decl_p, hdr_p = p
-    _, decl_m, hdr_m = m
-    return (decl_p | hdr_p) & (decl_m | hdr_m)
-
-
-def decide_file(p, m, window):
-    """(basis, distance, symbols) for one shared path with parsed PR side p and main side m."""
-    dist = nearest(p[0], m[0])
+def decide_file(repo, base, pr, main, path, window):
+    """(basis, distance, symbols) for one shared path."""
+    p, m = file_diff(repo, base, pr, path), file_diff(repo, base, main, path)
+    pr_intervals, main_intervals = intervals(p), intervals(m)
+    dist = min(distance(x, y) for x in pr_intervals for y in main_intervals)
     if dist <= window:
         return 'hunk', dist, set()
-    syms = shared_symbols(p, m)
-    if syms:
-        return 'symbol', dist, syms
+    if path.lower().endswith(SUPPORTED):
+        old = source_ranges(repo, base, path)
+        pr_names, pr_unknown = owners(p, old, source_ranges(repo, pr, path))
+        main_names, main_unknown = owners(m, old, source_ranges(repo, main, path))
+        syms = pr_names & main_names
+        if syms:
+            return 'symbol', dist, syms
+        if pr_unknown or main_unknown:
+            return 'ownership', dist, set()
     return 'none', dist, set()
 
 
@@ -168,7 +222,7 @@ def evaluate(repo, base, pr, main, window):
             rows.append((path, 'unknown', None, set()))
             continue
         try:
-            rows.append((path, *decide_file(file_diff(repo, base, pr, path), file_diff(repo, base, main, path), window)))
+            rows.append((path, *decide_file(repo, base, pr, main, path, window)))
         except Unreadable:
             rows.append((path, 'unknown', None, set()))
     return rows
@@ -181,7 +235,14 @@ def clean(s):
 def render(rows):
     hits = [r for r in rows if r[1] in ('hunk', 'symbol')]
     basis = next((b for b in ('hunk', 'symbol') if any(r[1] == b for r in hits)), 'none')
-    decision = 'overlap' if hits else 'unknown' if any(r[1] == 'unknown' for r in rows) else 'no_overlap'
+    if hits:
+        decision = 'overlap'
+    elif any(r[1] == 'unknown' for r in rows):
+        decision = 'unknown'
+    elif any(r[1] == 'ownership' for r in rows):
+        decision, basis = 'unknown', 'ownership'
+    else:
+        decision = 'no_overlap'
     parts = []
     for path, b, dist, syms in rows:
         item = '%s:%s' % (clean(path), '?' if dist is None else dist)
