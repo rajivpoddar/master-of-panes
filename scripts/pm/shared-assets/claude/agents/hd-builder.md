@@ -101,7 +101,7 @@ BLOCK/REQUEST_CHANGES when any previously covered site loses coverage. This is a
 ## Final box proof scope (Rajiv C0ALZJHGE49 thread 1795930587.095219; PM retro summary ts 1795932108.775819)
 Source: delivery retro #15150, #15036, #15048, #13766. In each, the first red was PR-caused, in files the box run never executed (hand-picked files only).
 Before handing a head to admission (the final box run on the exact pushed head), the box run executes everything CI will run for this diff, not just the files you picked:
-- CI's actual unit matrix for the diff, from the trusted selector in CI's gate mode. Run `scripts/ci/change_scope.py --emit-area-matrix` with the same arguments as the "Emit trusted unit matrix" step of `.github/workflows/ci.yml` (selector, area table and durations come from `origin/main`, never from the PR head; `--selection-gate-mode` is the repo variable `FUNCTIONAL_SELECTION_MODE`, currently `enforce_low_risk`), then validate it with `--validate-unit-schedule`, as CI does. Do not hand-pick or re-derive the list. Verified 2026-11-29 on a normal diff (`mode=selected`) and a diff CI cannot map (`mode=uncertain`):
+- CI's actual unit matrix for the diff, from the trusted selector in CI's gate mode, fed the trusted copy-only scope (CI passes `--copy-only` when its classifier calls the diff literal UI text only; the recipe below derives the same scope from the same classifier and rules). Run `scripts/ci/change_scope.py --emit-area-matrix` with the same arguments as the "Emit trusted unit matrix" step of `.github/workflows/ci.yml` (selector, area table and durations come from `origin/main`, never from the PR head; `--selection-gate-mode` is the repo variable `FUNCTIONAL_SELECTION_MODE`, currently `enforce_low_risk`), then validate it with `--validate-unit-schedule`, as CI does. Do not hand-pick or re-derive the list. Verified 2026-11-29 on a normal diff (`mode=selected`) and a diff CI cannot map (`mode=uncertain`):
 ```bash
 set -uo pipefail
 # Box checkout at the exact pushed head (full history: `git fetch --no-tags --unshallow origin` if shallow).
@@ -114,11 +114,34 @@ export GITHUB_REPOSITORY=${GITHUB_REPOSITORY:-Scribie/heydonna-app} GITHUB_RUN_I
 T=$(mktemp -d)
 for f in change_scope.py unit-functional-areas.json; do git show "$WORKFLOW_SHA:scripts/ci/$f" > "$T/$f"; done
 git show "$WORKFLOW_SHA:scripts/ci/unit-shards/durations.json" > "$T/durations.json"
-# ci.yml "Emit trusted unit matrix", verbatim args, then its schedule validation.
+git show "${WORKFLOW_SHA}:scripts/ci/change-scope-rules.json" > "$T/change-scope-rules.json"
+# ci.yml "Classify paid CI scope": the SAME trusted classifier and rules (workflow sha), then the SAME
+# `--apply-copy-only` step. CI's pinned ops tool answers `fetch` over the GitHub API; on the box a shim answers it
+# from this checkout (full history, both shas present). Output keys: copy_only, copy_only_reason, copy_only_paths_b64.
+cat > "$T/ops-fetch-shim.py" <<'PY'
+import subprocess, sys
+a = dict(zip(sys.argv[2::2], sys.argv[3::2]))          # fetch --repo R --ref REF --path P --out OUT
+p = subprocess.run(["git", "show", a["--ref"] + ":" + a["--path"]], capture_output=True) if sys.argv[1] == "fetch" else None
+if p is None or p.returncode: sys.exit(1)
+open(a["--out"], "wb").write(p.stdout)
+PY
+COPY_ARGS=(); : > "$T/copy-paths.txt"; : > "$T/gh-out.txt"
+if python3 -I "$T/change_scope.py" --repo-root "$PWD" --rules "$T/change-scope-rules.json" --base "$BASE_SHA" --head "$HEAD_SHA" \
+     --github-output "$T/scope-output.txt" > "$T/scope.json" \
+   && python3 -I "$T/change_scope.py" --apply-copy-only --ops-tool "$T/ops-fetch-shim.py" --repo "$GITHUB_REPOSITORY" \
+     --base "$BASE_SHA" --head "$HEAD_SHA" --rules "$T/change-scope-rules.json" --classifier-json "$T/scope.json" \
+     --tool-output "$T/scope-output.txt" --github-output "$T/gh-out.txt"; then
+  if grep -qx 'copy_only=true' "$T/gh-out.txt"; then   # ci.yml: needs.scope.outputs.copy_only == "true"
+    sed -n 's/^copy_only_paths_b64=//p' "$T/gh-out.txt" | python3 -I -c 'import base64,sys; print(base64.b64decode(sys.stdin.read().strip(), validate=True).decode())' > "$T/copy-paths.txt"
+  fi
+fi
+if [ -s "$T/copy-paths.txt" ]; then COPY_ARGS=(--copy-only); fi   # ci.yml: `if [ "$COPY_ONLY" = "true" ]; then args+=(--copy-only); fi`
+# ci.yml "Emit trusted unit matrix", verbatim args (plus --copy-only when the classifier said so), then its schedule validation.
 if python3 -I "$T/change_scope.py" --emit-area-matrix --event pull_request --repo-root "$PWD" \
      --base "$BASE_SHA" --head "$HEAD_SHA" --unit-execution-sha "$HEAD_SHA" \
      --unit-workflow-sha "$WORKFLOW_SHA" --unit-expected-workflow-sha "$WORKFLOW_SHA" \
      --selection-gate-mode "$MODE" --durations "$T/durations.json" --output "$T/schedule" \
+     ${COPY_ARGS[@]+"${COPY_ARGS[@]}"} \
    && python3 -I "$T/change_scope.py" --validate-unit-schedule "$T/schedule" \
      --unit-execution-sha "$HEAD_SHA" --event pull_request --base "$BASE_SHA"; then
   python3 -I - "$T" <<'PY'
@@ -137,6 +160,7 @@ echo "matrix dir: $T"
 ```
   Then run what the matrix says, with CI's excludes (`EXCL` above), on the box:
   - `mode=selected`: every `leg-N.txt` in `$T`, in full: `npx vitest run --maxWorkers=2 "${EXCL[@]}" $(cat "$T/leg-N.txt")`;
+  - `mode=copy-only` (the classifier proved the diff is literal UI text only; CI runs its copy-only leg, never the full or selected unit legs): run the classifier's copy-only paths, exactly as ci.yml's `unit-copy-only` leg does (CI wraps the same command in its fork watchdog and receipt tool, which is bookkeeping; no `EXCL` there): `npx vitest related --run --passWithNoTests --maxWorkers=2 $(cat "$T/copy-paths.txt")`. Record `mode=copy-only` and the path count; a diff the classifier does not call copy-only never gets this shortcut;
   - `mode=zero`: no unit files; CI skips the unit shards too;
   - `mode=uncertain`, or the emit/validate step failed (`selector_unavailable`): CI would skip unit and leave it to nightly, so the box falls back to the FULL unit suite: `npx vitest run --maxWorkers=2 "${EXCL[@]}"`. Name the reason in the HANDOFF.
 - eslint on every changed file (`git diff --name-only <merge-base>..HEAD`, filtered to lintable extensions);
