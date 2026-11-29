@@ -28,6 +28,24 @@
       "source_path": "claude/agents/codex-plan-reviewer.md"
     },
     {
+      "canonical_target": "/Users/rajiv/.claude/agents/hd-builder.md",
+      "dependencies": [],
+      "dependency_status": "closed",
+      "mode": 420,
+      "ownership_class": "shared-claude-builder-agents",
+      "sha256": "69ba6ddde93daadfe6ba40aa7118d4f32f108b2b33964b9e75b69b71503243be",
+      "source_path": "claude/agents/hd-builder.md"
+    },
+    {
+      "canonical_target": "/Users/rajiv/.claude/agents/hd-planner.md",
+      "dependencies": [],
+      "dependency_status": "closed",
+      "mode": 420,
+      "ownership_class": "shared-claude-planning-agents",
+      "sha256": "fdd9ddb7cae02128341f5148e7d8f261b0cc049f2cf9b9390e70c13dba443a94",
+      "source_path": "claude/agents/hd-planner.md"
+    },
+    {
       "canonical_target": "/Users/rajiv/.claude/agents/plan-agent.md",
       "dependencies": [],
       "dependency_status": "closed",
@@ -2385,7 +2403,7 @@
         "path": "~/.codex/skills/codex-stdio-send-message/.git"
       }
     ],
-    "selected_count": 261,
+    "selected_count": 263,
     "source_roots": [
       "~/.claude/dev-slot-rules/22-slot-pushya.md",
       "~/.claude/dev-slot-rules/22-slot-revati.md",
