@@ -15,7 +15,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-review-agents",
-      "sha256": "5563237da136bdc81f33e1227cc610b7a0ca5d9e1ac929032e840d25e23906a0",
+      "sha256": "55d9ae4f579f373ec04fc56eeddd4531a3730ed59862e1b3f353c44918364402",
       "source_path": "claude/agents/codex-code-reviewer.md"
     },
     {
@@ -24,7 +24,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-review-agents",
-      "sha256": "e985e511fc049bef3305a81c409bba99bf4c82421127d38de1a8b1d60db81d6d",
+      "sha256": "766b5bf55670155026ec670b72bac3c61f090488f3e43a3ba40b60f75b5a1ac5",
       "source_path": "claude/agents/codex-plan-reviewer.md"
     },
     {
@@ -33,7 +33,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-builder-agents",
-      "sha256": "7750c035df11e2827d2f14838d9cc89c0827baf1c5178ca600f49c6fca4038a6",
+      "sha256": "b4019d669ad6feb009b345e270ef077af7c80bb0b1ad74b21dad9b33a0b97b78",
       "source_path": "claude/agents/hd-builder.md"
     },
     {
@@ -42,7 +42,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-planning-agents",
-      "sha256": "ef425729c8fddf507b1085db55f09921a733b3b5cad64f2c9c2a46988431a0b7",
+      "sha256": "68dd2c8847894941734fb183447241d5a9f19cdfc8d93bcc4adeae20538e0099",
       "source_path": "claude/agents/hd-planner.md"
     },
     {
@@ -51,7 +51,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-planning-agents",
-      "sha256": "18565dbd55731648c286e6797f20eede44689d0b95e370c5e0df85f123fc13d7",
+      "sha256": "376218ad2131c79222445beeca87083d6107098d4f8c9e359abf6ef13351411e",
       "source_path": "claude/agents/plan-agent.md"
     },
     {
@@ -384,7 +384,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-pm-review-agents",
-      "sha256": "711d3a6d2977eae52ca198dc497f4e9ab271453222dec553669778aa4115072c",
+      "sha256": "d332c45f72ad3ca2270b64b93e05cee90eb90fe55eb7a303a7c4f167e4e49dc2",
       "source_path": "claude/project-agents/pm-code-reviewer.md"
     },
     {
@@ -393,7 +393,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-pm-review-agents",
-      "sha256": "6da139a2ec9d2b73638e217bba53a642be3942d90161fcdf720f246a91b4be08",
+      "sha256": "2505aa0d6c1eb3e806826fdfbbf67f7333079d7f91960e4876d7415cb5dbb7f9",
       "source_path": "claude/project-agents/pm-plan-reviewer.md"
     },
     {
@@ -828,7 +828,7 @@
       "dependency_status": "closed",
       "mode": 493,
       "ownership_class": "shared-claude-proxy-launcher",
-      "sha256": "623273f521b52e17428a095fa88974e98606edef15d71512af01f20c46622d8b",
+      "sha256": "e905805a827b0a9d08d841bdd198fc906f0346de398041c6dcaa63d123a0cf3c",
       "source_path": "claude/scripts/pi-lane/claude"
     },
     {
@@ -1116,7 +1116,7 @@
       "dependency_status": "closed",
       "mode": 493,
       "ownership_class": "shared-claude-proxy-launcher",
-      "sha256": "4187758b274c3af4755352246ecbd20e699b6aa59bbd7ec8587470e0a4eb1197",
+      "sha256": "a9f4443ad85bda1668849403201a2a03dafbf186eb57d601c23134cf2d6ddaf8",
       "source_path": "claude/scripts/proxy-agent.sh"
     },
     {
@@ -1152,7 +1152,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-proxy-launcher",
-      "sha256": "88a025dedb50921b2179acc5ec7db4f0ab23a1cbb7f68d3b6f14fb7ebeafb0c6",
+      "sha256": "5dd242ca864bfc27d1036133730a94bcee3e340624f6d98fa519b2e9e0a77d69",
       "source_path": "claude/scripts/proxy-handoff.py"
     },
     {
@@ -1910,7 +1910,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-qa-tooling",
-      "sha256": "fe892ade51fcf5a8399a2497dae3599528eabaf9149f5cced2ee4b9e5d5983f3",
+      "sha256": "6a6e4c6fede4611b286f8cda229c146b0780787bc1fa615bea8da11e88fddb6a",
       "source_path": "claude/skills/qa-brief/LESSONS.md"
     },
     {
@@ -1980,7 +1980,7 @@
       "dependency_status": "closed",
       "mode": 493,
       "ownership_class": "shared-claude-slack-sender",
-      "sha256": "1d39524c1dcd38902cfc3bf25c53c803f8c249e3bbd1fdfde30ca34278166c12",
+      "sha256": "7ef4f1fb13e02e4a026c7879a8656f13ce75fbf435069239f2da66ecea54e88b",
       "source_path": "claude/skills/slack-message/scripts/slack-send.sh"
     },
     {

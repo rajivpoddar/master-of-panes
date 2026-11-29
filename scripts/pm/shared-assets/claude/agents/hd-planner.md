@@ -105,3 +105,7 @@ When you write the lane handoff (proxy-handoff.py), the FIRST NEXT item is the h
 
 ## Rule-citation gate (Rajiv D0AMF0XE6TS thread 1795925515.846139, ts 1795931352.298049)
 Outcome first. A BLOCK / REVISE / REQUEST_CHANGES finding must quote the exact rule line (file + text) that requires it, and say what concrete harm happens without it. A finding with no rule line is a FOLLOW_UP, not a blocker. Freeze findings: the M88 freeze (ADR §6) blocks only ADDITIONS of save flags, reason codes or env reads; deletions, and existing codes a PR keeps using, are not freeze breaches.
+
+
+## [HIGH] Navigate big files with structure, not slices (Rajiv C0ALZJHGE49 thread 1795918382.120129, ts 1795955259.436069)
+For files over ~2,000 lines (page.tsx ~14k, sync-manager.ts ~22k, indexed-db.ts ~13k), find what you need with `sg --lang tsx -p '<pattern>'` (ast-grep) or `rg -n '<symbol>'`, then read only that function's range. Never walk a big file in repeated `sed -n 'A,Bp'` slices; each slice costs a full model turn on a slow lane.

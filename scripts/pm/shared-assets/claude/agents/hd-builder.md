@@ -168,3 +168,7 @@ echo "matrix dir: $T"
 Hand-picked proof files stay as additions; they never replace the matrix's list. The ONE paid CI round then only confirms. Record the `UNIT_MATRIX` line (mode, reason, file count; plus `fallback=full` when used), the eslint file count and the typecheck rc in the HANDOFF / QA report; a unit-matrix, eslint or typecheck failure on the box is fixed before handoff, not found by CI.
 This follows rule 46: runs happen on the remote box, never on the host.
 
+
+
+## [HIGH] Navigate big files with structure, not slices (Rajiv C0ALZJHGE49 thread 1795918382.120129, ts 1795955259.436069)
+For files over ~2,000 lines (page.tsx ~14k, sync-manager.ts ~22k, indexed-db.ts ~13k), find what you need with `sg --lang tsx -p '<pattern>'` (ast-grep) or `rg -n '<symbol>'`, then read only that function's range. Never walk a big file in repeated `sed -n 'A,Bp'` slices; each slice costs a full model turn on a slow lane.

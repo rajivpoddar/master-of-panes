@@ -39,7 +39,7 @@ CWD="${PROXY_AGENT_CHECKOUT:-/Users/rajiv/Downloads/projects/heydonna-app-proxy}
 MODEL="auto"  # Ordered tier selection below.
 RUNG=""       # escalation rung 1-3: rung 1 = the type's level, each step one level up, capped at TOP; empty = rung 1.
 OUT=""
-MAX_TURNS="200"
+MAX_TURNS=""  # default set after arg parsing: effectively no cap (Rajiv C0ALZJHGE49 thread 1795918382.120129, ts 1795942939.952809: "no cap"; hourly S131 steering is the control)
 # --data-scope / --qa-mode were the 9ea1b9b free-model scope declarations. They no longer grant anything (see "Free-model guard" below):
 # still parsed so a stale caller does not fail its launch, but ignored with a notice.
 FREE_SCOPE_FLAG_IGNORED=0
@@ -102,6 +102,7 @@ done
 if [[ "$FREE_SCOPE_FLAG_IGNORED" == 1 ]]; then
   printf 'proxy-agent: --data-scope/--qa-mode ignored: hy4-flash-free and muse-spark-1.3-contributor are unconditionally ineligible (no declaration grants them)\n' >&2
 fi
+if [[ -z "$MAX_TURNS" ]]; then MAX_TURNS=100000; fi
 case "$RUNG" in ''|1|2|3) ;; *) printf 'PROXY_AGENT_FAILED reason=invalid_rung value=%s (use 1, 2 or 3)\n' "$RUNG" >&2; exit 2;; esac
 
 # Disk guard (Rajiv C0ALZJHGE49 thread 1795448835.183169; incident 23 Nov 21:00-21:28 IST): proxy-hd-proof-qa-14675b ran

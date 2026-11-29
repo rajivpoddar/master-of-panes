@@ -37,6 +37,11 @@ Contract (stdout = stream-json for proxy-agent-stream.py, so OUT/JSONL/PROXY_STO
     RESULT_BEGIN..RESULT_END block passes proxy-agent-notify.py's validate_block (all schema keys, 40-hex head, known
     verdict). The full text is the `result`, plus a DONE:/BLOCKED:/HANDOFF: line from the verdict when the text lacks one.
     Anything else (bad head, unknown verdict, length/error/toolUse stop, validator unavailable) never triggers it.
+  * loop detector (PM brief 29 Nov, hourly 17:14; corrected 17:22): loop_detector.py watches tool_execution_start/end. Three
+    consecutive DISTINCT tool calls (unique toolCallId; one call is logged as several records) with the same normalised command
+    AND the same result, within 10 min, inject ONE steer user turn ("Loop detected: ..."), send PM a content-free notice via
+    message-pm.sh --file (lane, command, last error tail) and emit one {"type":"loop_detected"} stream event. Once per distinct
+    command per lane. PROXY_PI_LOOP_DETECT=0 turns it off; a missing/broken detector module fails open (lane runs unwatched).
 Claude-only flags (--settings, --setting-sources, --allowedTools, --effort, --strict-mcp-config, --plugin-dir, ...) are
 accepted and ignored; any unknown flag fails closed (rc 2) rather than being misparsed.
 """
@@ -189,6 +194,45 @@ def with_terminal_marker(text, block):
     word = verdict if verdict in ("DONE", "HANDOFF") else "BLOCKED"
     note = " ".join(str(block.get("notes") or "").split())[:300] or f"RESULT block emitted (verdict {verdict or 'UNKNOWN'})"
     return text.rstrip("\n") + f"\n\n{word}: {note}\n"
+
+
+LOOP_MODULE = os.path.join(LANE_DIR, "loop_detector.py")
+MESSAGE_PM = os.environ.get("PROXY_PI_MESSAGE_PM_SCRIPT") or "/Users/rajiv/.claude/scripts/message-pm.sh"
+
+
+def load_loop_detector():
+    """(module, LoopDetector) for this lane, or None (PROXY_PI_LOOP_DETECT=0, or module unavailable: fail open)."""
+    try:
+        spec = importlib.util.spec_from_file_location("pi_lane_loop_detector", LOOP_MODULE)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return (module, module.LoopDetector()) if module.enabled() else None
+    except Exception:
+        return None
+
+
+def notify_pm_loop(module, lane, det):
+    """Run message-pm.sh --file <tmp> in a daemon thread (never blocks the stream); emits one loop_notify event when done."""
+    def run():
+        status, rc = "failed", None
+        try:
+            with tempfile.NamedTemporaryFile("w", prefix="pi-loop-", suffix=".txt", delete=False) as fh:
+                fh.write(module.notify_text(lane, det))
+                path = fh.name
+            try:
+                rc = subprocess.run([MESSAGE_PM, "--file", path], capture_output=True, text=True, timeout=30).returncode
+                status = "sent" if rc == 0 else "failed"
+            finally:  # own generated notice file in the system temp dir
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+        except (OSError, subprocess.SubprocessError) as exc:
+            status = f"failed: {type(exc).__name__}"
+        emit({"type": "loop_notify", "lane": lane, "status": status, "rc": rc})
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    return thread
 
 
 EMIT_LOCK = threading.Lock()
@@ -434,6 +478,8 @@ def main(argv):
     awaiting_restart = False  # compact sent: agent_end/aborted message until the continue prompt's agent_start are ours
     compactions, last_compact_turn, last_ctx, last_stop = 0, -MIN_TURNS_BETWEEN_COMPACTIONS, 0, ""
     usage = {"input_tokens": 0, "output_tokens": 0}
+    loop = load_loop_detector()
+    loop_threads, loop_seq, lane_name = [], 0, opts.get("--name") or "pi-lane"
     for line in proc.stdout:
         line = line.strip()
         if not line:
@@ -467,6 +513,9 @@ def main(argv):
                                   "message": CONTINUE_PROMPT.format(pct=int(pct))}):
                     last_error = "pi stdin closed after compaction"
                     break
+            elif isinstance(rid, str) and rid.startswith("loopdet-"):
+                emit({"type": "loop_inject_response", "id": rid, "success": bool(ev.get("success")),
+                      "error": str(ev.get("error") or "")[:300]})
             elif isinstance(rid, str) and rid.startswith("continue-") and not ev.get("success"):
                 last_error = str(ev.get("error") or "pi rejected the continue prompt")
                 break
@@ -477,6 +526,18 @@ def main(argv):
                 watching = True
                 watcher.start()
         emit(ev)
+        if loop and ty in ("tool_execution_start", "tool_execution_end"):
+            try:
+                det = loop[1].observe(ev)
+            except Exception:  # a detector bug must never take the lane down
+                det = None
+            if det:
+                loop_seq += 1
+                injected = link.send({"id": f"loopdet-{loop_seq}", "type": "steer", "message": loop[0].inject_text(det)})
+                emit({"type": "loop_detected", "lane": lane_name, "trigger": det["trigger"], "command": det["command"],
+                      "count": det["count"], "last_error": det["last_error"], "injected": injected,
+                      "detected_at": time.strftime("%Y-%m-%dT%H:%M:%S%z")})
+                loop_threads.append(notify_pm_loop(loop[0], lane_name, det))
         if ty == "session" and ev.get("id"):
             session_id = str(ev["id"])
         elif ty == "message_end" and (ev.get("message") or {}).get("role") == "assistant":
@@ -531,6 +592,8 @@ def main(argv):
     if watching:
         watcher.join(timeout=5)  # no concurrent inbox reads while finish() drains
     link.finish()
+    for thread in loop_threads:
+        thread.join(timeout=35)  # let the PM notice finish (message-pm.sh has its own 30 s timeout)
     try:  # closing stdin is how rpc mode shuts down; a rejected prompt or dead pi gets the same treatment
         proc.stdin.close()
     except (OSError, ValueError):

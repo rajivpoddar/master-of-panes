@@ -445,6 +445,16 @@ shift $((OPTIND - 1))
 # message and pass it explicitly.
 # Memos: feedback_slack_send_channel_routing_when_slack_bridge_header_present
 #        feedback_slack_send_dm_thread_routing_when_slack_bridge_header_present
+# [HIGH] Conveyor lanes never post to Slack (PM 2026-11-29 18:36 IST): proxy-s173-15196c-p
+# posted an S167 merge ask as "Dhurva PM" without PM's rule-62 overlap check; the CTO held it.
+# hd-*/QA/review lanes return results to PM; PM alone sends asks. Lanes carry PROXY_AGENT_RUN_TOKEN
+# (exported only by proxy-agent.sh for its child). State/cleanup lanes keep their tracker replies.
+case "${PROXY_AGENT_RUN_TOKEN:+lane}:${PROXY_AGENT_TYPE:-}" in
+  lane:hd-*|lane:pm-hotfix|lane:pm-proof-qa|lane:pm-admission-reviewer|lane:remote-qa-runner|lane:remote-test-runner|lane:ci-repair-agent)
+    echo "REFUSED: slack-send.sh from proxy lane ${PROXY_AGENT_NAME:-?} (type ${PROXY_AGENT_TYPE}). Conveyor lanes never post to Slack: put the packet in your RESULT/HANDOFF and PM sends it." >&2
+    exit 3 ;;
+esac
+
 if [ -n "$THREAD_TS" ] && [ "$CHANNEL_EXPLICIT" = false ]; then
   echo "ERROR: slack-send.sh -t <TS> requires explicit -c <CHAN> when threading." >&2
   echo "       Default-channel fallback for thread replies is forbidden (channel + DM thread misroute on omit)." >&2
