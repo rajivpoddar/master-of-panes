@@ -544,6 +544,15 @@
       "source_path": "claude/scripts/ci/tests/test_pm_admit_cap.py"
     },
     {
+      "canonical_target": "/Users/rajiv/.claude/scripts/ci/tests/test_pm_admit_ci_inputs.py",
+      "dependencies": [],
+      "dependency_status": "closed",
+      "mode": 420,
+      "ownership_class": "shared-ci-admission",
+      "sha256": "587409e528dcbe89756767270a790f66a2f756e208776494979c856a2c101bb2",
+      "source_path": "claude/scripts/ci/tests/test_pm_admit_ci_inputs.py"
+    },
+    {
       "canonical_target": "/Users/rajiv/.claude/scripts/ci/tests/test_pm_admit_paid_round.py",
       "dependencies": [],
       "dependency_status": "closed",
