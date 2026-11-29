@@ -1555,8 +1555,8 @@ proxy_agent_sub_usable() {
   now="$(date +%s 2>/dev/null || printf '0')"
   case "$until" in ''|*[!0-9]*) until=0;; esac
   [[ "$until" -le "$now" ]] || return 1
-  # Inkling (local Spark vLLM, --max-num-seqs 2): the /v1/models gate (proxy_agent_inkling_served) proves it is
-  # served; a /v1/messages probe would take one of the two sequences, so skip it (Rajiv ts 1795741969.632649).
+  # Inkling (local Spark vLLM, --max-num-seqs 16 since 28 Nov, was 2): the /v1/models gate (proxy_agent_inkling_served) proves it is
+  # served; a /v1/messages probe would take one of the sequences, so skip it (Rajiv ts 1795741969.632649).
   [[ "$id" == inkling-2-mini || "$id" == pi/inkling-2-mini ]] && return 0
   mkdir -p "$(proxy_agent_state_dir)" 2>/dev/null || return 1
   probe="$(PROXY_AGENT_CLAUDE_PROBE_MODEL="$id" proxy_agent_probe_claude_messages 2>/dev/null || printf 'fail\n0\n')"
@@ -1638,14 +1638,22 @@ proxy_agent_resolve_sarvam_cap() {
 
 # Daily dial (morning brief, proxy-burn-dial.py --apply) writes the caps here; explicit env still wins. SPARK_PROXY_CAP is read too (Rajiv C0ALZJHGE49 thread 1795355101.961449, ts 1795356430.728759: Spark pool 8): it used to be skipped, so the pool kept its default of 6.
 _PROXY_TOTAL_CAP_ENV="${PROXY_AGENT_TOTAL_CAP:-}"
-if [[ -r "$HOME/.claude/state/proxy-caps.env" ]]; then
+# One loader for the launcher AND the generated continuation runner (MoP inkling-cap repair, 2026-11-29): the runner is a fresh bash process whose
+# unexported cap variables are gone, so a continuation fell back to each pool's hard-coded default (inkling fell back to a hard-coded 2 while the file said 6) and
+# refused lanes the launcher had admitted. Explicit env still wins; the first valid file value wins.
+# Inkling has no cap of its own (Rajiv D0AMF0XE6TS thread 1795867385.172389, ts 1795917198.039099: "drop inkling. just use spark proxy cap"): it counts against SPARK_PROXY_CAP.
+proxy_agent_load_caps_env() {
+  local _k _v
+  [[ -r "$HOME/.claude/state/proxy-caps.env" ]] || return 0
   while IFS== read -r _k _v; do
     case "$_k" in
-      PROXY_AGENT_TOTAL_CAP|PROXY_AGENT_CLAUDE_CAP|PM_SUBAGENT_CAP|CODEX_PROXY_CAP|CLAUDE_PROXY_CAP|GROK_PROXY_CAP|OPENCODE_PROXY_CAP|HY4_PROXY_CAP|SARVAM_PROXY_CAP|SPARK_PROXY_CAP|ULTRA_PROXY_CAP|INKLING_PROXY_CAP|DEEPSEEK_DIRECT_PROXY_CAP) [[ -z "${!_k:-}" && "$_v" =~ ^[0-9]+$ ]] && printf -v "$_k" %s "$_v";;
+      PROXY_AGENT_TOTAL_CAP|PROXY_AGENT_CLAUDE_CAP|PM_SUBAGENT_CAP|CODEX_PROXY_CAP|CLAUDE_PROXY_CAP|GROK_PROXY_CAP|OPENCODE_PROXY_CAP|HY4_PROXY_CAP|SARVAM_PROXY_CAP|SPARK_PROXY_CAP|ULTRA_PROXY_CAP|DEEPSEEK_DIRECT_PROXY_CAP) [[ -z "${!_k:-}" && "$_v" =~ ^[0-9]+$ ]] && printf -v "$_k" %s "$_v";;
       PROXY_BURN_GATE|CODEX_BURN_MODE) [[ -z "${!_k:-}" ]] && printf -v "$_k" %s "$_v";;
     esac
   done < "$HOME/.claude/state/proxy-caps.env"
-fi
+  return 0
+}
+proxy_agent_load_caps_env
 # Recompute after the shared loader so a non-numeric env cannot block the file, and so the
 # default is 2 when neither the env nor the file has a valid cap. Explicit numeric env still wins.
 OPENCODE_PROXY_CAP="$(proxy_agent_resolve_opencode_cap "$_OPENCODE_CAP_EXPLICIT")"
@@ -1859,7 +1867,7 @@ proxy_agent_tier_models() {
     _kept=""; for _m in $models; do case "$_m" in ornith-1.5-35b-a3b|qwen3.8-flash-next) ;; *) _kept="${_kept:+$_kept }$_m";; esac; done
     models="$_kept"
   fi
-  # Inkling (local Spark, vLLM --max-num-seqs 2; Rajiv C0ALZJHGE49 thread 1795597777.761599, ts 1795741969.632649): kept only for FENCED
+  # Inkling (local Spark, vLLM --max-num-seqs 16 since 28 Nov, was 2; Rajiv C0ALZJHGE49 thread 1795597777.761599, ts 1795741969.632649): kept only for FENCED
   # (PROXY_AGENT_SANDBOX=1) light-work lanes: LOW types (triage, cleanup, heartbeat/digest) and read-only investigators. Unfenced lanes stay
   # GPT/Claude only (Rajiv ts 1795072640.767149) until Rajiv approves Inkling there. The judgment guard in pick_tier still drops it for its own types.
   if ! proxy_agent_inkling_eligible; then
@@ -2261,7 +2269,7 @@ for line in out.splitlines():
     # Same cut as proxy_agent_router_identity: lowercase, drop the first '(' or '[' suffix, trim.
     # A decorated OpenCode primary must count toward OPENCODE_PROXY_CAP (CTO REVISE ts 1795010788.320629).
     model = re.split(r"[(\[]", raw.lower(), 1)[0].strip()
-    kind = "ultra" if model.startswith("ultra/") else "deepseek_direct" if model.startswith("deepseek-direct/") else "claude" if model.startswith("claude-") else "codex" if model.startswith("gpt-") else "grok" if model.startswith("grok") else "spark" if model in ("ornith-1.5-35b-a3b", "qwen3.8-flash-next") else "inkling" if model in ("inkling-2-mini", "pi/inkling-2-mini") else "hy4" if model == "hy4-flash-free" else "opencode" if model in ("deepseek-v4.1-flash", "glm-5.3", "muse-spark-1.3-contributor") else "sarvam" if model in ("sarvam-glm-5.3", "sarvam-deepseek-v4.1-flash", "sarvam-105b", "sarvam-gemma4", "sarvam-kimi-k3") else ""
+    kind = "ultra" if model.startswith("ultra/") else "deepseek_direct" if model.startswith("deepseek-direct/") else "claude" if model.startswith("claude-") else "codex" if model.startswith("gpt-") else "grok" if model.startswith("grok") else "spark" if model in ("ornith-1.5-35b-a3b", "qwen3.8-flash-next", "inkling-2-mini", "pi/inkling-2-mini") else "hy4" if model == "hy4-flash-free" else "opencode" if model in ("deepseek-v4.1-flash", "glm-5.3", "muse-spark-1.3-contributor") else "sarvam" if model in ("sarvam-glm-5.3", "sarvam-deepseek-v4.1-flash", "sarvam-105b", "sarvam-gemma4", "sarvam-kimi-k3") else ""
     if kind == pool:
         n += 1
 print(n)
@@ -2281,7 +2289,7 @@ PY
 # Grok and Codex stay fail-open on an unreadable count, and every role exemption stays.
 proxy_agent_pool_blocked() {
   local id pool cap live
-  PA_LAST_POOL=""
+  PA_LAST_POOL=""; PA_LAST_CAP=""
   id="$(proxy_agent_router_identity "$1")"
   case "$id" in
     claude-*) pool=claude; cap="${CLAUDE_PROXY_CAP:-${PROXY_AGENT_CLAUDE_CAP:-5}}";;
@@ -2296,8 +2304,10 @@ proxy_agent_pool_blocked() {
     deepseek-v4.1-flash|glm-5.3|muse-spark-1.3-contributor) pool=opencode; cap="${OPENCODE_PROXY_CAP:-2}";;
     sarvam-glm-5.3|sarvam-deepseek-v4.1-flash|sarvam-105b|sarvam-gemma4|sarvam-kimi-k3) pool=sarvam; cap="${SARVAM_PROXY_CAP:-4}";;
     # Both names point at the same vLLM server. Spark proxy cap defaults to 6; keep the legacy env fallback while jobs roll over.
-    ornith-1.5-35b-a3b|qwen3.8-flash-next) pool=spark; cap="${SPARK_PROXY_CAP:-${QWEN_PROXY_CAP:-6}}";;
-    inkling-2-mini|pi/inkling-2-mini) pool=inkling; cap="${INKLING_PROXY_CAP:-2}";;  # cap 2 = vLLM --max-num-seqs 2 (Rajiv C0ALZJHGE49 thread 1795597777.761599, ts 1795741969.632649); dial pins it (floor = ceiling = 2)
+    ornith-1.5-35b-a3b|qwen3.8-flash-next|inkling-2-mini|pi/inkling-2-mini) pool=spark; cap="${SPARK_PROXY_CAP:-${QWEN_PROXY_CAP:-6}}";;
+    # NO separate inkling pool (Rajiv D0AMF0XE6TS thread 1795867385.172389, ts 1795917198.039099: "drop inkling. just use spark proxy cap"): inkling-2-mini and pi/inkling-2-mini share
+    # SPARK_PROXY_CAP with the ornith/qwen ids above. The live Spark serves vLLM --max-num-seqs 16 (container spark-lab-inkling-seq16-20261128). The continuation runner loads the
+    # same proxy-caps.env (proxy_agent_load_caps_env), so its refusal names spark_pool_cap and uses the file's cap, not a hard-coded default.
     *) return 1;;
   esac
   if [[ "$pool" == claude ]] && declare -F proxy_agent_is_capped >/dev/null && proxy_agent_is_capped "$TYPE" && [[ "$cap" =~ ^[0-9]+$ && "${PROXY_AGENT_CLAUDE_CAP:-5}" =~ ^[0-9]+$ && "${PROXY_AGENT_CLAUDE_CAP:-5}" -lt "$cap" ]]; then
@@ -2310,11 +2320,11 @@ proxy_agent_pool_blocked() {
   else
     [[ "${2:-}" != off-only ]] || return 1
     # The Sarvam pool, like OpenCode, has no role exemption: paid credits with no meter, so the cap applies to cap-exempt roles and a P0 override too.
-    if [[ "$pool" != opencode && "$pool" != hy4 && "$pool" != sarvam && "$pool" != ultra && "$pool" != inkling ]] && proxy_agent_cap_exempt "$TYPE"; then return 1; fi  # ultra: hard cap, no role exemption (25 Nov: cap 4 while the burn rate is measured)
+    if [[ "$pool" != opencode && "$pool" != hy4 && "$pool" != sarvam && "$pool" != ultra ]] && proxy_agent_cap_exempt "$TYPE"; then return 1; fi  # ultra: hard cap, no role exemption (25 Nov: cap 4 while the burn rate is measured)
     live="$(proxy_agent_pool_live "$pool")" || live=unknown
     [[ "$live" =~ ^[0-9]+$ ]] || live=unknown
   fi
-  PA_LAST_POOL="$pool"
+  PA_LAST_POOL="$pool"; PA_LAST_CAP="$cap"
   if [[ "${PA_RECORD_POOL:-0}" == 1 ]]; then
     # Record the observed count or off switch that made the decision. No nested alias probes enter the receipt.
     PA_POOL_TRIED="${PA_POOL_TRIED:+$PA_POOL_TRIED }$pool=$live/$cap"
@@ -2324,7 +2334,7 @@ proxy_agent_pool_blocked() {
   if [[ "$live" == unknown ]]; then
     printf 'proxy-agent: pool_cap UNAVAILABLE pool=%s\n' "$pool" >&2
     if [[ "$pool" == claude || "$pool" == ultra ]]; then printf 'proxy-agent: pool_cap fail-closed pool=%s (live count unreadable)\n' "$pool" >&2; return 0; fi
-    if [[ "$pool" == opencode || "$pool" == hy4 || "$pool" == sarvam || "$pool" == spark || "$pool" == inkling ]]; then return 0; fi
+    if [[ "$pool" == opencode || "$pool" == hy4 || "$pool" == sarvam || "$pool" == spark ]]; then return 0; fi
     return 1
   fi
   if [[ "${live:-0}" -ge "$cap" ]]; then
@@ -3481,6 +3491,7 @@ RESULT_CONTRACT
   declare -f proxy_agent_pool_live
   declare -f proxy_agent_pool_blocked
   declare -f proxy_agent_resolve_opencode_cap
+  declare -f proxy_agent_load_caps_env
   declare -f proxy_agent_is_sarvam_id
   declare -f proxy_agent_is_deepseek_direct_id
   declare -f proxy_agent_resolve_sarvam_cap
@@ -3496,13 +3507,15 @@ RESULT_CONTRACT
   printf '  pa_reason=other; if pa_maxturns; then pa_reason=max_turns; elif [[ "$rc" != 0 ]]; then pa_reason=stream_error; fi\n'
   printf '  pa_n=$((pa_n+1)); printf "[%%s] PROXY_AGENT_CONTINUE n=%%s reason=%%s sid=%%s\\n" "$(date -u +%%FT%%TZ)" "$pa_n" "$pa_reason" "$pa_sid" >> %q\n' "$LOG"
   printf '  if proxy_agent_is_opencode_id "$MODEL_ID"; then\n'
+  # The runner loads proxy-caps.env itself (explicit env still wins) so a pi/inkling or spark continuation uses the launcher's cap, not a hard-coded default.
+  printf '    proxy_agent_load_caps_env\n'
   if [[ -n "$_OPENCODE_CAP_EXPLICIT" ]]; then
     printf '    OPENCODE_PROXY_CAP=%q\n' "$_OPENCODE_CAP_EXPLICIT"
   else
     printf '    unset OPENCODE_PROXY_CAP\n'
   fi
   printf '    OPENCODE_PROXY_CAP="$(proxy_agent_resolve_opencode_cap "${OPENCODE_PROXY_CAP:-}")"\n'
-  printf '    if proxy_agent_pool_blocked "$MODEL_ID"; then printf "[%%s] PROXY_AGENT_CONTINUE_REFUSED model=%%s cap=%%s reason=opencode_pool_cap capacity-stop\\n" "$(date -u +%%FT%%TZ)" "$MODEL_ID" "$OPENCODE_PROXY_CAP" >> %q; printf "PROXY_AGENT_CAPACITY_STOP rc=75 model=%%s cap=%%s reason=opencode_pool_cap\\n" "$MODEL_ID" "$OPENCODE_PROXY_CAP" >&2; rc=75; exit 75; fi\n' "$LOG"
+  printf '    if proxy_agent_pool_blocked "$MODEL_ID"; then pa_pool="${PA_LAST_POOL:-opencode}"; pa_pcap="${PA_LAST_CAP:-$OPENCODE_PROXY_CAP}"; printf "[%%s] PROXY_AGENT_CONTINUE_REFUSED model=%%s cap=%%s reason=%%s_pool_cap capacity-stop\\n" "$(date -u +%%FT%%TZ)" "$MODEL_ID" "$pa_pcap" "$pa_pool" >> %q; printf "PROXY_AGENT_CAPACITY_STOP rc=75 model=%%s cap=%%s reason=%%s_pool_cap\\n" "$MODEL_ID" "$pa_pcap" "$pa_pool" >&2; rc=75; exit 75; fi\n' "$LOG"
   printf '  fi\n'
   # Same re-check for the Sarvam pool: a continuation is a new admission against SARVAM_PROXY_CAP (explicit launcher env wins, else the caps file, else 4).
   # Kimi's availability gate is not re-applied: a lane that already holds a Kimi session keeps it; the gate only decides new picks.

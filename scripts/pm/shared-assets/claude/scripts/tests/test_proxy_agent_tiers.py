@@ -325,7 +325,7 @@ class FullLevelRefuses(unittest.TestCase):
     def test_real_pool_caps_at_zero_refuse_mid(self):
         # The real proxy_agent_pool_blocked (not the stub): every MID pool at cap 0, TOP pools untouched in name only (claude/codex pools are shared with MID).
         # hd-builder keeps the approved free-model exception, so it still launches on hy4-flash-free; the refusal case is pinned on non-free lanes.
-        got = route('claude', blocked=None, SPARK_PROXY_CAP=0, INKLING_PROXY_CAP=0, OPENCODE_PROXY_CAP=0, SARVAM_PROXY_CAP=0, CLAUDE_PROXY_CAP=0, CODEX_PROXY_CAP=0, ULTRA_PROXY_CAP=0)
+        got = route('claude', blocked=None, SPARK_PROXY_CAP=0, OPENCODE_PROXY_CAP=0, SARVAM_PROXY_CAP=0, CLAUDE_PROXY_CAP=0, CODEX_PROXY_CAP=0, ULTRA_PROXY_CAP=0)
         self.assertEqual((got.rc, got.model), ('75', 'auto'))
         self.assertIn('REFUSED', got.err)
 
@@ -517,7 +517,7 @@ class PoolCaps(unittest.TestCase):
 
     def test_spark_proxy_cap_is_read_from_proxy_caps_env(self):
         # Rajiv C0ALZJHGE49 thread 1795355101.961449, ts 1795356430.728759: Spark pool 8. The loader used to skip SPARK_PROXY_CAP, so the pool stayed at 6.
-        loader = re.search(r'^_PROXY_TOTAL_CAP_ENV=.*?^fi$', SOURCE, re.M | re.S).group(0)
+        loader = re.search(r'^_PROXY_TOTAL_CAP_ENV=.*?^proxy_agent_load_caps_env$', SOURCE, re.M | re.S).group(0)
         probe = 'printf "%s|%s|%s|%s|%s|%s" "${SPARK_PROXY_CAP:-}" "${CLAUDE_PROXY_CAP:-}" "${GROK_PROXY_CAP:-}" "${OPENCODE_PROXY_CAP:-}" "${CODEX_PROXY_CAP:-}" "${INKLING_PROXY_CAP:-}"'
         with tempfile.TemporaryDirectory() as home:
             state = pathlib.Path(home) / '.claude/state'
@@ -528,7 +528,7 @@ class PoolCaps(unittest.TestCase):
             self.assertEqual(run(SPARK_PROXY_CAP=3), '3|4|0|6||')  # explicit env still wins
 
     def test_spark_pool_blocks_at_the_cap_from_the_file_not_at_the_old_default(self):
-        loader = re.search(r'^_PROXY_TOTAL_CAP_ENV=.*?^fi$', SOURCE, re.M | re.S).group(0)
+        loader = re.search(r'^_PROXY_TOTAL_CAP_ENV=.*?^proxy_agent_load_caps_env$', SOURCE, re.M | re.S).group(0)
         body = loader + '\nTYPE=hd-builder\nproxy_agent_pool_blocked ornith-1.5-35b-a3b; echo rc=$?'
         with tempfile.TemporaryDirectory() as home:
             state = pathlib.Path(home) / '.claude/state'

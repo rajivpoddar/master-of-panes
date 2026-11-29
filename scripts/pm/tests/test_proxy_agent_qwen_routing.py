@@ -113,11 +113,11 @@ def test_host_down_retries_once_before_routing_the_lane_to_a_paid_model():
 
 def test_spark_aliases_share_a_cap_outside_the_opencode_pool():
     cap = SRC[SRC.index("proxy_agent_pool_blocked() {"):SRC.index("# Final-primary OpenCode guard")]
-    assert f'{ORNITH}|{QWEN}) pool=spark; cap="${{SPARK_PROXY_CAP:-${{QWEN_PROXY_CAP:-6}}}}";;' in cap
+    assert f'{ORNITH}|{QWEN}|{INKLING}|pi/{INKLING}) pool=spark; cap="${{SPARK_PROXY_CAP:-${{QWEN_PROXY_CAP:-6}}}}";;' in cap
     assert '"$pool" == spark' in cap  # still skip when the process count is unavailable
-    assert f'{INKLING}) pool=inkling;' in cap
+    assert 'pool=inkling' not in cap and 'INKLING_PROXY_CAP' not in cap  # inkling counts against the spark cap (Rajiv ts 1795917198.039099)
     live = SRC[SRC.index("proxy_agent_pool_live() {"):SRC.index("proxy_agent_pool_blocked() {")]
-    assert f'"spark" if model in ("{ORNITH}", "{QWEN}")' in live
+    assert f'"spark" if model in ("{ORNITH}", "{QWEN}", "{INKLING}", "pi/{INKLING}")' in live
 
 
 def test_both_aliases_keep_the_local_window():

@@ -76,7 +76,7 @@ RANK = {'P0': 0, 'P1': 1, 'P2': 2, 'P3': 3}  # same order as ready_pool_select.P
 # Pool -> (env vars in precedence order, default). The defaults are proxy-agent.sh's `${VAR:-default}` fallbacks.
 POOL_CAPS = {'claude': (('CLAUDE_PROXY_CAP', 'PROXY_AGENT_CLAUDE_CAP'), 5), 'codex': (('CODEX_PROXY_CAP',), 8),
              'grok': (('GROK_PROXY_CAP',), 8), 'opencode': (('OPENCODE_PROXY_CAP',), 2), 'hy4': (('HY4_PROXY_CAP',), 3), 'sarvam': (('SARVAM_PROXY_CAP',), 4),
-             'spark': (('SPARK_PROXY_CAP', 'QWEN_PROXY_CAP'), 6), 'inkling': (('INKLING_PROXY_CAP',), 2),  # inkling 2 = vLLM --max-num-seqs 2, as proxy-agent.sh
+             'spark': (('SPARK_PROXY_CAP', 'QWEN_PROXY_CAP'), 6),  # inkling shares this pool (no INKLING_PROXY_CAP), as proxy-agent.sh
              'ultra': (('ULTRA_PROXY_CAP',), 4)}  # dev@scribie ULTRA route (`ultra/claude-*`), own pool and cap, as proxy-agent.sh proxy_agent_pool_blocked
 CAPS_ENV_KEYS = {k for names, _ in POOL_CAPS.values() for k in names}
 
@@ -111,10 +111,8 @@ def pool_of(model):
         return 'codex'
     if m.startswith('grok'):
         return 'grok'
-    if m in ('ornith-1.5-35b-a3b', 'qwen3.8-flash-next'):
-        return 'spark'
-    if m == 'inkling-2-mini':
-        return 'inkling'
+    if m in ('ornith-1.5-35b-a3b', 'qwen3.8-flash-next', 'inkling-2-mini', 'pi/inkling-2-mini'):
+        return 'spark'  # inkling has no pool of its own: it counts against SPARK_PROXY_CAP (Rajiv ts 1795917198.039099)
     if m == 'hy4-flash-free':
         return 'hy4'  # its own cap, outside the OpenCode Go cap (launcher proxy_agent_pool_blocked)
     if m in ('deepseek-v4.1-flash', 'glm-5.3', 'muse-spark-1.3-contributor'):

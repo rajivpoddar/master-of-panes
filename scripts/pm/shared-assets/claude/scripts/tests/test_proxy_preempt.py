@@ -431,7 +431,8 @@ def test_pool_of_agrees_with_every_pool_the_launcher_maps_a_model_to():
         for literal in re.findall(r'"([a-z0-9][a-z0-9.\-]*)"', seg.split(' if ', 1)[1]):
             seen[literal] = kind
             assert pp.pool_of(literal) == kind, f'{literal}: launcher={kind} helper={pp.pool_of(literal)!r}'
-    assert {'claude', 'codex', 'grok', 'spark', 'inkling', 'hy4', 'opencode', 'sarvam'} <= set(seen.values())
+    assert {'claude', 'codex', 'grok', 'spark', 'hy4', 'opencode', 'sarvam'} <= set(seen.values())
+    assert 'inkling' not in set(seen.values()) and pp.pool_of('pi/inkling-2-mini') == pp.pool_of('inkling-2-mini') == 'spark'  # no inkling pool (Rajiv ts 1795917198.039099)
     assert pp.pool_of('gpt-6.2-sol(xhigh)') == 'codex' and pp.pool_of('unheard-of') == ''
     assert set(pp.POOL_CAPS) == set(seen.values())  # every pool the launcher knows has a cap rule here
 
