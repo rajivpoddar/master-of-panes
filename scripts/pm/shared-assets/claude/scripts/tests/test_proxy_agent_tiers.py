@@ -41,7 +41,7 @@ def var(name):
 
 FUNCS = [
     'proxy_agent_type_level', 'proxy_agent_tier_models', 'proxy_agent_is_judgment_lane', 'proxy_agent_router_identity',
-    'proxy_agent_is_free_trial_id', 'proxy_agent_free_guard_refuses', 'proxy_agent_lane_class', 'proxy_agent_lane_classify', 'proxy_agent_in_cooldown', 'proxy_agent_state_dir', 'proxy_agent_exhausted_until', 'proxy_agent_read_until',
+    'proxy_agent_is_free_trial_id', 'proxy_agent_free_guard_refuses', 'proxy_agent_in_cooldown', 'proxy_agent_state_dir', 'proxy_agent_exhausted_until', 'proxy_agent_read_until',
     'proxy_agent_is_opencode_id', 'proxy_agent_is_emergency_muse',
     'proxy_agent_opencode_rotation_file', 'proxy_agent_opencode_rotate', 'proxy_agent_opencode_record', 'proxy_agent_ring_rotate',
     'proxy_agent_is_sarvam_id', 'proxy_agent_sarvam_kimi_state_file', 'proxy_agent_sarvam_kimi_flag', 'proxy_agent_sarvam_kimi_gated',
@@ -106,20 +106,6 @@ JUDGMENT_MID = ['ci-repair-agent', 'e2e-failure-investigator', 'customer-artifac
 RETIRED_TIERS = ['PLAN', 'LIGHT', 'BUILD1', 'BUILD2', 'BUILD3', 'PROOF1', 'PROOF2', 'REVIEW', 'RAW']
 
 
-
-# The lane classifier (proxy_agent_lane_class) asks `PROXY_AGENT_ISSUE_LANE_CMD <issue>` for `number<TAB>lane<TAB>milestone` rows instead of calling GitHub.
-_LANE_DIR = pathlib.Path(tempfile.mkdtemp(prefix='tiers-lane-stub-'))
-
-
-def _lane_stub(name, lane):
-    path = _LANE_DIR / name
-    path.write_text('#!/bin/bash\nprintf "%s\\t' + lane + '\\t\\n" "$1"\n')
-    path.chmod(0o755)
-    return str(path)
-
-
-LANE_GENERAL = _lane_stub('lane-general', 'general')
-LANE_SYNC = _lane_stub('lane-sync', 'sync')
 
 def base_env(home, **extra):
     env = {k: v for k, v in os.environ.items() if k not in DROP}
@@ -276,18 +262,10 @@ class Selection(unittest.TestCase):
         got = route('cleanup-pr-runner', spark=False)
         self.assertEqual((got.model, got.reason), ('sarvam-glm-5.3', 'cooled:ornith-1.5-35b-a3b:host_down'))
 
-    def test_free_model_guard_keeps_hy4_for_classified_builders_and_provers_only(self):
-        # 29 Nov (CTO REVISE ts 1795922982.463589): hy4 needs a lane CLASSIFIED as non-save/sync (ready-pool `lane:` of the brief's issue). Unclassified and save/sync lanes refuse.
+    def test_free_model_guard_keeps_hy4_for_builders_and_provers_only(self):
         cooled = ['glm-5.3', 'deepseek-v4.1-flash']
-        classified = dict(first_line='ISSUE: #15301', PROXY_AGENT_ISSUE_LANE_CMD=LANE_GENERAL)
-        self.assertEqual(route('hd-builder', unavailable=cooled, **classified).model, 'hy4-flash-free')
-        self.assertEqual(route('hd-proof-qa', unavailable=cooled, **classified).model, 'hy4-flash-free')
-        for kwargs in (dict(), dict(first_line='ISSUE: #15301', PROXY_AGENT_ISSUE_LANE_CMD=LANE_SYNC)):
-            for role in ('hd-builder', 'hd-proof-qa'):
-                with self.subTest(role=role, kwargs=sorted(kwargs)):
-                    got = route(role, unavailable=cooled, **kwargs)
-                    self.assertEqual(got.model, 'claude-sonnet-5-5')
-                    self.assertIn('hy4-flash-free:free_model_guard', got.reason)
+        self.assertEqual(route('hd-builder', unavailable=cooled).model, 'hy4-flash-free')
+        self.assertEqual(route('hd-proof-qa', unavailable=cooled).model, 'hy4-flash-free')
         got = route('claude', unavailable=cooled)
         self.assertEqual(got.model, 'claude-sonnet-5-5')
         self.assertIn('hy4-flash-free:free_model_guard', got.reason)

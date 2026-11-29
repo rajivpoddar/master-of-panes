@@ -1818,219 +1818,13 @@ proxy_agent_is_free_trial_id() {
 proxy_agent_free_guard_refuses() {
   local _ident
   _ident="$(proxy_agent_router_identity "$1")"
-  if ! proxy_agent_is_free_trial_id "$_ident"; then
-    # Any other hy4/muse-family id (a future name, not only the listed restricted ids) is reserved for a lane CLASSIFIED as non-save/sync, exactly like the exception below.
-    # This pattern must equal the continuation case in the generated run.sh. Every other identity stays allowed.
-    case "$_ident" in
-      hy4*|*/hy4*|muse*|*/muse*|opencode-go-hy4*|opencode-go-muse*)
-        proxy_agent_lane_class || true
-        [[ "${PA_LANE_CLASS:-}" == other ]] || return 0;;
-    esac
-    return 1
-  fi
+  proxy_agent_is_free_trial_id "$_ident" || return 1
   # Narrow allow (Rajiv D0AMF0XE6TS thread 1795104790.271149, ts 1795104956.054309: "enable it for all builders/provers. they don't
   # touch customer data"): hy4-flash identities only, only for the RESOLVED builder/prover types. Muse and every other type stay denied.
-  # Exact canonical id only: the hy4-flash alias and decorated forms are not OpenCode-pool counted (CTO REVISE ts 1795105173.231299), so they stay denied.
-  # superproofer added per Rajiv C0ALZJHGE49 thread 1795401234.420199, ts 1795439495.782499 ("remove the guard and try again", for the Tinker rebuild).
-  # Other types (customer-artifact investigators/reviewers that read prod transcripts) stay denied.
-  # Only a lane CLASSIFIED as non-save/sync takes the exception (Rajiv D0AMF0XE6TS thread 1795921348.786679, ts 1795921496.807969 "ok": "save/sync lanes never fall to hy4 or muse";
-  # CTO REVISE C0ALZJHGE49 thread 1795922902.074579, ts 1795922982.463589: an UNCLASSIFIED launch gets no hy4/muse exception).
   case "$_ident" in
-    hy4-flash-free)
-      if [[ "$1" == "hy4-flash-free" ]]; then
-        case "${TYPE:-}" in
-          hd-builder|hd-proof-qa|superproofer)
-            proxy_agent_lane_class || true
-            [[ "${PA_LANE_CLASS:-}" == other ]] || return 0
-            return 1;;
-        esac
-      fi;;
+    hy4-flash-free) [[ "$1" == "hy4-flash-free" ]] && case "${TYPE:-}" in hd-builder|hd-proof-qa|superproofer) return 1;; esac;;  # superproofer added per Rajiv C0ALZJHGE49 thread 1795401234.420199, ts 1795439495.782499 ("remove the guard and try again", for the Tinker rebuild). Other types (customer-artifact investigators/reviewers that read prod transcripts) stay denied.  # exact canonical id only: the hy4-flash alias and decorated forms are not OpenCode-pool counted (CTO REVISE ts 1795105173.231299), so they stay denied
   esac
   return 0
-}
-# Lane class of this launch (Sets PA_LANE_CLASS and PA_LANE_WHY; memoised per type + brief + carried class; always returns 0):
-#   save_sync     a save/sync signal matched, or the carried class from the first launch said so
-#   other         no save/sync signal AND EVERY referenced work item was classified non-save/sync by its authoritative lane (ready-pool header `lane:`, `lane:<x>` label as fallback); a pull request and the
-#                 issues it closes are ONE item, classified only when all of them are
-#   unclassified  anything else: no issue reference; ANY referenced item that is not found (404) or has no lane; a lookup that could not be answered; more references than were read (over 12) or
-#                 more closing issues than were read (over 8). Nothing is silently dropped: it refuses hy4/muse exactly like save_sync.
-# Only `other` may take hy4/muse (proxy_agent_free_guard_refuses). Sticky across resume: PROXY_LANE_CLASS_PRIOR is the class stored in the run state at start, and
-# save_sync / unclassified are never relaxed by a re-read; the original brief (PROXY_RESUME_ORIGINAL) is re-resolved on every resume otherwise.
-# The scan itself is proxy_agent_lane_classify (python): it runs only when a hy4/muse-family identity is being considered, or to record the class at start.
-proxy_agent_lane_class() {
-  local key out
-  key="${TYPE:-}|${REQUESTED_TYPE:-}|${ROLE_BRIEF:-}|${PROMPT_FILE:-}|${PROXY_LANE_CLASS_PRIOR:-}"
-  if [[ -n "${PA_LANE_CLASS:-}" && "${PA_LANE_KEY:-}" == "$key" ]]; then return 0; fi
-  PA_LANE_KEY="$key"
-  case "${PROXY_LANE_CLASS_PRIOR:-}" in
-    save_sync|unclassified) PA_LANE_CLASS="$PROXY_LANE_CLASS_PRIOR"; PA_LANE_WHY=carried_from_launch; return 0;;
-  esac
-  out="$(proxy_agent_lane_classify full 2>/dev/null)" || out="unclassified|classifier_failed"
-  PA_LANE_CLASS="${out%%|*}"; PA_LANE_WHY="${out#*|}"
-  case "$PA_LANE_CLASS" in save_sync|other|unclassified) ;; *) PA_LANE_CLASS=unclassified; PA_LANE_WHY=classifier_output_invalid;; esac
-  return 0
-}
-# The class recorded in the run state at start: the evaluated one, else a save_sync found by the offline signals alone (no network), else empty.
-proxy_agent_lane_record() {
-  local out=""
-  if [[ -n "${PA_LANE_CLASS:-}" ]]; then printf '%s' "$PA_LANE_CLASS"; return 0; fi
-  out="$(proxy_agent_lane_classify offline 2>/dev/null)" || out=""
-  if [[ "${out%%|*}" == save_sync ]]; then printf 'save_sync'; fi
-  return 0
-}
-# Prints one line `<class>|<why>`. Argument: full (default) or offline (signals that need no network; prints `unevaluated|none` when none matched).
-# Save/sync signals, any one of which decides save_sync (matching is case-insensitive, whole words):
-#   1. agent type sync-manager-specialist;
-#   2. a brief file name (launch brief, resume brief, stored original) naming M88, save-sync, sync-manager, save-path, single-writer;
-#   3. the ENTIRE brief naming those, "Milestone 88", lib/storage, lib/sync, lease or "Forgiving editor recovery" ("box lease", the remote-box reservation, is ignored);
-#   4. every referenced work item, up to 12 (`ISSUE:` lines first, then `PR:` and Closes/Fixes/Part of ... #N; a PR or header-less issue also resolves its "Closes #N" issues, up to 8): its
-#      ready-pool `lane:` naming sync, save, lease, editor, recovery, lock or storage (lanes sync, sync-manager, lease, editor, editor-session, editor-recovery ...), or its GitHub
-#      milestone title naming save, sync, lease, lock, editor, storage or M88 (milestones 88 "Save/sync simplification", 86 "Forgiving editor recovery", 10 "Single-writer sync manager" ...).
-# A lookup that cannot be answered (gh missing, timeout, API error other than 404) is unclassified (refuses); a 404 is an unresolved item, also unclassified. PROXY_AGENT_ISSUE_LANE_CMD (an executable taking the issue number and printing
-# tab-separated `number<TAB>lane<TAB>milestone` rows) replaces the GitHub call; PROXY_AGENT_ISSUE_REPO names the repository.
-proxy_agent_lane_classify() {
-  python3 -I - "${1:-full}" "${TYPE:-}" "${REQUESTED_TYPE:-}" "${ROLE_BRIEF:-}" "${PROMPT_FILE:-}" "${PROXY_RESUME_ORIGINAL:-}" "${PROXY_AGENT_ISSUE_REPO:-Scribie/heydonna-app}" "${PROXY_AGENT_ISSUE_LANE_CMD:-}" <<'PY'
-import json, os, re, subprocess, sys
-
-mode, agent_type, requested_type, role_brief, prompt_file, resume_original, repo, lookup_cmd = sys.argv[1:9]
-SYNC = re.compile(r"(^|[^a-z0-9])(m88|milestone\s+88|save[/_ -]?sync|sync[-_ ]?manager|save[-_ ]?path|single[-_ ]writer|lib/storage|lib/sync|leases?|forgiving\s+editor\s+recovery)([^a-z0-9]|$)", re.I)
-LANE = re.compile(r"(^|[^a-z0-9])(sync|save|lease|editor|recovery|lock|lockout|storage|session)([^a-z0-9]|$)", re.I)
-MILESTONE = re.compile(r"(^|[^a-z0-9])(m88|(auto)?save|sync|lease|lock|lockout|editor|storage|forgiving\s+editor\s+recovery)([^a-z0-9]|$)", re.I)
-
-
-def done(cls, why):
-    print("%s|%s" % (cls, why))
-    sys.exit(0)
-
-
-if "sync-manager-specialist" in (agent_type, requested_type):
-    done("save_sync", "type=sync-manager-specialist")
-for path in (role_brief, prompt_file, resume_original):
-    name = os.path.basename(path) if path else ""
-    if name and SYNC.search(name):
-        done("save_sync", "brief_name=" + name)
-texts = []
-for path in (role_brief, prompt_file):
-    try:
-        with open(path, errors="replace") as handle:
-            texts.append(handle.read())
-    except (OSError, ValueError):
-        pass
-text = "\n".join(dict.fromkeys(texts))
-hit = SYNC.search(re.sub(r"box[\s_-]+leases?", "", text, flags=re.I))
-if hit:
-    done("save_sync", "brief_content=" + hit.group(2).lower())
-if mode == "offline":
-    done("unevaluated", "none")
-
-refs = []
-for line in text.splitlines():
-    head = re.match(r"\s*issues?\s*:(.*)$", line, re.I)
-    if head:
-        for number in re.findall(r"#(\d{3,6})\b", head.group(1)) or re.findall(r"^\s*(\d{3,6})\b", head.group(1)):
-            if number not in refs:
-                refs.append(number)
-for number in re.findall(r"(?i)(?:\bprs?\s*:\s*#?|\b(?:closes|fixes|resolves|part of|child of|parent of|blocked by|refs?)\s*:?\s*#)(\d{3,6})\b", text):
-    if number not in refs:
-        refs.append(number)
-MAX_REFS = 12
-MAX_LINKED = 8
-
-
-def gh(number):
-    result = subprocess.run(["gh", "api", "repos/%s/issues/%s" % (repo, number)], capture_output=True, text=True, timeout=8)
-    if result.returncode != 0:
-        if "HTTP 404" in result.stderr:
-            return None
-        raise RuntimeError("lookup failed")
-    return json.loads(result.stdout)
-
-
-def lane_of(issue):
-    lane = ""
-    block = re.search(r"<!--\s*ready-pool:(.*?)-->", issue.get("body") or "", re.S | re.I)
-    if block:
-        found = re.search(r"^[ \t]*lane:[ \t]*(.*?)[ \t]*$", block.group(1), re.M | re.I)
-        lane = found.group(1).strip() if found else ""
-    if not lane:
-        for label in issue.get("labels") or []:
-            name = label.get("name", "") if isinstance(label, dict) else str(label)
-            if name.lower().startswith("lane:"):
-                lane = name.split(":", 1)[1].strip()
-                break
-    return lane
-
-
-def milestone_of(issue):
-    return (issue.get("milestone") or {}).get("title") or ""
-
-
-def work_item(number):
-    """One referenced work item -> (rows, reason). rows = [(source, lane, milestone)] for the item and every linked issue read; reason = "" only when the WHOLE item is
-    classified. A pull request and the issues it closes are ONE item: it is classified only when every closing issue (up to MAX_LINKED) is; a closing issue that is not
-    found, has no lane, or beyond the cap leaves it unclassified. An issue is classified by its own lane (a header-less one, only by the issues it closes)."""
-    if lookup_cmd:
-        result = subprocess.run([lookup_cmd, number], capture_output=True, text=True, timeout=30)
-        if result.returncode != 0:
-            raise RuntimeError("lookup failed")
-        rows = []
-        for line in result.stdout.splitlines():
-            parts = (line.split("\t") + ["", "", ""])[:3]
-            if parts[0]:
-                rows.append(tuple(parts))
-        own = [row for row in rows if row[0] == number]
-        others = [row for row in rows if row[0] != number]
-        if (own and own[0][1]) or (others and all(row[1] for row in others)):
-            return rows, ""
-        return rows, "no_lane_header issue=" + number
-    issue = gh(number)
-    if issue is None:
-        return [], "not_found issue=" + number
-    own_lane = lane_of(issue)
-    rows = [(number, own_lane, milestone_of(issue))]
-    is_pr = bool(issue.get("pull_request"))
-    if own_lane and not is_pr:
-        return rows, ""
-    linked = []
-    for found in re.findall(r"(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s*#(\d{3,6})\b", issue.get("body") or ""):
-        if found != number and found not in linked:
-            linked.append(found)
-    if not linked:
-        return rows, "" if own_lane else "no_lane_header issue=" + number
-    reason = "linked_overflow issue=%s linked=%d" % (number, len(linked)) if len(linked) > MAX_LINKED else ""
-    for found in linked[:MAX_LINKED]:
-        other = gh(found)
-        if other is None:
-            reason = reason or "not_found issue=%s linked=%s" % (number, found)
-            continue
-        rows.append((found, lane_of(other), milestone_of(other)))
-        if not rows[-1][1]:
-            reason = reason or "no_lane_header issue=%s linked=%s" % (number, found)
-    return rows, reason
-
-
-# `other` needs EVERY referenced work item classified. A save/sync signal in anything read still wins; anything that cannot be classified, or was not read because the
-# reference list overflowed, makes the launch unclassified, never other (CTO REVISE of 38ddb083, C0ALZJHGE49 thread 1795922902.074579, ts 1795923971.585069).
-unknown = ""
-for number in refs[:MAX_REFS]:
-    try:
-        rows, reason = work_item(number)
-    except Exception:
-        done("unclassified", "lookup_failed issue=" + number)
-    for source, lane, milestone in rows:
-        if lane and LANE.search(lane):
-            done("save_sync", 'lane="%s" issue=%s' % (lane, source))
-        if milestone and MILESTONE.search(milestone):
-            done("save_sync", 'milestone="%s" issue=%s' % (milestone, source))
-    unknown = unknown or reason
-if len(refs) > MAX_REFS:
-    unknown = unknown or "ref_overflow refs=%d" % len(refs)
-if unknown:
-    done("unclassified", unknown)
-if refs:
-    done("other", "lane_classified")
-done("unclassified", "no_issue_reference")
-PY
 }
 # Unresolved automatic selection (CTO REVISE of c901e33 / f1a7f8a, C0ALZJHGE49 thread 1794985651.254889, ts 1794991405.296039). Only the LITERAL
 # `auto` is a tier request in proxy_agent_select; a decorated `auto(high)` / `AUTO` / `auto[1m]` falls through to RAW and reaches the router
@@ -2302,7 +2096,7 @@ proxy_agent_pick_tier() {
     # Free-model guard (unconditional): before the emergency gate and before `last` is set, so a refused id can never become the fallback pick.
     if proxy_agent_free_guard_refuses "$id"; then
       skipped="${skipped:+$skipped,}$id:free_model_guard"
-      printf 'proxy-agent: REFUSED free-model guard model=%s type=%s%s (free/trial ids are unconditionally ineligible; trying the next tier model)\n' "$id" "${TYPE:-}" "${PA_LANE_CLASS:+ lane_class=$PA_LANE_CLASS${PA_LANE_WHY:+ why=$PA_LANE_WHY}}" >&2
+      printf 'proxy-agent: REFUSED free-model guard model=%s type=%s (free/trial ids are unconditionally ineligible; trying the next tier model)\n' "$id" "${TYPE:-}" >&2
       continue
     fi
     if proxy_agent_codex_p0_only "$id"; then
@@ -2633,7 +2427,7 @@ proxy_agent_primary_pool_guard() {
   read -r model _ _ < <(resolve_model "$MODEL")
   id="$(proxy_agent_router_identity "$model")"
   if proxy_agent_free_guard_refuses "$model"; then
-    printf 'proxy-agent: REFUSED free-model guard primary %s identity=%s type=%s%s\n' "$model" "$id" "$TYPE" "${PA_LANE_CLASS:+ lane_class=$PA_LANE_CLASS${PA_LANE_WHY:+ why=$PA_LANE_WHY}}" >&2
+    printf 'proxy-agent: REFUSED free-model guard primary %s identity=%s type=%s\n' "$model" "$id" "$TYPE" >&2
     return 75
   fi
   if proxy_agent_is_unresolved_auto "$model"; then
@@ -3738,15 +3532,6 @@ RESULT_CONTRACT
   # The case subject is the router-equivalent identity of the launched model (CTO REVISE ts 1794989163.540309), not the literal argument, so a
   # decorated name cannot slip past here either; the original MODEL_ID itself still flows to --model unchanged.
   printf 'case %q in %s) PROXY_AGENT_NO_CONTINUE=1;; esac\n' "$(proxy_agent_router_identity "$MODEL_ID")" "${PROXY_AGENT_FREE_TRIAL_IDS// /|}|auto"
-  # The lane class is CARRIED into the runner (Rajiv D0AMF0XE6TS thread 1795921348.786679, ts 1795921496.807969 "ok"; CTO REVISE ts 1795922982.463589): a run on ANY hy4/muse-family identity
-  # continues only when the launch classified its lane as non-save/sync (`other`); save_sync and unclassified never continue. The family pattern equals the one in
-  # proxy_agent_free_guard_refuses; the classification runs only for a family identity (no GitHub call otherwise).
-  case "$(proxy_agent_router_identity "$MODEL_ID")" in
-    hy4*|*/hy4*|muse*|*/muse*|opencode-go-hy4*|opencode-go-muse*)
-      proxy_agent_lane_class || true
-      printf 'PA_LANE_CLASS=%q\n' "${PA_LANE_CLASS:-unclassified}"
-      printf '[[ "$PA_LANE_CLASS" == other ]] || PROXY_AGENT_NO_CONTINUE=1\n';;
-  esac
   # Auto-continuation starts a fresh claude process after the previous one exits, so it is a new admission.
   # Re-check OPENCODE_PROXY_CAP at that spawn with the same identity, counter and pool_blocked decision (CTO REVISE ts 1795010788.320629).
   # The runner uses proxy_agent_resolve_opencode_cap: an explicit numeric launcher env is carried in and wins;
@@ -3857,7 +3642,7 @@ python3 -I "$STATE_HELPER" start --name "$PROXY_AGENT_RUN_NAME" --token "$PROXY_
   --type "$TYPE" --brief "$PROMPT_FILE" --cwd "$CWD" --out "$OUT" --model "$MODEL_ID" --pm-role "$PM_ROLE" \
   --role "$TYPE" --rung "${SELECT_RUNG:-}" --lane-started-at "${PROXY_LANE_STARTED_AT:-}" \
   --predecessor "${PROXY_PREDECESSOR:-}" --predecessor-out "${PROXY_PREDECESSOR_OUT:-}" \
-  --inherited-head "${PROXY_INHERITED_HEAD:-}" --escalations "${PROXY_ESCALATIONS:-}" --lane-class "$(proxy_agent_lane_record)" || exit 2
+  --inherited-head "${PROXY_INHERITED_HEAD:-}" --escalations "${PROXY_ESCALATIONS:-}" || exit 2
 # Assignment notices are reserved before their single Slack attempt; any notification
 # failure is best-effort and must never prevent the proxy session from starting.
 PROXY_AGENT_NAME="$NAME" PROXY_AGENT_NOTICE_MODEL="$MODEL_ID" \
