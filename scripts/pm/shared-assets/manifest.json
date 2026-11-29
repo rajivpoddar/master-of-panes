@@ -2412,7 +2412,7 @@
         "path": "~/.codex/skills/codex-stdio-send-message/.git"
       }
     ],
-    "selected_count": 263,
+    "selected_count": 264,
     "source_roots": [
       "~/.claude/dev-slot-rules/22-slot-pushya.md",
       "~/.claude/dev-slot-rules/22-slot-revati.md",
@@ -2522,7 +2522,8 @@
       "~/.claude/scripts/spark-run-monitor.sh",
       "~/.claude/scripts/proxy-agent.sh",
       "~/.claude/scripts/lane-worktree.sh",
-      "~/.claude/scripts/proxy-agent-notify.py"
+      "~/.claude/scripts/proxy-agent-notify.py",
+      "~/.claude/scripts/proxy-pm-burn.py"
     ]
   },
   "owner": "master-of-panes",
