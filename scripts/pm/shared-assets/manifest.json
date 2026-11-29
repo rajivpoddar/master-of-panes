@@ -42,7 +42,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-planning-agents",
-      "sha256": "e0d0c603b39f55653430f35cbb13dbf7940b2749029e9c878247850d7667f981",
+      "sha256": "e07b83471b0941762c5381714d376d77da6f98bbf8e6b12dd64d7996b32167ac",
       "source_path": "claude/agents/hd-planner.md"
     },
     {
@@ -51,7 +51,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-planning-agents",
-      "sha256": "beabca722b456d69680faac8141610438a157d2436f0ae9634b654664286df0a",
+      "sha256": "18565dbd55731648c286e6797f20eede44689d0b95e370c5e0df85f123fc13d7",
       "source_path": "claude/agents/plan-agent.md"
     },
     {
