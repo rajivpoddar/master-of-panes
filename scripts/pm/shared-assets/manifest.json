@@ -1017,7 +1017,7 @@
       "dependency_status": "closed",
       "mode": 493,
       "ownership_class": "shared-claude-proxy-launcher",
-      "sha256": "ec43ff7ebb0d0897616fb8dd60b899d44202940ece923b9ac546a169bedaea45",
+      "sha256": "f8fc24dcd410c41a40abfe21f326a43dec459a29953b0af96cd10f42892f6fe4",
       "source_path": "claude/scripts/proxy-agent.sh"
     },
     {
@@ -1071,7 +1071,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-proxy-launcher",
-      "sha256": "63157ad9ebd77be29a4b5f69964b2593144c673f4996c0b64ce3f57a82e2bada",
+      "sha256": "0190359396335fa390e9fd56ce9d6484d1075f2b95f4152d4a8ac090518b820c",
       "source_path": "claude/scripts/proxy-preempt.py"
     },
     {
@@ -1325,7 +1325,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-proxy-launcher",
-      "sha256": "4e548358c6966e14f0e08615952909c5bd08b428d4470f5ce46a338337182eef",
+      "sha256": "fd2add03fd33be0b212635ea748b40b18bdc860ef68e549b46a99ebc7e7d4972",
       "source_path": "claude/scripts/tests/test_proxy_agent_tiers.py"
     },
     {
@@ -1388,7 +1388,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-proxy-launcher",
-      "sha256": "9e3da245dee017be5a3ab4114ed0617c1624fbe51d1a11fc6226bf982c7d7d87",
+      "sha256": "58b941ce752ec50155716846536502cc6e064f3103d044444085df930ef64de1",
       "source_path": "claude/scripts/tests/test_proxy_preempt.py"
     },
     {
