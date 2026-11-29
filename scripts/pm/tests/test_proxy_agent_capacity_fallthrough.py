@@ -230,6 +230,28 @@ def test_a_cooled_id_in_the_tier_walk_never_preempts_for_a_p0(launch, tmp_path):
     assert ' --model claude-sonnet-5-5 ' not in (calls.read_text() if calls.exists() else '')
 
 
+# ---- the tier walk never hands a cooled id to a nested alias (CTO REVISE of 38ddb083, ts 1795923971.585069) -------------------------------------------------------
+
+def test_a_cooled_last_candidate_leaves_the_nested_alias_unset(launch, tmp_path):
+    # Claude has room, Codex is full: the nested LOW walk is [gpt-6-luna (pool full), claude-haiku-5-5 (recorded cooldown)]. `last` used to be set before the cooldown test, so
+    # the fallback re-checked the pool only and returned the cooled haiku to the alias, which has no primary guard.
+    _cool(tmp_path, 'claude-haiku-5-5', int(time.time()) + 3600)
+    run = launch('claude-opus-5-5', dry=True, CLAUDE_PROXY_CAP='99', CODEX_PROXY_CAP='1')
+    assert 'nested haiku=<unset>' in run.stderr, run.stderr
+
+
+def test_without_a_cooldown_the_same_nested_walk_picks_haiku(launch, tmp_path):
+    run = launch('claude-opus-5-5', dry=True, CLAUDE_PROXY_CAP='99', CODEX_PROXY_CAP='1')
+    assert 'nested haiku=claude-haiku-5-5' in run.stderr, run.stderr
+
+
+def test_the_fallback_excludes_a_cooldown_recorded_during_the_walk():
+    walk = SRC[SRC.index('proxy_agent_pick_tier() {'):SRC.index('# Ordinary burn gate for capped roles')]
+    assert walk.index('proxy_agent_in_cooldown "$id"') < walk.index('last="$id"')  # excluded before `last` is set
+    assert walk.index('proxy_agent_in_cooldown "$id"') < walk.index('proxy_agent_pool_blocked "$id" || _blk=0')  # and before the P0-armed pool check
+    assert 'elif proxy_agent_in_cooldown "$last"; then _fb_why=cooldown' in walk  # a probe 429/402 records the cooldown after `last` was set
+
+
 # ---- lane classification: save/sync, other, unclassified (Rajiv D0AMF0XE6TS thread 1795921348.786679, ts 1795921496.807969 "ok"; CTO REVISE ts 1795922982.463589) --------
 
 SRC = (SCRIPTS / 'proxy-agent.sh').read_text()
@@ -304,7 +326,7 @@ def test_issue_references_beyond_the_first_three_are_all_checked(launch, tmp_pat
 
 @pytest.mark.parametrize('brief_text,why,stub_rows,failing', (
     ('Fix the sidebar spacing.\n', 'no_issue_reference', {}, ()),                       # nothing names a work item
-    ('ISSUE: #15302\nplain brief\n', 'no_lane_header', {'15302': ('', 'CI cost cut')}, ()),   # the issue has no ready-pool lane (a milestone alone does not classify)
+    ('ISSUE: #15302\nplain brief\n', 'no_lane_header issue=15302', {'15302': ('', 'CI cost cut')}, ()),   # the issue has no ready-pool lane (a milestone alone does not classify)
     ('ISSUE: #15302\nplain brief\n', 'lookup_failed issue=15302', {}, ('15302',)),      # the lookup cannot be answered
 ))
 def test_an_unclassified_launch_gets_no_hy4_or_muse_exception(launch, tmp_path, brief_text, why, stub_rows, failing):
@@ -315,6 +337,31 @@ def test_an_unclassified_launch_gets_no_hy4_or_muse_exception(launch, tmp_path, 
         assert f'REFUSED free-model guard primary {model}' in run.stderr
     pin = launch('hy4-flash-free', dry=True, HY4_PROXY_CAP='3', brief_text=brief_text, brief_name='plain.md', PROXY_AGENT_ISSUE_LANE_CMD=stub)
     assert f'lane_class=unclassified why={why}' in pin.stderr
+
+
+@pytest.mark.parametrize('extra,why', (
+    ('Part of #15132\n', 'no_lane_header issue=15132'),    # a second work item whose lane is missing
+    ('Part of #15999\n', 'no_lane_header issue=15999'),    # a second reference the lookup cannot resolve (the stub answers no rows)
+))
+def test_a_classified_item_plus_an_unresolved_reference_never_grants_hy4(launch, tmp_path, extra, why):
+    # CTO REVISE of 38ddb083 (ts 1795923971.585069): #15131 alone is `other`; ANY unresolved reference in the brief makes the whole launch unclassified.
+    stub = lane_stub(tmp_path / 'lane-mixed', {'15131': ('ci', 'CI cost cut'), '15132': ('', '')})
+    alone = launch('hy4-flash-free', dry=True, HY4_PROXY_CAP='3', brief_text='ISSUE: #15131\n', brief_name='plain.md', PROXY_AGENT_ISSUE_LANE_CMD=stub)
+    assert 'REFUSED free-model guard' not in alone.stderr
+    for model in ('hy4-flash-free', 'muse-spark-1.3-contributor'):
+        run = launch(model, dry=True, HY4_PROXY_CAP='3', brief_text='ISSUE: #15131\n' + extra, brief_name='plain.md', PROXY_AGENT_ISSUE_LANE_CMD=stub)
+        assert run.returncode == 75, run.stderr
+        assert f'REFUSED free-model guard primary {model}' in run.stderr
+    pin = launch('hy4-flash-free', dry=True, HY4_PROXY_CAP='3', brief_text='ISSUE: #15131\n' + extra, brief_name='plain.md', PROXY_AGENT_ISSUE_LANE_CMD=stub)
+    assert f'lane_class=unclassified why={why}' in pin.stderr
+
+
+def test_more_references_than_are_read_is_unclassified_for_the_launcher(launch, tmp_path):
+    stub = lane_stub(tmp_path / 'lane-ci', {str(n): ('ci', '') for n in range(15200, 15215)})
+    brief = ''.join(f'Part of #{n}\n' for n in range(15200, 15213))  # 13 references, every one classified non-save/sync
+    run = launch('hy4-flash-free', dry=True, HY4_PROXY_CAP='3', brief_text=brief, brief_name='plain.md', PROXY_AGENT_ISSUE_LANE_CMD=stub)
+    assert run.returncode == 75, run.stderr
+    assert 'lane_class=unclassified why=ref_overflow refs=13' in run.stderr
 
 
 def test_a_classified_non_save_sync_builder_keeps_the_hy4_exception(launch, tmp_path):
@@ -377,9 +424,12 @@ def _classify(tmp_path, agent_type='hd-builder', brief_name='brief.md', brief_te
     return done.stdout.strip()
 
 
-def _issue(lane=None, milestone=None, labels=(), body_tail=''):
+def _issue(lane=None, milestone=None, labels=(), body_tail='', pr=False):
     header = f'<!-- ready-pool:\npriority: P0\nlane: {lane}\nwork_type: app-code\n-->\n' if lane is not None else ''
-    return {'body': header + body_tail, 'milestone': {'title': milestone} if milestone else None, 'labels': [{'name': name} for name in labels]}
+    issue = {'body': header + body_tail, 'milestone': {'title': milestone} if milestone else None, 'labels': [{'name': name} for name in labels]}
+    if pr:
+        issue['pull_request'] = {'url': 'https://example.invalid/pr'}
+    return issue
 
 
 def test_the_real_lookup_reads_the_ready_pool_lane_and_the_milestone(tmp_path):
@@ -402,15 +452,59 @@ def test_a_pr_brief_resolves_its_closing_issue(tmp_path):
 
 
 def test_not_found_is_unclassified_and_an_api_error_is_a_failed_lookup(tmp_path):
-    assert _classify(tmp_path, brief_text='ISSUE: #15999\n') == 'unclassified|no_lane_header'
+    assert _classify(tmp_path, brief_text='ISSUE: #15999\n') == 'unclassified|not_found issue=15999'
     assert _classify(tmp_path, brief_text='ISSUE: #15302\n', fixtures={'15302': 'FAIL'}) == 'unclassified|lookup_failed issue=15302'
 
 
-def test_at_most_twelve_references_are_looked_up_and_duplicates_once(tmp_path):
+def test_other_needs_every_referenced_item_classified(tmp_path):
+    ci = _issue('ci')
+    # one classified item plus a 404, a lane-less issue or a failed lookup is never other
+    assert _classify(tmp_path, brief_text='ISSUE: #15101\nPart of #15999\n', fixtures={'15101': ci}) == 'unclassified|not_found issue=15999'
+    assert _classify(tmp_path, brief_text='ISSUE: #15101\nPart of #15102\n', fixtures={'15101': ci, '15102': _issue(None)}) == 'unclassified|no_lane_header issue=15102'
+    assert _classify(tmp_path, brief_text='ISSUE: #15101\nPart of #15102\n', fixtures={'15101': ci, '15102': 'FAIL'}) == 'unclassified|lookup_failed issue=15102'
+    # a later save/sync item still wins over an earlier unresolved one
+    assert _classify(tmp_path, brief_text='ISSUE: #15101\nPart of #15999\nPart of #15103\n', fixtures={'15101': ci, '15103': _issue('sync')}) == 'save_sync|lane="sync" issue=15103'
+    # all classified: other
+    assert _classify(tmp_path, brief_text='ISSUE: #15101\nPart of #15102\n', fixtures={'15101': ci, '15102': _issue('billing')}) == 'other|lane_classified'
+
+
+def test_references_beyond_the_cap_are_never_silently_dropped(tmp_path):
     fixtures = {str(n): _issue('ci') for n in range(15200, 15220)}
-    fixtures['15219'] = _issue('sync')  # the 20th reference is beyond the cap of 12
-    brief = ''.join(f'Part of #{n}\n' for n in range(15200, 15220)) + 'Part of #15200\n'
-    assert _classify(tmp_path, brief_text=brief, fixtures=fixtures) == 'other|lane_classified'
+    twelve = ''.join(f'Part of #{n}\n' for n in range(15200, 15212))
+    assert _classify(tmp_path, brief_text=twelve, fixtures=fixtures) == 'other|lane_classified'  # exactly 12, all read
+    thirteen = twelve + 'Part of #15212\n'
+    assert _classify(tmp_path, brief_text=thirteen, fixtures=fixtures) == 'unclassified|ref_overflow refs=13'  # the 13th is not read, so never other
+    fixtures['15212'] = _issue('sync')
+    assert _classify(tmp_path, brief_text=thirteen, fixtures=fixtures) == 'unclassified|ref_overflow refs=13'  # a save/sync 13th also refuses
+    fixtures['15211'] = _issue('sync')
+    assert _classify(tmp_path, brief_text=thirteen, fixtures=fixtures) == 'save_sync|lane="sync" issue=15211'  # the 12th is read and wins
+    assert _classify(tmp_path, brief_text=''.join(f'Part of #{n}\n' for n in range(15200, 15220)), fixtures=fixtures) == 'save_sync|lane="sync" issue=15211'
+
+
+def test_a_pr_and_every_issue_it_closes_are_one_work_item(tmp_path):
+    ci = _issue('ci')
+    closes = lambda *numbers: ''.join(f'Closes #{n}\n' for n in numbers)
+    # more than the old cap of 3 closing issues are all read: a save/sync 5th is found
+    fixtures = {'15305': _issue(None, pr=True, body_tail=closes(15301, 15302, 15303, 15304, 15306)), '15301': ci, '15302': ci, '15303': ci, '15304': ci, '15306': _issue('sync')}
+    assert _classify(tmp_path, brief_text='PR: #15305\n', fixtures=fixtures) == 'save_sync|lane="sync" issue=15306'
+    # a closing issue that is not found, or has no lane, leaves the whole item unclassified
+    fixtures = {'15305': _issue(None, pr=True, body_tail=closes(15301, 15999)), '15301': ci}
+    assert _classify(tmp_path, brief_text='PR: #15305\n', fixtures=fixtures) == 'unclassified|not_found issue=15305 linked=15999'
+    fixtures = {'15305': _issue(None, pr=True, body_tail=closes(15301, 15302)), '15301': ci, '15302': _issue(None)}
+    assert _classify(tmp_path, brief_text='PR: #15305\n', fixtures=fixtures) == 'unclassified|no_lane_header issue=15305 linked=15302'
+    # more closing issues than are read (8) is unclassified, never other
+    many = list(range(15310, 15319))
+    fixtures = {'15305': _issue(None, pr=True, body_tail=closes(*many)), **{str(n): ci for n in many}}
+    assert _classify(tmp_path, brief_text='PR: #15305\n', fixtures=fixtures) == 'unclassified|linked_overflow issue=15305 linked=9'
+    # a PR that has no closing issue and no lane is unclassified; a PR whose header lane is non-save/sync and closes nothing is classified by it
+    assert _classify(tmp_path, brief_text='PR: #15305\n', fixtures={'15305': _issue(None, pr=True)}) == 'unclassified|no_lane_header issue=15305'
+    assert _classify(tmp_path, brief_text='PR: #15305\n', fixtures={'15305': _issue('ci', pr=True)}) == 'other|lane_classified'
+    # a PR carrying its own non-save/sync header lane still resolves what it closes: a save/sync closing issue wins
+    fixtures = {'15305': _issue('general', pr=True, body_tail=closes(15301)), '15301': _issue('sync')}
+    assert _classify(tmp_path, brief_text='PR: #15305\n', fixtures=fixtures) == 'save_sync|lane="sync" issue=15301'
+    # the PR and its closing issue named together are ONE item, classified when the issue is: no extra evidence is demanded of the PR
+    fixtures = {'15305': _issue(None, pr=True, body_tail=closes(15301)), '15301': ci}
+    assert _classify(tmp_path, brief_text='ISSUE: #15301\nPR: #15305\n', fixtures=fixtures) == 'other|lane_classified'
 
 
 def test_offline_signals_decide_without_any_lookup(tmp_path):

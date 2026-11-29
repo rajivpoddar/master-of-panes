@@ -1850,8 +1850,10 @@ proxy_agent_free_guard_refuses() {
 }
 # Lane class of this launch (Sets PA_LANE_CLASS and PA_LANE_WHY; memoised per type + brief + carried class; always returns 0):
 #   save_sync     a save/sync signal matched, or the carried class from the first launch said so
-#   other         no save/sync signal AND the authoritative lane was read (ready-pool header `lane:` of a referenced issue, `lane:<x>` label as fallback) and is not a save/sync lane
-#   unclassified  neither: no issue reference resolved to a lane, or a lookup could not be answered. It refuses hy4/muse exactly like save_sync.
+#   other         no save/sync signal AND EVERY referenced work item was classified non-save/sync by its authoritative lane (ready-pool header `lane:`, `lane:<x>` label as fallback); a pull request and the
+#                 issues it closes are ONE item, classified only when all of them are
+#   unclassified  anything else: no issue reference; ANY referenced item that is not found (404) or has no lane; a lookup that could not be answered; more references than were read (over 12) or
+#                 more closing issues than were read (over 8). Nothing is silently dropped: it refuses hy4/muse exactly like save_sync.
 # Only `other` may take hy4/muse (proxy_agent_free_guard_refuses). Sticky across resume: PROXY_LANE_CLASS_PRIOR is the class stored in the run state at start, and
 # save_sync / unclassified are never relaxed by a re-read; the original brief (PROXY_RESUME_ORIGINAL) is re-resolved on every resume otherwise.
 # The scan itself is proxy_agent_lane_classify (python): it runs only when a hy4/muse-family identity is being considered, or to record the class at start.
@@ -1881,10 +1883,10 @@ proxy_agent_lane_record() {
 #   1. agent type sync-manager-specialist;
 #   2. a brief file name (launch brief, resume brief, stored original) naming M88, save-sync, sync-manager, save-path, single-writer;
 #   3. the ENTIRE brief naming those, "Milestone 88", lib/storage, lib/sync, lease or "Forgiving editor recovery" ("box lease", the remote-box reservation, is ignored);
-#   4. every referenced work item, up to 12 (`ISSUE:` lines first, then `PR:` and Closes/Fixes/Part of ... #N; a PR or header-less issue also resolves its "Closes #N" issues): its
+#   4. every referenced work item, up to 12 (`ISSUE:` lines first, then `PR:` and Closes/Fixes/Part of ... #N; a PR or header-less issue also resolves its "Closes #N" issues, up to 8): its
 #      ready-pool `lane:` naming sync, save, lease, editor, recovery, lock or storage (lanes sync, sync-manager, lease, editor, editor-session, editor-recovery ...), or its GitHub
 #      milestone title naming save, sync, lease, lock, editor, storage or M88 (milestones 88 "Save/sync simplification", 86 "Forgiving editor recovery", 10 "Single-writer sync manager" ...).
-# A lookup that cannot be answered (gh missing, timeout, API error other than 404) is unclassified (refuses). PROXY_AGENT_ISSUE_LANE_CMD (an executable taking the issue number and printing
+# A lookup that cannot be answered (gh missing, timeout, API error other than 404) is unclassified (refuses); a 404 is an unresolved item, also unclassified. PROXY_AGENT_ISSUE_LANE_CMD (an executable taking the issue number and printing
 # tab-separated `number<TAB>lane<TAB>milestone` rows) replaces the GitHub call; PROXY_AGENT_ISSUE_REPO names the repository.
 proxy_agent_lane_classify() {
   python3 -I - "${1:-full}" "${TYPE:-}" "${REQUESTED_TYPE:-}" "${ROLE_BRIEF:-}" "${PROMPT_FILE:-}" "${PROXY_RESUME_ORIGINAL:-}" "${PROXY_AGENT_ISSUE_REPO:-Scribie/heydonna-app}" "${PROXY_AGENT_ISSUE_LANE_CMD:-}" <<'PY'
@@ -1931,7 +1933,8 @@ for line in text.splitlines():
 for number in re.findall(r"(?i)(?:\bprs?\s*:\s*#?|\b(?:closes|fixes|resolves|part of|child of|parent of|blocked by|refs?)\s*:?\s*#)(\d{3,6})\b", text):
     if number not in refs:
         refs.append(number)
-refs = refs[:12]
+MAX_REFS = 12
+MAX_LINKED = 8
 
 
 def gh(number):
@@ -1958,7 +1961,14 @@ def lane_of(issue):
     return lane
 
 
-def rows_for(number):
+def milestone_of(issue):
+    return (issue.get("milestone") or {}).get("title") or ""
+
+
+def work_item(number):
+    """One referenced work item -> (rows, reason). rows = [(source, lane, milestone)] for the item and every linked issue read; reason = "" only when the WHOLE item is
+    classified. A pull request and the issues it closes are ONE item: it is classified only when every closing issue (up to MAX_LINKED) is; a closing issue that is not
+    found, has no lane, or beyond the cap leaves it unclassified. An issue is classified by its own lane (a header-less one, only by the issues it closes)."""
     if lookup_cmd:
         result = subprocess.run([lookup_cmd, number], capture_output=True, text=True, timeout=30)
         if result.returncode != 0:
@@ -1968,35 +1978,58 @@ def rows_for(number):
             parts = (line.split("\t") + ["", "", ""])[:3]
             if parts[0]:
                 rows.append(tuple(parts))
-        return rows
+        own = [row for row in rows if row[0] == number]
+        others = [row for row in rows if row[0] != number]
+        if (own and own[0][1]) or (others and all(row[1] for row in others)):
+            return rows, ""
+        return rows, "no_lane_header issue=" + number
     issue = gh(number)
     if issue is None:
-        return []
-    rows = [(number, lane_of(issue), (issue.get("milestone") or {}).get("title") or "")]
-    if not rows[0][1]:
-        for linked in re.findall(r"(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s*#(\d{3,6})\b", issue.get("body") or "")[:3]:
-            other = gh(linked) if linked != number else None
-            if other is not None:
-                rows.append((linked, lane_of(other), (other.get("milestone") or {}).get("title") or ""))
-    return rows
+        return [], "not_found issue=" + number
+    own_lane = lane_of(issue)
+    rows = [(number, own_lane, milestone_of(issue))]
+    is_pr = bool(issue.get("pull_request"))
+    if own_lane and not is_pr:
+        return rows, ""
+    linked = []
+    for found in re.findall(r"(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s*#(\d{3,6})\b", issue.get("body") or ""):
+        if found != number and found not in linked:
+            linked.append(found)
+    if not linked:
+        return rows, "" if own_lane else "no_lane_header issue=" + number
+    reason = "linked_overflow issue=%s linked=%d" % (number, len(linked)) if len(linked) > MAX_LINKED else ""
+    for found in linked[:MAX_LINKED]:
+        other = gh(found)
+        if other is None:
+            reason = reason or "not_found issue=%s linked=%s" % (number, found)
+            continue
+        rows.append((found, lane_of(other), milestone_of(other)))
+        if not rows[-1][1]:
+            reason = reason or "no_lane_header issue=%s linked=%s" % (number, found)
+    return rows, reason
 
 
-classified = False
-for number in refs:
+# `other` needs EVERY referenced work item classified. A save/sync signal in anything read still wins; anything that cannot be classified, or was not read because the
+# reference list overflowed, makes the launch unclassified, never other (CTO REVISE of 38ddb083, C0ALZJHGE49 thread 1795922902.074579, ts 1795923971.585069).
+unknown = ""
+for number in refs[:MAX_REFS]:
     try:
-        rows = rows_for(number)
+        rows, reason = work_item(number)
     except Exception:
         done("unclassified", "lookup_failed issue=" + number)
     for source, lane, milestone in rows:
-        if lane:
-            classified = True
-            if LANE.search(lane):
-                done("save_sync", 'lane="%s" issue=%s' % (lane, source))
+        if lane and LANE.search(lane):
+            done("save_sync", 'lane="%s" issue=%s' % (lane, source))
         if milestone and MILESTONE.search(milestone):
             done("save_sync", 'milestone="%s" issue=%s' % (milestone, source))
-if classified:
+    unknown = unknown or reason
+if len(refs) > MAX_REFS:
+    unknown = unknown or "ref_overflow refs=%d" % len(refs)
+if unknown:
+    done("unclassified", unknown)
+if refs:
     done("other", "lane_classified")
-done("unclassified", "no_lane_header" if refs else "no_issue_reference")
+done("unclassified", "no_issue_reference")
 PY
 }
 # Unresolved automatic selection (CTO REVISE of c901e33 / f1a7f8a, C0ALZJHGE49 thread 1794985651.254889, ts 1794991405.296039). Only the LITERAL
@@ -2226,7 +2259,7 @@ proxy_agent_sarvam_record() {
 # those aliases are exported to the child, and an OpenCode id there would run uncounted by OPENCODE_PROXY_CAP (the live count sees
 # only the child's primary --model), so nested picks stay on the existing approved Claude/Grok/Codex routes and never use the pool.
 proxy_agent_pick_tier() {
-  local tier="$1" nested="${2:-}" id skipped="" last="" models rc emergency_ok=1 gate _m _kept="" _blk=1 _unf_refusal=""
+  local tier="$1" nested="${2:-}" id skipped="" last="" models rc emergency_ok=1 gate _m _kept="" _blk=1 _unf_refusal="" _fb_why=""
   models="$(proxy_agent_tier_models "$tier")" || return 1
   if [[ "$nested" == nested ]]; then
     # ultra/* never rides a nested alias either (25 Nov): the cap counter sees primary `claude -p --model ultra/...` processes only, so a nested child on the Ultra credential would burn it uncounted.
@@ -2316,6 +2349,12 @@ proxy_agent_pick_tier() {
       fi
       unset _spark_url _spark_ids
     fi
+    # A RECORDED cooldown excludes the id from the walk BEFORE `last` is set and before the P0-armed pool check (CTO REVISE of 38ddb083, ts 1795923971.585069): `last` must never be a
+    # cooled id, or the fallback below could hand it to a nested alias (which has no primary guard), and a full but cooled pool must never preempt an incumbent and then be skipped anyway.
+    if proxy_agent_in_cooldown "$id"; then
+      skipped="${skipped:+$skipped,}$id"
+      continue
+    fi
     if proxy_agent_is_emergency_muse "$id"; then
       # Emergency only. Rung-local: an earlier probe failure in this rung is unknown, not exhausted. Global: every eligible
       # non-emergency route in every tier list must also be capped, burn-refused or cooled (proxy_agent_emergency_open).
@@ -2334,11 +2373,6 @@ proxy_agent_pick_tier() {
     # Burn policy is checked before the usability probe.
     if proxy_agent_burn_refused "$id"; then
       skipped="${skipped:+$skipped,}$id:burn_refused"
-      continue
-    fi
-    # A recorded cooldown skips the id BEFORE the P0-armed pool check below, so a full but cooled pool never preempts an incumbent and is then skipped anyway (CTO REVISE ts 1795922982.463589).
-    if proxy_agent_in_cooldown "$id"; then
-      skipped="${skipped:+$skipped,}$id"
       continue
     fi
     _blk=1
@@ -2383,10 +2417,15 @@ proxy_agent_pick_tier() {
   # past a pool cap. `last` is recorded before the pool check above, so it can be a pool-capped id (or empty when every id was refused);
   # exporting it would launch (or, for the nested aliases, hand the child) a model the picker had just skipped as pool_cap. Same fail-closed
   # 75 as the enforced branch. Exempt roles and a valid P0 override still pass proxy_agent_pool_blocked; an unreadable Claude/Grok/Codex count stays fail-open.
-  if [[ -z "$last" ]] || proxy_agent_pool_blocked "$last"; then
+  # The fallback also excludes a cooldown recorded DURING the walk (a probe 429/402 writes it after `last` was set).
+  if [[ -z "$last" ]]; then _fb_why=no_candidate
+  elif proxy_agent_in_cooldown "$last"; then _fb_why=cooldown
+  elif proxy_agent_pool_blocked "$last"; then _fb_why=pool_cap
+  fi
+  if [[ -n "$_fb_why" ]]; then
     PICK_MODEL=""
     [[ -z "${_unf_refusal:-}" ]] || printf '%s\n' "$_unf_refusal" >&2
-    printf 'proxy-agent: REFUSED fallback_last %s (%s)\n' "${last:-none}" "$([[ -z "$last" ]] && echo no_candidate || echo pool_cap)" >&2
+    printf 'proxy-agent: REFUSED fallback_last %s (%s)\n' "${last:-none}" "$_fb_why" >&2
     return 75
   fi
   PICK_MODEL="$last"; PICK_REASON="fallback_last"
@@ -3088,6 +3127,7 @@ fi
 if [[ "${PROXY_AGENT_DRY_RUN:-}" == "1" ]]; then
   proxy_agent_review_cap preview || exit $?
   proxy_agent_print_selection
+  printf 'proxy-agent: nested haiku=%s sonnet=%s opus=%s\n' "${HAIKU_MODEL:-<unset>}" "${SONNET_MODEL:-<unset>}" "${OPUS_MODEL:-<unset>}" >&2
   proxy_agent_print_metering >&2
   if [[ "$(proxy_agent_router_identity "$MODEL")" == pi/inkling-2-mini ]]; then
     printf 'PROXY_AGENT_PI_HARNESS bin=%s pi=%s served_model=%s relay=%s\n' "$HOME/.claude/scripts/pi-lane/claude" "${PROXY_PI_BIN:-/opt/homebrew/bin/pi}" "${PROXY_PI_SERVED_MODEL:-inkling-2-mini}" "${INKLING_BASE_URL:-http://192.168.68.114:18120}" >&2

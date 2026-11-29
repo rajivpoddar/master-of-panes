@@ -18,6 +18,7 @@ import pathlib
 import re
 import subprocess
 import tempfile
+import time
 import types
 import unittest
 
@@ -435,6 +436,42 @@ class Escalation(unittest.TestCase):
                 # Even with every MID id cooled the pick is MID's fallback, not a TOP id.
                 got = route(role, unavailable=MID + [MUSE])
                 self.assertNotIn(got.model, TOP)
+
+
+class CooledNestedFallback(unittest.TestCase):
+    """CTO REVISE of 38ddb083 (C0ALZJHGE49 ts 1795923971.585069): a RECORDED cooldown is excluded from the walk before `last` is set and from the fallback, so a nested alias
+    (which has no primary guard) never receives a cooled id. The nested LOW walk is [gpt-6-luna, claude-haiku-5-5]."""
+
+    @staticmethod
+    def _cooled_home(tmp, *models):
+        state = pathlib.Path(tmp) / '.cache/proxy-agent'
+        state.mkdir(parents=True)
+        (state / 'quota.json').write_text(json.dumps({f'{m}_exhausted_until': int(time.time()) + 3600 for m in models}))
+
+    def test_a_cooled_last_candidate_leaves_the_nested_alias_unset(self):
+        with tempfile.TemporaryDirectory() as home:
+            self._cooled_home(home, 'claude-haiku-5-5')
+            got = route('hd-builder', home=home, blocked=['gpt-6-luna'])  # luna's pool is full, haiku is cooled and was the LAST candidate walked
+            self.assertEqual(got.haiku, '')
+            self.assertEqual(got.rc, '0')  # the primary pick is unaffected
+
+    def test_the_same_walk_without_a_cooldown_picks_haiku(self):
+        with tempfile.TemporaryDirectory() as home:
+            self.assertEqual(route('hd-builder', home=home, blocked=['gpt-6-luna']).haiku, 'claude-haiku-5-5')
+
+    def test_every_nested_candidate_cooled_leaves_the_alias_unset(self):
+        with tempfile.TemporaryDirectory() as home:
+            self._cooled_home(home, 'gpt-6-luna', 'claude-haiku-5-5')
+            got = route('hd-builder', home=home)
+            self.assertEqual(got.haiku, '')
+            self.assertIn('REFUSED fallback_last none (no_candidate)', got.err)
+
+    def test_an_expired_cooldown_is_not_excluded(self):
+        with tempfile.TemporaryDirectory() as home:
+            state = pathlib.Path(home) / '.cache/proxy-agent'
+            state.mkdir(parents=True)
+            (state / 'quota.json').write_text(json.dumps({'claude-haiku-5-5_exhausted_until': int(time.time()) - 60}))
+            self.assertEqual(route('hd-builder', home=home, blocked=['gpt-6-luna']).haiku, 'claude-haiku-5-5')
 
 
 class Aliases(unittest.TestCase):
