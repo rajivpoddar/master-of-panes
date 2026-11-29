@@ -855,7 +855,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-proxy-launcher",
-      "sha256": "fd91aa5e79e051a96a8766ad5a999fafb84e52073f4db2819ae7263b2cffeee5",
+      "sha256": "a4887e05e78110a9421a2f85d95466537b8700ec88dceb19a9e3f3102f96237c",
       "source_path": "claude/scripts/pi-lane/command_guard.py"
     },
     {
@@ -864,7 +864,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-proxy-launcher",
-      "sha256": "aa121ea1d6e3addca8df6c2d6be7281db1483c714c59e84c75fc2df064f499cd",
+      "sha256": "55757d37d94041db1960676005f785190a80d98bdbd01bdbfce7bb0a59fbd998",
       "source_path": "claude/scripts/pi-lane/guard-extension.ts"
     },
     {

@@ -24,6 +24,14 @@ export function checkCommand(command: string, env: Record<string, string | undef
 
 export default function (pi: any) {
 	pi.on("tool_call", async (event: any) => {
+		if (event?.toolName === "read") {
+			// Paging a big file with read offset/limit is the same walk as sed slices (Rajiv ts 1795968396.736289).
+			const p = event?.input?.path ?? event?.input?.file_path;
+			if (!p || (event?.input?.offset == null && event?.input?.limit == null)) return undefined;
+			const off = Number(event?.input?.offset ?? 1), lim = Number(event?.input?.limit ?? 2000);
+			const r = checkCommand("__pi_read__ " + JSON.stringify(String(p)) + " " + off + " " + lim);
+			return r ? { block: true, reason: r } : undefined;
+		}
 		if (event?.toolName !== "bash") return undefined;
 		const reason = checkCommand(event?.input?.command);
 		return reason ? { block: true, reason } : undefined;

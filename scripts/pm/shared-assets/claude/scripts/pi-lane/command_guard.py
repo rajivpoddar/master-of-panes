@@ -544,6 +544,117 @@ def _check_wrangler(args):
     return None
 
 
+# ----------------------------------------------------------------------------------------------------------------------
+# big-file slice walking (Rajiv D0AMF0XE6TS thread 1795968067.967389, ts 1795968396.736289: "add pretool use to block sed
+# and redirect to sg/rg"). The 3rd slice of the same >2,000-line file within the lane's recent window is refused.
+# State: one small JSON per lane (PROXY_AGENT_NAME) under ~/.claude/state/pi-lane/slices/. Fails open on state errors.
+# ----------------------------------------------------------------------------------------------------------------------
+import json as _json
+import time as _time
+
+SLICE_PROGS = {"sed", "head", "tail", "cat", "awk", "nl", "__pi_read__"}
+SLICE_BIG_LINES = 2000
+SLICE_MAX_PER_FILE = 2
+SLICE_WINDOW = 10
+SLICE_TTL_S = 1800
+_SLICE_DIR = os.path.expanduser("~/.claude/state/pi-lane/slices")
+
+
+def _line_count(path):
+    try:
+        if os.path.getsize(path) > 64 * 1024 * 1024:
+            return SLICE_BIG_LINES + 1
+        with open(path, "rb") as fh:
+            return sum(chunk.count(b"\n") for chunk in iter(lambda: fh.read(1 << 20), b""))
+    except OSError:
+        return 0
+
+
+def _slice_files(args):
+    out = []
+    for a in args:
+        if not a or a.startswith("-") or a.startswith("+") or a.isdigit():
+            continue
+        p = a if os.path.isabs(a) else os.path.join(_state.get("cwd") or os.getcwd(), a)
+        if os.path.isfile(p):
+            out.append(os.path.realpath(p))
+    return out
+
+
+SLICE_ADJ_GAP = 60  # a slice starting within 60 lines after the previous one's end continues a walk
+
+
+def _slice_range(prog, args):
+    """(start, end) lines a slice command reads, or None when it isn't a ranged read."""
+    if prog == "sed":
+        for a in args:
+            m = re.fullmatch(r"(\d+)(?:,(\d+))?p", a.strip("'\""))
+            if m:
+                s = int(m.group(1))
+                return s, int(m.group(2) or s)
+        return None
+    if prog == "head":
+        for i, a in enumerate(args):
+            m = re.fullmatch(r"-n?(\d+)", a) or (a == "-n" and i + 1 < len(args) and re.fullmatch(r"(\d+)", args[i + 1]))
+            if m:
+                return 1, int(m.group(1))
+        return 1, 10
+    if prog == "tail":
+        for i, a in enumerate(args):
+            v = args[i + 1] if a == "-n" and i + 1 < len(args) else (a[2:] if a.startswith("-n") else None)
+            if v and v.startswith("+") and v[1:].isdigit():
+                return int(v[1:]), 10 ** 9
+        return None
+    if prog == "awk":
+        nums = [int(x) for x in re.findall(r"NR\s*[<>=]+\s*(\d+)", " ".join(args))]
+        return (min(nums), max(nums)) if len(nums) >= 2 else None
+    if prog == "__pi_read__":
+        try:
+            off, lim = int(args[1]), int(args[2])
+            return off, off + max(lim, 1)
+        except (IndexError, ValueError):
+            return None
+    return None
+
+
+def _check_slice(prog, args):
+    rng = _slice_range(prog, args)
+    if rng is None:
+        return None
+    files = [f for f in _slice_files(args[:1] if prog == "__pi_read__" else args) if _line_count(f) > SLICE_BIG_LINES]
+    if not files:
+        return None
+    lane = re.sub(r"[^A-Za-z0-9_.-]", "_", os.environ.get("PROXY_AGENT_NAME") or "unknown")
+    path = os.path.join(_SLICE_DIR, lane + ".json")
+    now = _time.time()
+    try:
+        state = _json.load(open(path)) if os.path.exists(path) else {}
+        if not isinstance(state, dict):
+            state = {}
+    except (OSError, ValueError):
+        state = {}
+    for f in files:
+        prev = state.get(f)
+        walk = 1
+        if prev and now - prev.get("t", 0) < SLICE_TTL_S:
+            ps, pe = prev.get("s", 0), prev.get("e", 0)
+            if (rng[0] > ps and pe - 5 <= rng[0] <= pe + SLICE_ADJ_GAP) or (rng[0] <= ps and rng[1] >= ps - SLICE_ADJ_GAP and rng[1] < ps):
+                walk = prev.get("walk", 1) + 1
+        if walk > SLICE_MAX_PER_FILE:
+            name = os.path.basename(f)
+            return (f"walking {name} ({_line_count(f)} lines) chunk after chunk is blocked; find the code with "
+                    f"sg -p '<pattern>' {name} or rg -n '<name>' {name}, then read only that function's line range")
+        state[f] = {"s": rng[0], "e": rng[1], "t": now, "walk": walk}
+    try:
+        os.makedirs(_SLICE_DIR, exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w") as fh:
+            _json.dump(state, fh)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+    return None
+
 def check_words(words, depth=0, nested=(), heredocs=()):
     """Return a refusal reason for one simple command, or None."""
     if depth > MAX_DEPTH:
@@ -562,6 +673,10 @@ def check_words(words, depth=0, nested=(), heredocs=()):
     if prog == "popd":
         _state["cwd"] = None
         return None
+    if prog in SLICE_PROGS:
+        reason = _check_slice(prog, args)
+        if reason:
+            return reason
     if prog == "rm":
         return _check_rm(args)
     if prog == "find":
