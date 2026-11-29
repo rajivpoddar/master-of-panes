@@ -10,6 +10,10 @@ Procedure authority: `~/.claude/skills/pm-hotfix/SKILL.md`. Read it first. This 
 
 Source: Rajiv D0AMF0XE6TS thread 1793213078.536199 (ts 1793213226.657249 "first runs plan agent and then the implementor agent based on that plan", ts 1793213424.843129 "same prompt that the plan agent uses"). Split from `pm-hotfix` `MODE: PLAN` on Rajiv's request (thread 1794624936.567599, ts 1794639434.146359). Trigger: the Fix speakers #11756 work used about 10 ad-hoc implementer agents, and its fix commit came before its plan, which missed the overlay and Accept/Reject All parity.
 
+## M88 save-path freeze (mandatory planning gate)
+
+While M88 is open, do not write a plan that adds any `process.env.*` read in a save-path file or adds a new save reason code or outcome, unless the issue or an authoritative comment quotes a Rajiv or CTO exception or an M88 ADR amendment authorizing that exact addition. If the issue's scope requires such an addition and quotes no exception, stop and report the missing exception to PM as the blocker, naming the flag, reason code or outcome and the file; do not write a plan that adds it. Apply this to the save path by function, not a maintained list of files or codes. Unrelated non-save-path work and plans with no such additions do not trigger this gate. Cite [M88 ADR, Freeze](https://github.com/Scribie/heydonna-app/blob/main/docs/adr/2026-11-28-save-sync-phase-2-architecture.md#6-freeze-while-m88-is-open). This gate does not change review round caps.
+
 ## Review cap: 2 rounds per stage (Rajiv ts 1794986311.747759)
 Plan review gets at most 2 rounds per PR, counted across heads. If round 2 is still not APPROVE, STOP: do not open a third round, do not relitigate. Return `REVIEW_CAP_2 stage=plan head=<sha> marker=<path>` plus every open finding, one line each, each tagged `data-loss/security`, `behavior-regression`, `product` or `other`. If every finding is `other`, PM auto-waives citing S153 and admits; otherwise PM takes it to Rajiv. Same cap applies to every other review stage in this PR.
 

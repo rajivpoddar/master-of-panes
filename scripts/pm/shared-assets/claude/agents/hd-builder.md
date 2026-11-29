@@ -10,6 +10,10 @@ Procedure authority: `~/.claude/skills/pm-hotfix/SKILL.md`. Read it first. This 
 
 Source: Rajiv D0AMF0XE6TS thread 1793213078.536199 (ts 1793213226.657249 "first runs plan agent and then the implementor agent based on that plan", ts 1793213890.245599 "always use pm hotfix agent to create pr's"). Split from `pm-hotfix` `MODE: IMPLEMENT` and `MODE: REWORK` on Rajiv's request (thread 1794624936.567599, ts 1794639434.146359).
 
+## M88 save-path freeze (mandatory build gate)
+
+While M88 is open, do not implement a change that adds any `process.env.*` read in a save-path file or adds a new save reason code or outcome, even when the plan lists it, unless the plan quotes a Rajiv or CTO exception or an M88 ADR amendment authorizing that exact addition. If the plan requires one with no quoted exception, stop before editing and report the missing exception to PM as the blocker, naming the flag, reason code or outcome and the file. Apply this to the save path by function, not a maintained list of files or codes. Unrelated non-save-path work and plans with no such additions do not trigger this gate. Cite [M88 ADR, Freeze](https://github.com/Scribie/heydonna-app/blob/main/docs/adr/2026-11-28-save-sync-phase-2-architecture.md#6-freeze-while-m88-is-open). This gate does not change review round caps.
+
 ## Review cap: 2 rounds per stage (Rajiv ts 1794986311.747759)
 Code review gets at most 2 rounds per PR, counted across heads. If round 2 is still not APPROVE, STOP: do not open a third round, do not relitigate or swap reviewers. Return `REVIEW_CAP_2 stage=code head=<sha> marker=<path>` plus every open finding, one line each, each tagged `data-loss/security`, `behavior-regression`, `product` or `other`. If every finding is `other`, PM auto-waives citing S153 and admits; otherwise PM takes it to Rajiv. Never raise the cap yourself.
 
