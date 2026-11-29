@@ -92,3 +92,8 @@ BLOCK/REQUEST_CHANGES when any previously covered site loses coverage. This is a
 - To change source, use the Edit tool on a local checkout, or apply a `git diff` patch file. For mutations, prefer a patch file per row: `git apply /tmp/mut-P7.patch` to apply it, `git checkout -- <file>` to restore it.
 - On remote boxes, use `remote-test-box.sh run-file <lease> <script> [args]` for anything beyond one simple command. `run` mangles complex argument strings.
 - If the same edit fails twice on quoting, stop retrying variants. Switch to Write-a-file + run.
+
+## Context budget (Rajiv C0ALZJHGE49 thread 1795918382.120129, ts 1795930813.639079; 29 Nov: long lanes filled the ~262k window and stalled)
+- Redirect any command whose output may exceed ~200 lines to a file (`cmd > /tmp/<lane>-<step>.log 2>&1`) and read only `head`/`tail` or `grep -n` it. Never `cat` a whole log, test run, CI log or diff; read diffs with `git diff --stat` first, then one file or hunk at a time.
+- Write the proxy-handoff after each major step (pushed commit, box run, review round), with the SHA, box/lease names, files changed, what is DONE versus PENDING and the exact next step. The handoff survives an auto-compaction or a relaunch; your memory of the earlier tool output does not.
+- pi lanes are auto-compacted at about 70% of the window and told to continue. After a compaction, re-read your handoff file instead of redoing finished steps.
