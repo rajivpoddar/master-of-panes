@@ -1007,3 +1007,14 @@ def test_ultra_recent_window_never_mixes_accounts_or_weekly_windows(tmp_path):
             (now, ULTRA, 23.0)]
     data = _ultra(tmp_path, rows, now)
     assert abs(data['hours'] - (3 * H + 60) / H) < 1e-9 and abs(data['rate'] - 3 / ((3 * H + 60) / H)) < 1e-9
+
+
+def test_spark_cap_line_reads_proxy_caps_env_with_the_launchers_precedence(tmp_path):
+    """The hourly printed 6 while proxy-caps.env said SPARK_PROXY_CAP=10: the composer read only its own env. Precedence follows
+    proxy-agent.sh: explicit env SPARK_PROXY_CAP, then the caps file, then legacy QWEN_PROXY_CAP, then 6."""
+    caps = tmp_path / 'caps.env'
+    caps.write_text('CLAUDE_PROXY_CAP=4\nSPARK_PROXY_CAP=10\n')
+    assert '*Spark proxy cap:* 10 ' in composer.spark_cap_line({}, caps)
+    assert '*Spark proxy cap:* 3 ' in composer.spark_cap_line({'SPARK_PROXY_CAP': '3'}, caps)             # explicit env still wins
+    assert '*Spark proxy cap:* 4 ' in composer.spark_cap_line({'QWEN_PROXY_CAP': '4'}, tmp_path / 'absent')  # no file value: legacy env
+    assert '*Spark proxy cap:* 6 ' in composer.spark_cap_line({}, tmp_path / 'absent')                    # nothing set: default

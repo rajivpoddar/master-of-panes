@@ -3850,9 +3850,24 @@ _UNDECODABLE = re.compile(r"[\udc80-\udcff]")
 _MUSE_ALIAS_ROLES = ("haiku", "sonnet", "opus")
 
 
-def spark_cap_line(environ: dict | None = None) -> str:
+def _caps_file_value(key: str, path: Path) -> str:
+    """First terminated `<key>=<value>` line of the caps file, or "" (the launcher's `while read` loop skips an unterminated last line)."""
+    try:
+        text = path.read_text(errors="replace")
+    except OSError:
+        return ""
+    for raw in text.split("\n")[:-1]:
+        k, sep, value = raw.partition("=")
+        if sep and k == key:
+            return value
+    return ""
+
+
+def spark_cap_line(environ: dict | None = None, caps: Path = PROXY_CAPS_FILE) -> str:
+    # Same precedence as proxy-agent.sh: explicit env SPARK_PROXY_CAP, then proxy-caps.env, then legacy QWEN_PROXY_CAP, then 6.
+    # The composer runs without the caps file in its env, so reading only env printed the default 6 while the file said 10.
     env = os.environ if environ is None else environ
-    raw = env.get("SPARK_PROXY_CAP") or env.get("QWEN_PROXY_CAP") or "6"
+    raw = env.get("SPARK_PROXY_CAP") or _caps_file_value("SPARK_PROXY_CAP", caps) or env.get("QWEN_PROXY_CAP") or "6"
     cap = raw if re.fullmatch(r"[0-9]+", raw) else "UNKNOWN (invalid setting)"
     return f"*Spark proxy cap:* {cap} (Ornith and legacy Qwen alias share one pool)"
 
