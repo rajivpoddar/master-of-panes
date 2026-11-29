@@ -243,7 +243,14 @@ def reserve_allowed(environ):
     return environ.get("PROXY_REVIEW_CAP_CALLER") == "proxy-agent" or environ.get("PROXY_REVIEW_CAP_INPROCESS") == "1"
 
 
+DISPOSITION_POST_ENABLED = False  # Paused 29 Nov (CTO REVISE on 7831f620) until only the latest live-head verdict posts.
+
+
 def disposition(stage, pr, post):
+    if post and not DISPOSITION_POST_ENABLED:
+        print(f"proxy-agent: DISPOSITION_POST_PAUSED stage={stage} pr={pr}; --post is paused, nothing was posted "
+              "(render without --post)", file=sys.stderr)
+        return 76
     response = subprocess.run(
         ["gh", "api", "--hostname", "github.com", "--paginate", "--slurp",
          f"repos/Scribie/heydonna-app/issues/{pr}/comments?per_page=100"],

@@ -69,10 +69,10 @@ class OtherFindingTests(unittest.TestCase):
     def post(self, *bodies):
         self.comments.write_text(json.dumps([[{"id": i + 1, "body": body} for i, body in enumerate(bodies)]]))
 
-    def run_helper(self, mode, agent="pm-admission-reviewer", **extra):
+    def run_helper(self, mode, agent="pm-admission-reviewer", flags=(), **extra):
         env = {k: v for k, v in os.environ.items() if k != CALLER_ENV}
         env.update(HOME=str(self.home), PATH=f"{self.bin}:{env.get('PATH', '')}", **extra)
-        return subprocess.run([sys.executable, "-I", str(HELPER), mode, agent, str(self.brief)],
+        return subprocess.run([sys.executable, "-I", str(HELPER), mode, agent, str(self.brief), *flags],
                               env=env, capture_output=True, text=True, timeout=30)
 
     def test_all_other_verdicts_consume_zero_rounds(self):
@@ -136,6 +136,13 @@ class OtherFindingTests(unittest.TestCase):
         # The disposition itself is never a verdict or a 12b round-two attestation.
         counted = self.run_helper("check", agent="hd-proof-qa")
         self.assertIn("revise_rounds=0 receipts=0", counted.stderr)
+
+    def test_disposition_post_is_paused_by_default(self):
+        self.post(QA_15265)
+        paused = self.run_helper("disposition", agent="hd-proof-qa", flags=("--post",))
+        self.assertEqual(paused.returncode, 76, paused.stderr)
+        self.assertIn("DISPOSITION_POST_PAUSED", paused.stderr)
+        self.assertEqual(paused.stdout.strip(), "")
 
     def test_disposition_skips_verdicts_that_count_a_round(self):
         self.post(MIXED, UNTAGGED, BEHAVIOR)
