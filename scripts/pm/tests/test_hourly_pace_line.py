@@ -1018,3 +1018,18 @@ def test_spark_cap_line_reads_proxy_caps_env_with_the_launchers_precedence(tmp_p
     assert '*Spark proxy cap:* 3 ' in composer.spark_cap_line({'SPARK_PROXY_CAP': '3'}, caps)             # explicit env still wins
     assert '*Spark proxy cap:* 4 ' in composer.spark_cap_line({'QWEN_PROXY_CAP': '4'}, tmp_path / 'absent')  # no file value: legacy env
     assert '*Spark proxy cap:* 6 ' in composer.spark_cap_line({}, tmp_path / 'absent')                    # nothing set: default
+
+
+def test_spark_cap_line_matches_the_launchers_file_parse(tmp_path):
+    """CTO REVISE on b60718bd: the launcher skips invalid file values and uses the first valid one, and a CR makes a value invalid.
+    The composer stopped at the first matching key and normalised CRLF, so it printed UNKNOWN / 10 where the launcher used 10 / 6."""
+    def line(body, env=None):
+        caps = tmp_path / 'caps.env'
+        caps.write_bytes(body)
+        return composer.spark_cap_line(env or {}, caps)
+    assert '*Spark proxy cap:* 10 ' in line(b'SPARK_PROXY_CAP=oops\nSPARK_PROXY_CAP=10\n')          # invalid skipped, first valid wins
+    assert '*Spark proxy cap:* 6 ' in line(b'SPARK_PROXY_CAP=10\r\n')                              # CR is not stripped: invalid -> fallback
+    assert '*Spark proxy cap:* 7 ' in line(b'SPARK_PROXY_CAP=10\r\nSPARK_PROXY_CAP=7\n')           # CRLF line skipped, next valid wins
+    assert '*Spark proxy cap:* 6 ' in line(b'SPARK_PROXY_CAP=10')                                  # unterminated last line is skipped
+    assert '*Spark proxy cap:* 4 ' in line(b'SPARK_PROXY_CAP=\n', {'QWEN_PROXY_CAP': '4'})         # no valid file value: legacy env
+    assert '*Spark proxy cap:* 3 ' in line(b'SPARK_PROXY_CAP=10\n', {'SPARK_PROXY_CAP': '3'})      # explicit env still wins

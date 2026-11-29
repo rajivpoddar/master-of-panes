@@ -3851,14 +3851,17 @@ _MUSE_ALIAS_ROLES = ("haiku", "sonnet", "opus")
 
 
 def _caps_file_value(key: str, path: Path) -> str:
-    """First terminated `<key>=<value>` line of the caps file, or "" (the launcher's `while read` loop skips an unterminated last line)."""
+    """First VALID `<key>=<digits>` line of the caps file, or "". Same parse as proxy-agent.sh proxy_agent_load_caps_env:
+    `while IFS== read -r k v` over `[[ $v =~ ^[0-9]+$ ]]`. Only newline-terminated lines count (an unterminated last line is skipped), a
+    CR is NOT stripped (so a CRLF value is invalid), and invalid values are skipped rather than ending the search."""
     try:
-        text = path.read_text(errors="replace")
+        # Bytes, not read_text(): text mode translates CRLF and lone CR to LF, which turned an invalid `10\r` into a valid 10.
+        text = path.read_bytes().decode("utf-8", errors="replace")
     except OSError:
         return ""
     for raw in text.split("\n")[:-1]:
         k, sep, value = raw.partition("=")
-        if sep and k == key:
+        if sep and k == key and re.fullmatch(r"[0-9]+", value):
             return value
     return ""
 
