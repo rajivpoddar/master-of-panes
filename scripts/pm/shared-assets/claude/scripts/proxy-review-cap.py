@@ -6,6 +6,10 @@ Stage qa (Rajiv C0ALZJHGE49 thread 1795010709.991409, ts 1795138738.993769): onl
 occupy rounds. A launch still gets a receipt token (so a posted verdict pairs with its launch) but a launch that
 ends without a verdict consumes nothing, so proof/debug runs can never lock QA debugging out. When the qa verdict
 cap is reached, a brief whose first non-empty line is exactly `MODE: DEBUG` is still allowed (no reservation, no token).
+Outcome first (Rajiv C0ALZJHGE49 thread 1795930587.095219, 29 Nov retro): a posted verdict whose findings are ALL
+tagged `other` (no `data-loss/security`, `behavior-regression` or `product` finding) counts as PASS and consumes no
+round, in either stage; its reservation token is released too. A verdict with any other tag, or with an untagged
+bullet finding, still consumes its round.
 """
 import json
 import os
@@ -29,6 +33,29 @@ TOKEN = re.compile(r"^REVIEW_ROUND_RECEIPT: ([0-9a-f]{32})$", re.M)
 S153_ROUND_TWO = "s153:round-2"  # Cached history evidence, not a receipt ID.
 S153_DISPOSITION = re.compile(rf"^PM 12b: PASS at {SHA} \(S153 disposition\)$")
 S153_REVISE = "Reviewer verdict at this head was REVISE with REVIEW_CAP_2 (round 2)"
+WAIVED = "other:"  # Receipt key prefix for an all-`other` verdict; the rest of the key is the comment id.
+_TAGS = "data-loss/security|data-loss|security|behavior-regression|behavior|product|other"
+FINDING_TAG = re.compile(
+    rf"^(?:[-*\u2022]\s+|\d+[.)]\s+)?(?:\*\*)?(?:\[({_TAGS})\]|\(({_TAGS})\)|`({_TAGS})`|({_TAGS})\s*:)", re.I)
+FINDING_BULLET = re.compile(r"^(?:[-*\u2022]|\d+[.)])\s+\S")
+
+
+def findings_all_other(lines):
+    """True when the verdict lists at least one tagged finding and every finding is tagged `other`.
+
+    An untagged bullet is an unclassified finding, so it keeps the round (conservative).
+    """
+    seen = False
+    for raw in lines:
+        line = raw.strip()
+        tag = FINDING_TAG.match(line)
+        if tag:
+            if next(group for group in tag.groups() if group).lower() != "other":
+                return False
+            seen = True
+        elif FINDING_BULLET.match(line):
+            return False
+    return seen
 
 
 def read_receipts(stage, pages):
@@ -66,8 +93,19 @@ def read_receipts(stage, pages):
                 # Codex companion comments and REVIEW_CAP_2 summaries are not QA verdicts.
                 if not (QA.fullmatch(first) or QA.fullmatch(last) or QA_PASS.fullmatch(last)):
                     continue
-            receipts[str(comment["id"])] = tokens.pop() if len(tokens) == 1 else None
+            key = str(comment["id"])
+            if findings_all_other(lines):
+                key = WAIVED + key
+            receipts[key] = tokens.pop() if len(tokens) == 1 else None
     return receipts
+
+
+def merge_receipts(saved, current):
+    """Fresh history wins; an edited comment replaces its earlier plain or waived entry."""
+    for key in current:
+        saved.pop(key[len(WAIVED):] if key.startswith(WAIVED) else WAIVED + key, None)
+    saved.update(current)
+    return saved
 
 
 def fetch_receipts(stage, pr):
@@ -91,8 +129,10 @@ def round_counts(stage, receipts, reservations):
     """Shared by launch admission and the read-only hourly report."""
     # A matching receipt and reservation are one review, including reposts of
     # that receipt. An untagged receipt cannot silently free a reserved slot.
-    reserved = set(reservations)
-    tokens = [token for key, token in receipts.items() if key != S153_ROUND_TWO]
+    # An all-`other` verdict is a PASS: it takes no round and frees its reservation.
+    waived = {token for key, token in receipts.items() if key.startswith(WAIVED) and token}
+    reserved = set(reservations) - waived
+    tokens = [token for key, token in receipts.items() if key != S153_ROUND_TWO and not key.startswith(WAIVED)]
     if stage == "qa":
         # Only posted, distinct verdicts occupy a QA round.
         occupied = tokens.count(None) + len({token for token in tokens if token is not None})
@@ -114,7 +154,7 @@ def check(conn, stage, pr, reserve, debug=False):
         current = fetch_receipts(stage, pr)
     except (OSError, subprocess.SubprocessError, ValueError):
         return 76, f"REVIEW_CAP_UNKNOWN {label} reason=github_history_unavailable", ""
-    receipts.update(current)
+    receipts = merge_receipts(receipts, current)
     occupied, receipt_count, reservation_count = round_counts(stage, receipts, reservations)
     summary = f"{label} revise_rounds={occupied} receipts={receipt_count} reservations={reservation_count}"
     token = ""

@@ -97,3 +97,13 @@ BLOCK/REQUEST_CHANGES when any previously covered site loses coverage. This is a
 - Redirect any command whose output may exceed ~200 lines to a file (`cmd > /tmp/<lane>-<step>.log 2>&1`) and read only `head`/`tail` or `grep -n` it. Never `cat` a whole log, test run, CI log or diff; read diffs with `git diff --stat` first, then one file or hunk at a time.
 - Write the proxy-handoff after each major step (pushed commit, box run, review round), with the SHA, box/lease names, files changed, what is DONE versus PENDING and the exact next step. The handoff survives an auto-compaction or a relaunch; your memory of the earlier tool output does not.
 - pi lanes are auto-compacted at about 70% of the window and told to continue. After a compaction, re-read your handoff file instead of redoing finished steps.
+
+## Final box proof scope (Rajiv C0ALZJHGE49 thread 1795930587.095219; PM retro summary ts 1795932108.775819)
+Source: delivery retro #15150, #15036, #15048, #13766. In each, the first red was PR-caused, in files the box run never executed (hand-picked files only).
+Before handing a head to admission (the final box run on the exact pushed head), the box run executes everything CI will run for this diff, not just the files you picked:
+- the CI selector's file list for the diff: run the same selector CI uses, `scripts/ci/change_scope.py` (its `--select-unit` and `--select-unit-by-area` modes, base..head of the PR; see `--help`), then run the unit shard selector's resulting test files in full;
+- eslint on every changed file (`git diff --name-only <merge-base>..HEAD`, filtered to lintable extensions);
+- typecheck (the app and tests typecheck CI runs, on the box).
+Hand-picked proof files stay as additions; they never replace the selector's list. The ONE paid CI round then only confirms. Record the selector's file count, the eslint file count and the typecheck rc in the HANDOFF / QA report; a selector, eslint or typecheck failure on the box is fixed before handoff, not found by CI.
+This follows rule 46: runs happen on the remote box, never on the host.
+
