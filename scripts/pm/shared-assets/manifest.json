@@ -2092,6 +2092,69 @@
       "source_path": "claude/user-rules/33-heydonna-ui-product-rules.md"
     },
     {
+      "canonical_target": "/Users/rajiv/.claude/scripts/pi-lane/claude",
+      "dependencies": [],
+      "dependency_status": "closed",
+      "mode": 493,
+      "ownership_class": "shared-claude-proxy-launcher",
+      "sha256": "623273f521b52e17428a095fa88974e98606edef15d71512af01f20c46622d8b",
+      "source_path": "claude/scripts/pi-lane/claude"
+    },
+    {
+      "canonical_target": "/Users/rajiv/.claude/scripts/pi-lane/command_guard.py",
+      "dependencies": [],
+      "dependency_status": "closed",
+      "mode": 420,
+      "ownership_class": "shared-claude-proxy-launcher",
+      "sha256": "fd91aa5e79e051a96a8766ad5a999fafb84e52073f4db2819ae7263b2cffeee5",
+      "source_path": "claude/scripts/pi-lane/command_guard.py"
+    },
+    {
+      "canonical_target": "/Users/rajiv/.claude/scripts/pi-lane/guard-extension.ts",
+      "dependencies": [],
+      "dependency_status": "closed",
+      "mode": 420,
+      "ownership_class": "shared-claude-proxy-launcher",
+      "sha256": "aa121ea1d6e3addca8df6c2d6be7281db1483c714c59e84c75fc2df064f499cd",
+      "source_path": "claude/scripts/pi-lane/guard-extension.ts"
+    },
+    {
+      "canonical_target": "/Users/rajiv/.claude/scripts/pi-lane/tests/fake_pi.py",
+      "dependencies": [],
+      "dependency_status": "closed",
+      "mode": 493,
+      "ownership_class": "shared-claude-proxy-launcher",
+      "sha256": "51ca1554aacab91cd8158ad23a070aee6095c2452719deb0cafc85e085f76d68",
+      "source_path": "claude/scripts/pi-lane/tests/fake_pi.py"
+    },
+    {
+      "canonical_target": "/Users/rajiv/.claude/scripts/pi-lane/tests/fake_pi_compact.py",
+      "dependencies": [],
+      "dependency_status": "closed",
+      "mode": 493,
+      "ownership_class": "shared-claude-proxy-launcher",
+      "sha256": "8973483ef43ff797a6884ad65722c59e1a99030a57d08bdb58dd959f0dc6667b",
+      "source_path": "claude/scripts/pi-lane/tests/fake_pi_compact.py"
+    },
+    {
+      "canonical_target": "/Users/rajiv/.claude/scripts/pi-lane/tests/test_command_guard.py",
+      "dependencies": [],
+      "dependency_status": "closed",
+      "mode": 420,
+      "ownership_class": "shared-claude-proxy-launcher",
+      "sha256": "ff6ed5f7eabf9056f7a5778790bfa5bc5e09e860a3c770316c4fe9fb402ca0e5",
+      "source_path": "claude/scripts/pi-lane/tests/test_command_guard.py"
+    },
+    {
+      "canonical_target": "/Users/rajiv/.claude/scripts/pi-lane/tests/test_context_budget.py",
+      "dependencies": [],
+      "dependency_status": "closed",
+      "mode": 493,
+      "ownership_class": "shared-claude-proxy-launcher",
+      "sha256": "6ec9e467698f4f4d3f155a4ca06c9bb8fd23312e56b121e3d60ea9f337d823e3",
+      "source_path": "claude/scripts/pi-lane/tests/test_context_budget.py"
+    },
+    {
       "canonical_target": "/Users/rajiv/.codex-companions/RUNBOOK.md",
       "dependencies": [],
       "dependency_status": "closed",
@@ -2412,7 +2475,7 @@
         "path": "~/.codex/skills/codex-stdio-send-message/.git"
       }
     ],
-    "selected_count": 264,
+    "selected_count": 271,
     "source_roots": [
       "~/.claude/dev-slot-rules/22-slot-pushya.md",
       "~/.claude/dev-slot-rules/22-slot-revati.md",

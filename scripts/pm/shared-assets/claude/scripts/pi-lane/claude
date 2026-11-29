@@ -1,0 +1,568 @@
+#!/usr/bin/env -S python3 -I
+"""Claude-CLI-shaped wrapper that runs a proxy lane on the pi harness (pi/inkling-2-mini).
+
+Source: Rajiv D0AMF0XE6TS thread 1795795143.508019, ts 1795809124.963459 ("wire up pi for proxy agents").
+
+proxy-agent.sh builds one run.sh for every lane: `$CLAUDE_BIN -p --name N --model M ... < prompt | proxy-agent-stream.py OUT JSONL`.
+For MODEL_ID pi/inkling-2-mini it points CLAUDE_BIN here. The file is named `claude` on purpose: the process line
+`python3 -I .../pi-lane/claude -p --name N --model pi/inkling-2-mini` matches the existing liveness probe
+(`pgrep -fl "claude -p --name"`) and the pool counter regex, so pi lanes are listed and counted by --name with no change
+there, while the pi child (`node .../pi ...`) matches neither and is never double-counted.
+
+Contract (stdout = stream-json for proxy-agent-stream.py, so OUT/JSONL/PROXY_STOP work unchanged):
+  * every raw pi --mode json event is passed through as one line (message_update / tool_execution_update deltas are
+    dropped: message_end / tool_execution_end carry the same final content);
+  * each assistant message_end is also emitted as a Claude-shaped {"type":"assistant"} event for live rendering;
+  * one final {"type":"result"} event carries the final assistant text (with the RESULT/HANDOFF block), session_id and
+    subtype success | error_max_turns | error, compact JSON so run.sh's pa_maxturns grep matches. Exit code = pi's rc;
+    a max-turns stop exits 1 with subtype error_max_turns, like Claude Code.
+  * --max-turns: pi has no turn flag, so turn_end events are counted and the pi process group is terminated at the cap.
+  * --resume SID maps to pi --session-id SID in the same session dir (the launcher's auto-continue path).
+  * command guard: pi is started with `-e guard-extension.ts`; each bash tool call is refused before execution (one-line
+    reason to the model) for rm -rf / find -delete / git reset --hard / git push --force / prod deploys. See command_guard.py.
+  * PM steering (Rajiv D0AMF0XE6TS thread 1795851497.783489, ts 1795867011.652189): pi runs in `--mode rpc` with stdin open.
+    The prompt goes in as an rpc `prompt` command (same text the old `@prompt.md` carried). A watcher thread tails
+    <state>/inbox/<lane-name>.jsonl (one {ts, from, text} object per line, appended by pm-steer.sh) and forwards each NEW
+    line (lines present at start are ignored) as an rpc `steer` user message, delivered by pi before its next LLM call.
+    Every accepted delivery is logged as a {"type":"pm_message_delivered"} stream event; rejects as pm_message_rejected;
+    lines still unread/unanswered when the run ends as pm_message_undelivered. rpc `response` events are consumed here and
+    not forwarded, so the rest of the stream is unchanged. stdin stays open until agent_end, then is closed (pi exits).
+  * context budget (Rajiv C0ALZJHGE49 thread 1795918382.120129, ts 1795930813.639079): pi only checks auto-compaction when a
+    whole prompt run ends, so one long tool loop never compacts (proxy-bld-15256f hit input=257600, stopReason=length). The
+    shim writes compaction settings so pi's own check fires at ~70% of the model window (read from models.json), and
+    itself watches each assistant message's usage: at >=70% after a tool turn it sends rpc `compact` (which aborts the
+    run), then a `prompt` telling the lane to continue. compaction_* events and pi_lane_compaction_* events are in the stream.
+  * RESULT_END exit (strict, CTO REVISE ts 1795931766.009039): ends the lane at once (pi killed, rc 0, subtype success) ONLY for
+    an assistant message that completed normally (stopReason "stop", no errorMessage), is tool-free, and whose last
+    RESULT_BEGIN..RESULT_END block passes proxy-agent-notify.py's validate_block (all schema keys, 40-hex head, known
+    verdict). The full text is the `result`, plus a DONE:/BLOCKED:/HANDOFF: line from the verdict when the text lacks one.
+    Anything else (bad head, unknown verdict, length/error/toolUse stop, validator unavailable) never triggers it.
+Claude-only flags (--settings, --setting-sources, --allowedTools, --effort, --strict-mcp-config, --plugin-dir, ...) are
+accepted and ignored; any unknown flag fails closed (rc 2) rather than being misparsed.
+"""
+import importlib.util
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import uuid
+
+VALUE_FLAGS = {"--name", "--model", "--max-turns", "--output-format", "--setting-sources", "--settings",
+               "--append-system-prompt", "--allowedTools", "--effort", "--plugin-dir", "--resume", "--max-budget-usd",
+               "--disallowed-tools", "--disallowedTools"}
+BOOL_FLAGS = {"-p", "--print", "--verbose", "--dangerously-skip-permissions", "--strict-mcp-config"}
+DROP_TYPES = {"message_update", "tool_execution_update"}
+PI_MODEL_ID = "pi/inkling-2-mini"
+# Command guard (Rajiv D0AMF0XE6TS thread 1795816379.294849, ts 1795829175.965249, option C): every pi bash tool call is
+# checked before it runs by guard-extension.ts -> command_guard.py (rm -rf, find -delete, git reset --hard, git push
+# --force, prod deploys). Missing/broken guard = the lane does not start (rc 2).
+LANE_DIR = os.path.dirname(os.path.realpath(__file__))
+DEFAULT_CONTEXT_WINDOW = 262144  # only used when models.json cannot be read back; models_json() is the source of truth
+KEEP_RECENT_TOKENS = int(os.environ.get("PROXY_PI_COMPACT_KEEP_RECENT") or 20000)
+MIN_TURNS_BETWEEN_COMPACTIONS = 3  # a failed/ineffective compaction never becomes an abort-per-turn loop
+MAX_COMPACTIONS = 12
+COMPACT_INSTRUCTIONS = ("Preserve for the lane to continue: the brief goal and constraints, every PM steer message, pushed commit "
+                        "SHAs, branch/PR/issue numbers, remote box names and leases (and the duty to release them), files changed, "
+                        "handoff file path, what is DONE versus PENDING, and the exact next step.")
+CONTINUE_PROMPT = ("Your context was auto-compacted at about {pct}% of the model window. Continue your brief from exactly where "
+                   "you left off: do not redo finished steps and do not restate the whole plan. Redirect command output over "
+                   "~200 lines to a file and read only head/tail or grep it, and write your proxy-handoff after each major step.")
+MARKER_LINE = re.compile(r"^\s*\**\s*(DONE|BLOCKED|HANDOFF)\s*:", re.I)  # same shape as proxy-agent-result.py MARK
+GUARD_SCRIPT = os.path.join(LANE_DIR, "command_guard.py")
+GUARD_EXT = os.path.join(LANE_DIR, "guard-extension.ts")
+
+
+def guard_ready():
+    """Return an error string when the guard files are missing or its smoke test fails, else ''."""
+    for path in (GUARD_SCRIPT, GUARD_EXT):
+        if not os.path.isfile(path):
+            return f"guard file missing: {path}"
+    for cmd, want in (("git push --force", 3), ("git status", 0)):
+        try:
+            rc = subprocess.run([sys.executable, "-I", GUARD_SCRIPT], input=cmd, text=True, capture_output=True,
+                                timeout=10).returncode
+        except (OSError, subprocess.SubprocessError) as exc:
+            return f"guard smoke test could not run: {exc}"
+        if rc != want:
+            return f"guard smoke test failed for {cmd!r}: rc={rc}, want {want}"
+    return ""
+
+
+def parse_args(argv):
+    opts, i = {}, 0
+    while i < len(argv):
+        a = argv[i]
+        if a in BOOL_FLAGS:
+            i += 1
+            continue
+        if a in VALUE_FLAGS:
+            if i + 1 >= len(argv):
+                raise SystemExit(f"pi-lane: flag {a} needs a value")
+            opts[a] = argv[i + 1]
+            i += 2
+            continue
+        raise SystemExit(f"pi-lane: unsupported argument {a!r} (fail closed)")
+    return opts
+
+
+def compact_pct():
+    try:
+        return min(95.0, max(10.0, float(os.environ.get("PROXY_PI_COMPACT_PCT") or 70)))
+    except ValueError:
+        return 70.0
+
+
+def context_window_from_models(agent_dir, served_model):
+    """Window of the served model as written in models.json (the model config pi itself reads)."""
+    try:
+        with open(os.path.join(agent_dir, "models.json")) as fh:
+            for m in json.load(fh)["providers"]["local"]["models"]:
+                if m.get("id") == served_model and int(m["contextWindow"]) > 0:
+                    return int(m["contextWindow"])
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return DEFAULT_CONTEXT_WINDOW
+
+
+def compaction_settings(window, pct):
+    """(threshold tokens, pi settings.json body). pi compacts when context > window - reserveTokens, so reserve = the 30% left."""
+    threshold = int(window * pct / 100)
+    return threshold, {"compaction": {"enabled": True, "reserveTokens": window - threshold,
+                                      "keepRecentTokens": KEEP_RECENT_TOKENS}}
+
+
+def context_tokens(usage):
+    """Same arithmetic as pi's calculateContextTokens()."""
+    usage = usage or {}
+    return int(usage.get("totalTokens") or 0) or sum(int(usage.get(k) or 0) for k in ("input", "output", "cacheRead", "cacheWrite"))
+
+
+NOTIFY_SCRIPT = os.environ.get("PROXY_PI_NOTIFY_SCRIPT") or os.path.join(os.path.dirname(LANE_DIR), "proxy-agent-notify.py")
+_NOTIFY = []
+
+
+def notify_module():
+    """proxy-agent-notify.py (the PROXY_STOP result validator), loaded once; None when unavailable (shortcut then stays off)."""
+    if not _NOTIFY:
+        try:
+            spec = importlib.util.spec_from_file_location("proxy_agent_notify_for_pi_lane", NOTIFY_SCRIPT)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            _NOTIFY.append(module if callable(getattr(module, "extract_block", None)) and callable(getattr(module, "validate_block", None)) else None)
+        except Exception:  # fail closed: no validator, no shortcut (the lane then ends the normal way, at agent_end)
+            _NOTIFY.append(None)
+    return _NOTIFY[0]
+
+
+def terminal_result(message, name=""):
+    """The validated RESULT block (PROXY_STOP schema: all keys, 40-hex head, known verdict) when `message` is a terminal
+    assistant message, else None. Terminal = completed normally (stopReason "stop": not length/error/aborted/toolUse), tool-free,
+    and last RESULT_BEGIN..RESULT_END block validates exactly as proxy-agent-notify.py validates it (CTO REVISE ts 1795931766.009039)."""
+    if not isinstance(message, dict) or message.get("stopReason") != "stop" or message.get("errorMessage"):
+        return None
+    if any(isinstance(b, dict) and b.get("type") == "toolCall" for b in message.get("content") or []):
+        return None
+    notify = notify_module()
+    if notify is None:
+        return None
+    body = notify.extract_block(text_of(message))
+    if body is None:
+        return None
+    try:
+        block, _reason = notify.validate_block(body, name)
+    except Exception:
+        return None
+    return block or None
+
+
+def with_terminal_marker(text, block):
+    """Append DONE:/BLOCKED:/HANDOFF: from the block verdict when the text's first/last line has none (proxy contract)."""
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    if any(MARKER_LINE.match(ln) for ln in lines[:1] + lines[-1:]):
+        return text
+    verdict = str(block.get("verdict") or "").upper()
+    word = verdict if verdict in ("DONE", "HANDOFF") else "BLOCKED"
+    note = " ".join(str(block.get("notes") or "").split())[:300] or f"RESULT block emitted (verdict {verdict or 'UNKNOWN'})"
+    return text.rstrip("\n") + f"\n\n{word}: {note}\n"
+
+
+EMIT_LOCK = threading.Lock()
+INBOX_POLL_SECONDS = float(os.environ.get("PROXY_PI_INBOX_POLL") or 0.3)
+
+
+def emit(obj):
+    line = json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n"
+    with EMIT_LOCK:
+        sys.stdout.write(line)
+        sys.stdout.flush()
+
+
+def lane_slug(name):
+    """Inbox file stem for a lane name. pm-steer.sh applies the identical rule (sed) so both sides agree."""
+    slug = re.sub(r"[^A-Za-z0-9._-]", "_", name or "pi-lane")
+    return ("_" + slug) if slug.startswith(".") else slug
+
+
+class PiLink:
+    """Serialised writer for pi's rpc stdin plus the PM inbox tail (steering)."""
+
+    def __init__(self, proc, inbox_path):
+        self.proc, self.inbox_path = proc, inbox_path
+        self.send_lock = threading.Lock()
+        self.pending = {}  # rpc id -> inbox record, until pi answers
+        self.pending_lock = threading.Lock()
+        self.stop = threading.Event()
+        self.seq = 0
+        try:
+            self.offset = os.path.getsize(inbox_path)  # lines older than this lane are stale: never replayed
+        except OSError:
+            self.offset = 0
+
+    def send(self, obj):
+        """Write one rpc command; False when pi is gone (never raises)."""
+        data = json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n"
+        with self.send_lock:
+            try:
+                self.proc.stdin.write(data)
+                self.proc.stdin.flush()
+                return True
+            except (OSError, ValueError):
+                return False
+
+    def read_new(self):
+        """Complete (newline-terminated) lines appended since the last read; a partial tail waits for its newline."""
+        try:
+            with open(self.inbox_path, "rb") as fh:
+                fh.seek(self.offset)
+                chunk = fh.read()
+        except OSError:
+            return []
+        end = chunk.rfind(b"\n")
+        if end < 0:
+            return []
+        self.offset += end + 1
+        return [ln for ln in chunk[:end].decode("utf-8", "replace").split("\n") if ln.strip()]
+
+    def forward(self, line):
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            rec = None
+        if not isinstance(rec, dict) or not isinstance(rec.get("text"), str) or not rec["text"].strip():
+            emit({"type": "pm_message_rejected", "reason": "invalid inbox line (need JSON {ts, from, text})",
+                  "raw": line[:200]})
+            return
+        self.seq += 1
+        rid = f"pm-steer-{self.seq}"
+        with self.pending_lock:
+            self.pending[rid] = rec
+        if not self.send({"id": rid, "type": "steer", "message": rec["text"]}):
+            with self.pending_lock:
+                self.pending.pop(rid, None)
+            emit({"type": "pm_message_undelivered", "reason": "pi stdin closed", "ts": rec.get("ts"),
+                  "from": rec.get("from"), "text": rec["text"]})
+
+    def on_response(self, ev):
+        """Handle the rpc response to a steer; True when the event was one of ours."""
+        rid = ev.get("id")
+        with self.pending_lock:
+            rec = self.pending.pop(rid, None) if isinstance(rid, str) else None
+        if rec is None:
+            return False
+        if ev.get("success"):
+            emit({"type": "pm_message_delivered", "id": rid, "ts": rec.get("ts"), "from": rec.get("from"),
+                  "text": rec["text"], "delivered_at": time.strftime("%Y-%m-%dT%H:%M:%S%z")})
+        else:
+            emit({"type": "pm_message_rejected", "id": rid, "ts": rec.get("ts"), "from": rec.get("from"),
+                  "text": rec["text"], "reason": str(ev.get("error") or "pi rejected the steer")})
+        return True
+
+    def watch(self):
+        while not self.stop.is_set():
+            for line in self.read_new():
+                self.forward(line)
+            self.stop.wait(INBOX_POLL_SECONDS)
+
+    def finish(self):
+        """Run is over: anything unread or unanswered is reported, not silently dropped."""
+        self.stop.set()
+        for line in self.read_new():
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                rec = None
+            rec = rec if isinstance(rec, dict) else {}
+            emit({"type": "pm_message_undelivered", "reason": "run ended before delivery", "ts": rec.get("ts"),
+                  "from": rec.get("from"), "text": rec.get("text") or line[:200]})
+        with self.pending_lock:
+            left, self.pending = list(self.pending.items()), {}
+        for rid, rec in left:
+            emit({"type": "pm_message_undelivered", "id": rid, "reason": "run ended before pi answered",
+                  "ts": rec.get("ts"), "from": rec.get("from"), "text": rec["text"]})
+
+
+def text_of(message):
+    parts = []
+    for block in message.get("content") or []:
+        if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str):
+            parts.append(block["text"])
+    return "".join(parts)
+
+
+def claude_shaped(message):
+    content = []
+    for block in message.get("content") or []:
+        if not isinstance(block, dict):
+            continue
+        if block.get("type") == "text":
+            content.append({"type": "text", "text": block.get("text") or ""})
+        elif block.get("type") == "toolCall":
+            content.append({"type": "tool_use", "id": block.get("id") or "", "name": block.get("name") or "",
+                            "input": block.get("arguments") if isinstance(block.get("arguments"), dict) else {}})
+    return {"type": "assistant", "message": {"role": "assistant", "model": message.get("model") or "", "content": content}}
+
+
+def models_json(base_url, served_model):
+    return {"providers": {"local": {
+        "baseUrl": base_url.rstrip("/") + "/v1", "api": "openai-completions", "apiKey": "local-only",
+        "compat": {"supportsReasoningEffort": True},
+        "models": [{"id": served_model, "name": served_model, "reasoning": True, "thinkingLevelMap": {"off": "none"},
+                    "input": ["text"], "contextWindow": 262144, "maxTokens": 32000,
+                    "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0}}]}}}
+
+
+def build_pi_argv(pi_bin, opts, served_model, session_dir, session_id, sys_file):
+    # rpc mode (was `-p --mode json @prompt.md`): the prompt is sent on stdin as an rpc command, stdin stays open for steering.
+    argv = [pi_bin, "--mode", "rpc", "--provider", "local", "--model", served_model, "--thinking", "off",
+            "--no-extensions", "-e", GUARD_EXT, "--no-skills", "--no-prompt-templates", "--no-themes", "--no-approve",
+            "--offline",
+            "--name", opts.get("--name") or "pi-lane", "--session-dir", session_dir, "--session-id", session_id]
+    if sys_file:
+        argv += ["--append-system-prompt", sys_file]
+    return argv
+
+
+def main(argv):
+    try:
+        opts = parse_args(argv)
+    except SystemExit as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    model = opts.get("--model", "")
+    if model != PI_MODEL_ID:
+        print(f"pi-lane: refusing model {model!r}: this wrapper serves only {PI_MODEL_ID}", file=sys.stderr)
+        return 2
+    guard_error = guard_ready()
+    if guard_error:
+        print(f"pi-lane: refusing to start without a working command guard: {guard_error}", file=sys.stderr)
+        return 2
+    try:
+        max_turns = int(opts.get("--max-turns") or 0)
+    except ValueError:
+        max_turns = 0
+    pi_bin = os.environ.get("PROXY_PI_BIN") or "/opt/homebrew/bin/pi"
+    base_url = os.environ.get("PROXY_PI_BASE_URL") or "http://192.168.68.114:18120"
+    served_model = os.environ.get("PROXY_PI_SERVED_MODEL") or "inkling-2-mini"
+    state = os.environ.get("PROXY_PI_STATE_DIR") or os.path.join(os.path.expanduser("~"), ".claude", "state", "pi-lane")
+    session_dir = os.path.join(state, "sessions")
+    agent_dir = os.path.join(state, "agent")
+    os.makedirs(session_dir, mode=0o700, exist_ok=True)
+    os.makedirs(agent_dir, mode=0o700, exist_ok=True)
+    with open(os.path.join(agent_dir, "models.json"), "w") as fh:
+        json.dump(models_json(base_url, served_model), fh, indent=2)
+    # Context budget: window comes back out of the model config just written; pi's own end-of-run check and the shim's
+    # mid-run trigger below both use the same ~70% line.
+    window, pct = context_window_from_models(agent_dir, served_model), compact_pct()
+    threshold, compaction_cfg = compaction_settings(window, pct)
+    settings_path = os.path.join(agent_dir, "settings.json")
+    try:
+        with open(settings_path) as fh:
+            settings = json.load(fh)
+        if not isinstance(settings, dict):
+            settings = {}
+    except (OSError, ValueError):
+        settings = {}
+    settings.update(compaction_cfg)
+    with open(settings_path, "w") as fh:
+        json.dump(settings, fh, indent=2)
+    session_id = opts.get("--resume") or str(uuid.uuid4())
+
+    prompt = sys.stdin.read()
+    work = tempfile.mkdtemp(prefix="pi-lane.")
+    inbox_dir = os.path.join(state, "inbox")
+    os.makedirs(inbox_dir, mode=0o700, exist_ok=True)
+    inbox_path = os.path.join(inbox_dir, lane_slug(opts.get("--name")) + ".jsonl")
+    sys_file = os.path.join(work, "system.md")
+    with open(sys_file, "w") as fh:
+        if opts.get("--append-system-prompt"):
+            fh.write(opts["--append-system-prompt"])
+        # Rajiv D0AMF0XE6TS thread 1795851497.783489 ts 1795867890.518369: pi lanes have no Skill tool (--no-skills),
+        # so tell them how to reach PM directly. PM -> lane goes through the pm-steer.sh inbox.
+        fh.write("\n\n## Messaging PM (pi lane)\nYou cannot use Skill(message-pm). To notify PM of a status or blocker, write the message to a file and run: /Users/rajiv/.claude/scripts/message-pm.sh --file <path> (one message per call). PM may send you instructions mid-run; treat them as authoritative within your brief.\n")
+
+    # The pi child only talks to the local relay (models.json apiKey local-only): drop every Anthropic/CLIProxyAPI credential.
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("ANTHROPIC_", "CLIPROXY"))}
+    env.update(PI_CODING_AGENT_DIR=agent_dir, PI_OFFLINE="1", PI_SKIP_VERSION_CHECK="1", PI_TELEMETRY="0",
+               PI_GUARD_PYTHON=sys.executable, PI_GUARD_SCRIPT=GUARD_SCRIPT)
+    pi_argv = build_pi_argv(pi_bin, opts, served_model, session_dir, session_id, sys_file)
+    if os.environ.get("PROXY_PI_PRINT_ARGV") == "1":
+        print("pi-lane argv: " + json.dumps(pi_argv), file=sys.stderr)
+    proc = subprocess.Popen(pi_argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env, start_new_session=True,
+                            text=True, errors="replace")
+    link = PiLink(proc, inbox_path)  # records the inbox end now: only lines appended after launch are forwarded
+    watcher = threading.Thread(target=link.watch, daemon=True)
+    watching = False
+    link.send({"id": "prompt-0", "type": "prompt", "message": prompt})
+
+    def stop_child(signum, _frame):
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except OSError:
+            pass
+        sys.exit(128 + signum)
+
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, stop_child)
+
+    turns, final_text, last_error, hit_cap, ended = 0, "", "", False, False
+    result_done = False  # a valid RESULT block ended the lane
+    awaiting_restart = False  # compact sent: agent_end/aborted message until the continue prompt's agent_start are ours
+    compactions, last_compact_turn, last_ctx, last_stop = 0, -MIN_TURNS_BETWEEN_COMPACTIONS, 0, ""
+    usage = {"input_tokens": 0, "output_tokens": 0}
+    for line in proc.stdout:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        ty = ev.get("type")
+        if ty in DROP_TYPES:
+            continue
+        if ty == "response":
+            # rpc command acks are internal (not part of the old stream). The prompt ack starts the inbox watcher.
+            if link.on_response(ev):
+                continue
+            rid = ev.get("id")
+            if rid == "prompt-0":
+                if ev.get("success") and not watching:
+                    watching = True
+                    watcher.start()
+                elif not ev.get("success"):
+                    last_error = str(ev.get("error") or "pi rejected the prompt")
+                    break
+            elif isinstance(rid, str) and rid.startswith("compact-"):
+                # compact finished (pi aborted the run first): restart it with a continue prompt, even if compaction failed
+                emit({"type": "pi_lane_compaction_response", "id": rid, "success": bool(ev.get("success")),
+                      "error": str(ev.get("error") or "")[:300]})
+                if not link.send({"id": f"continue-{compactions}", "type": "prompt",
+                                  "message": CONTINUE_PROMPT.format(pct=int(pct))}):
+                    last_error = "pi stdin closed after compaction"
+                    break
+            elif isinstance(rid, str) and rid.startswith("continue-") and not ev.get("success"):
+                last_error = str(ev.get("error") or "pi rejected the continue prompt")
+                break
+            continue
+        if ty == "agent_start":
+            awaiting_restart = False
+            if not watching:
+                watching = True
+                watcher.start()
+        emit(ev)
+        if ty == "session" and ev.get("id"):
+            session_id = str(ev["id"])
+        elif ty == "message_end" and (ev.get("message") or {}).get("role") == "assistant":
+            msg = ev["message"]
+            u = msg.get("usage") or {}
+            usage["input_tokens"] += int(u.get("input") or 0)
+            usage["output_tokens"] += int(u.get("output") or 0)
+            last_ctx, last_stop = context_tokens(u), str(msg.get("stopReason") or "")
+            txt = text_of(msg)
+            if awaiting_restart and last_stop == "aborted":
+                continue  # the message our own compact aborted: not an error, not a result
+            if txt.strip():
+                final_text = txt
+            if msg.get("stopReason") in ("error", "aborted") and msg.get("errorMessage"):
+                last_error = str(msg.get("errorMessage"))
+            emit(claude_shaped(msg))
+            block = terminal_result(msg, opts.get("--name") or "")
+            if block:
+                # RESULT_END exit (Rajiv ts 1795930813.639079): full text becomes the result, lane ends rc 0 now
+                final_text, result_done = with_terminal_marker(txt, block), True
+                emit({"type": "pi_lane_result_end", "verdict": str(block.get("verdict"))})
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except OSError:
+                    pass
+                break
+        elif ty == "turn_end":
+            turns += 1
+            if max_turns and turns >= max_turns:
+                hit_cap = True
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except OSError:
+                    pass
+                break
+            if (not awaiting_restart and last_stop in ("toolUse", "length") and last_ctx >= threshold
+                    and compactions < MAX_COMPACTIONS and turns - last_compact_turn >= MIN_TURNS_BETWEEN_COMPACTIONS):
+                compactions += 1
+                last_compact_turn, awaiting_restart = turns, True
+                emit({"type": "pi_lane_compaction_start", "n": compactions, "context_tokens": last_ctx,
+                      "threshold": threshold, "window": window, "pct": pct})
+                if not link.send({"id": f"compact-{compactions}", "type": "compact",
+                                  "customInstructions": COMPACT_INSTRUCTIONS}):
+                    last_error = "pi stdin closed before compaction"
+                    break
+        elif ty == "agent_end":
+            if awaiting_restart:
+                continue  # end of the run our compact aborted; the continue prompt restarts it
+            ended = True
+            break
+    link.stop.set()
+    if watching:
+        watcher.join(timeout=5)  # no concurrent inbox reads while finish() drains
+    link.finish()
+    try:  # closing stdin is how rpc mode shuts down; a rejected prompt or dead pi gets the same treatment
+        proc.stdin.close()
+    except (OSError, ValueError):
+        pass
+    if last_error and not ended and not hit_cap and not result_done:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except OSError:
+            pass
+    try:
+        rc = proc.wait(timeout=30)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        rc = proc.wait()
+    if hit_cap:
+        subtype, is_error, rc = "error_max_turns", True, 1
+    elif result_done:
+        subtype, is_error, rc = "success", False, 0
+    elif rc == 0 and ended and not last_error:
+        subtype, is_error = "success", False
+    else:
+        subtype, is_error = "error", True
+        if rc == 0:
+            rc = 1
+    result = final_text or (f"pi-lane: no assistant text (rc={rc}{', ' + last_error if last_error else ''})")
+    emit({"type": "result", "subtype": subtype, "is_error": is_error, "result": result, "session_id": session_id,
+          "num_turns": turns, "usage": usage, "harness": "pi", "model": PI_MODEL_ID})
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
