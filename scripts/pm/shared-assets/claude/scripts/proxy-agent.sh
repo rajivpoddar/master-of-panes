@@ -1638,6 +1638,16 @@ proxy_agent_resolve_sarvam_cap() {
 
 # Daily dial (morning brief, proxy-burn-dial.py --apply) writes the caps here; explicit env still wins. SPARK_PROXY_CAP is read too (Rajiv C0ALZJHGE49 thread 1795355101.961449, ts 1795356430.728759: Spark pool 8): it used to be skipped, so the pool kept its default of 6.
 _PROXY_TOTAL_CAP_ENV="${PROXY_AGENT_TOTAL_CAP:-}"
+# Snapshot caller overrides before the loader mutates shell variables. Continuations
+# restore these on every admission so file-derived values never become overrides.
+_PA_CAP_KEYS='PROXY_AGENT_TOTAL_CAP PROXY_AGENT_CLAUDE_CAP PM_SUBAGENT_CAP CODEX_PROXY_CAP CLAUDE_PROXY_CAP GROK_PROXY_CAP OPENCODE_PROXY_CAP HY4_PROXY_CAP SARVAM_PROXY_CAP SPARK_PROXY_CAP ULTRA_PROXY_CAP DEEPSEEK_DIRECT_PROXY_CAP'
+_PA_CAP_OVERRIDES=''
+for _pa_key in $_PA_CAP_KEYS; do
+  if [[ -n "${!_pa_key:-}" ]]; then
+    printf -v _pa_assignment '%s=%q\n' "$_pa_key" "${!_pa_key}"
+    _PA_CAP_OVERRIDES+="$_pa_assignment"$'\n'
+  fi
+done
 # One loader for the launcher AND the generated continuation runner (MoP inkling-cap repair, 2026-11-29): the runner is a fresh bash process whose
 # unexported cap variables are gone, so a continuation fell back to each pool's hard-coded default (inkling fell back to a hard-coded 2 while the file said 6) and
 # refused lanes the launcher had admitted. Explicit env still wins; the first valid file value wins.
@@ -3312,7 +3322,7 @@ REVIEW_ROUND_TOKEN="$(proxy_agent_review_cap reserve)" || exit $?
   # tmux server may predate the caller: explicitly transfer child-only env.
   while IFS= read -r key; do
     case "$key" in
-      ANTHROPIC_*|CLAUDE_*|PROXY_*|BULK_READ_*|MOP_BULK_READ_*|PATH|HOME) printf 'export %s=%q\n' "$key" "${!key}";;
+      ANTHROPIC_*|CLAUDE_*|PROXY_*|SPARK_PROXY_CAP|BULK_READ_*|MOP_BULK_READ_*|PATH|HOME) printf 'export %s=%q\n' "$key" "${!key}";;
     esac
   done < <(compgen -e)
   printf 'unset ANTHROPIC_API_KEY CLAUDECODE\n'
@@ -3444,13 +3454,15 @@ RESULT_CONTRACT
   # Per-issue handoff (Rajiv D0AMF0XE6TS thread 1795441948.588769, ts 1795443398.969229): append the issue's HANDOFF file plus the boot-restate/handoff contract to the brief at run time. proxy-handoff.py is fail-open (always rc 0).
   printf 'python3 -I %q inject --brief %q --type %q --name %q >> %q 2>> %q || true\n' "$HOME/.claude/scripts/proxy-handoff.py" "${PROXY_RESUME_ORIGINAL:-$PROMPT_FILE}" "$TYPE" "$NAME" "$JOB_DIR/prompt0.md" "$LOG"
   printf 'pa_claude_429=0; pa_retry=0\n'
+  printf 'TYPE=%q; ROLE_BRIEF=%q\n' "$TYPE" "$ROLE_BRIEF"
+  declare -f proxy_agent_cap_exempt
   if proxy_agent_uses_claude_account "$MODEL_ID"; then
     PA_MODEL="$(proxy_agent_router_identity "$MODEL_ID")"
     printf 'pa_claude_429=1; PA_LOG=%q; PA_OUT=%q; PA_JSONL=%q; PA_JOB=%q; PA_MODEL=%q; PA_ALIAS=%q\n' \
       "$LOG" "$OUT" "$JSONL" "$JOB_DIR" "$PA_MODEL" "$(proxy_agent_alias_for_id "$PA_MODEL")"
-    printf 'TYPE=%q; ROLE_BRIEF=%q; CLAUDE_PROXY_CAP=%q; PROXY_BURN_GATE=%q; PA_BURN=%q\n' \
-      "$TYPE" "$ROLE_BRIEF" "${CLAUDE_PROXY_CAP:-$PROXY_AGENT_CLAUDE_CAP}" "$PROXY_BURN_GATE" "$(cd "$(dirname "$0")" && pwd)/proxy-burn-shadow.py"
-    declare -f proxy_agent_state_dir proxy_agent_log_exhaustion proxy_agent_switch_after_429 proxy_agent_cap_exempt proxy_agent_is_capped
+    printf 'CLAUDE_PROXY_CAP=%q; PROXY_BURN_GATE=%q; PA_BURN=%q\n' \
+      "${CLAUDE_PROXY_CAP:-$PROXY_AGENT_CLAUDE_CAP}" "$PROXY_BURN_GATE" "$(cd "$(dirname "$0")" && pwd)/proxy-burn-shadow.py"
+    declare -f proxy_agent_state_dir proxy_agent_log_exhaustion proxy_agent_switch_after_429 proxy_agent_is_capped
   fi
   # Lane state machine: running is recorded ONLY once the child claude process is confirmed (bounded poll, detached, fail-open).
   printf 'if [[ -n "${PROXY_AGENT_RUN_NAME:-}" && -n "${PROXY_AGENT_RUN_TOKEN:-}" ]]; then ( python3 -I %q running --name "$PROXY_AGENT_RUN_NAME" --token "$PROXY_AGENT_RUN_TOKEN" --wait-s %q </dev/null >/dev/null 2>>%q & ) 2>/dev/null; fi\n' "$STATE_HELPER" "${PROXY_AGENT_RUNNING_WAIT_S:-180}" "$LOG"
@@ -3508,6 +3520,8 @@ RESULT_CONTRACT
   printf '  pa_n=$((pa_n+1)); printf "[%%s] PROXY_AGENT_CONTINUE n=%%s reason=%%s sid=%%s\\n" "$(date -u +%%FT%%TZ)" "$pa_n" "$pa_reason" "$pa_sid" >> %q\n' "$LOG"
   printf '  if proxy_agent_is_opencode_id "$MODEL_ID"; then\n'
   # The runner loads proxy-caps.env itself (explicit env still wins) so a pi/inkling or spark continuation uses the launcher's cap, not a hard-coded default.
+  printf '    unset %s\n' "$_PA_CAP_KEYS"
+  printf '%s' "$_PA_CAP_OVERRIDES"
   printf '    proxy_agent_load_caps_env\n'
   if [[ -n "$_OPENCODE_CAP_EXPLICIT" ]]; then
     printf '    OPENCODE_PROXY_CAP=%q\n' "$_OPENCODE_CAP_EXPLICIT"

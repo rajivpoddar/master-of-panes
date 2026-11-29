@@ -101,6 +101,61 @@ def test_runner_emission_loads_caps_and_names_the_real_pool():
     assert 'declare -f proxy_agent_load_caps_env' in SRC
 
 
+def _emitted_cap_reset(tmp_path, env=None):
+    # Execute the launcher's actual snapshot and runner-emission statements, not a hand-written reset.
+    snapshot = _slice("_PA_CAP_KEYS=", '\n# One loader for the launcher')
+    emission = _slice("  printf '    unset %s\\n'", "  if [[ -n \"$_OPENCODE_CAP_EXPLICIT\" ]]")
+    full = {'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'HOME': str(tmp_path)}
+    full.update(env or {})
+    generated = subprocess.run(['bash', '-c', snapshot + '\n' + emission],
+                               capture_output=True, text=True, env=full)
+    assert generated.returncode == 0, generated.stderr
+    return generated.stdout
+
+
+def test_emitted_runner_reloads_dial_each_admission(tmp_path):
+    state = tmp_path / '.claude' / 'state'
+    state.mkdir(parents=True)
+    caps_file = state / 'proxy-caps.env'
+    caps_file.write_text('SPARK_PROXY_CAP=6\n')
+    reset = _emitted_cap_reset(tmp_path)
+    body = (LOADER + '\n' + reset + 'printf "%s\\n" "$SPARK_PROXY_CAP"\n'
+            + f'printf "SPARK_PROXY_CAP=0\\n" > "{caps_file}"\n'
+            + reset + 'printf "%s\\n" "$SPARK_PROXY_CAP"\n')
+    result = subprocess.run(['bash', '-c', body], capture_output=True, text=True,
+                            env={'HOME': str(tmp_path), 'PATH': os.environ['PATH']})
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == ['6', '0']
+
+
+def test_emitted_runner_preserves_explicit_zero_across_tmux(tmp_path):
+    state = tmp_path / '.claude' / 'state'
+    state.mkdir(parents=True)
+    (state / 'proxy-caps.env').write_text('SPARK_PROXY_CAP=6\n')
+    reset = _emitted_cap_reset(tmp_path, {'SPARK_PROXY_CAP': '0'})
+    result = subprocess.run(['bash', '-c', LOADER + '\n' + reset + 'printf "%s" "$SPARK_PROXY_CAP"'],
+                            capture_output=True, text=True, env={'HOME': str(tmp_path), 'PATH': os.environ['PATH']})
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == '0'
+    assert 'PROXY_*|SPARK_PROXY_CAP|' in SRC
+
+
+def test_runner_emits_spark_role_policy_outside_claude_only_branch():
+    emission = _slice("  printf 'pa_claude_429=0; pa_retry=0", '  # Lane state machine:')
+    branch = emission.index('if proxy_agent_uses_claude_account')
+    assert emission.index('TYPE=%q; ROLE_BRIEF=%q') < branch
+    assert emission.index('declare -f proxy_agent_cap_exempt') < branch
+    assert _run_role_exempt_example()  # the same policy used by launcher is available to Spark
+
+
+def _run_role_exempt_example():
+    result = subprocess.run(['bash', '-c', 'TYPE=growth; ROLE_BRIEF=; PROXY_AGENT_CAP_OVERRIDE=\n'
+                             + CAPS + f'proxy_agent_pool_live() {{ echo 1; }}\nSPARK_PROXY_CAP=1\n'
+                             + f'proxy_agent_pool_blocked {INKLING} && exit 1 || exit 0\n'],
+                            capture_output=True, text=True)
+    return result.returncode == 0
+
+
 def test_launcher_and_runner_share_one_caps_loader_without_an_inkling_key():
     # The launcher's top-level read goes through the same function the runner declares (no second inline copy to drift).
     assert SRC.count('PROXY_AGENT_TOTAL_CAP|PROXY_AGENT_CLAUDE_CAP|PM_SUBAGENT_CAP|CODEX_PROXY_CAP') == 1
