@@ -210,6 +210,16 @@ def test_housekeeping_with_unfresh_burn_sample_queues(launch, tmp_path, refresh_
     assert 'QUEUED_AWAITING_OVERRIDE' in run.stderr
 
 
+def test_pm_burn_no_refresh_env_no_longer_bypasses_the_refresh_check(launch, tmp_path):
+    # CTO REVISE ts 1795931659.978889: the old harness-only bypass skipped the refresh and read the older low-burn sample as ok (rc 73). Now it is an ordinary env var.
+    brief = 'MODE: hourly heartbeat\nPost the hourly report.\n'
+    run = launch('auto', pm_live=0, typ='claude', brief_text=brief, PM_BURN_NO_REFRESH='1', **_live_burn(tmp_path, refresh_rc=1, sample_age=3600))
+    assert run.returncode == 74, run.stderr
+    assert 'IN_PROCESS_REFUSED reason=unreadable' in run.stderr
+    assert 'IN_PROCESS_AVAILABLE' not in run.stdout + run.stderr.replace('IN_PROCESS_REFUSED', '')
+    assert 'QUEUED_AWAITING_OVERRIDE' in run.stderr
+
+
 def test_housekeeping_with_fresh_sample_below_ceiling_exits_73_without_a_queue_row(launch, tmp_path):
     brief = 'MODE: hourly heartbeat\nPost the hourly report.\n'
     run = launch('auto', pm_live=0, typ='claude', brief_text=brief, **_live_burn(tmp_path, refresh_rc=0, sample_age=0))
