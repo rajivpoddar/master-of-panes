@@ -19,12 +19,34 @@ ROOT = pathlib.Path(__file__).parents[3]
 HELPER = ROOT / "scripts/pm/shared-assets/claude/scripts/proxy-review-cap.py"
 CALLER_ENV = "PROXY_REVIEW_CAP_CALLER"
 
-ALL_OTHER = "PM 12b: REVISE at abcdef1\n- [other] naming nit in a comment\n- other: wording of a log line"
-BEHAVIOR = "PM 12b: REVISE at abcdef1\n- [behavior-regression] save path drops a pending edit"
-MIXED = "PM 12b: REVISE at abcdef1\n- [other] naming nit\n- [data-loss/security] token written to a log"
-UNTAGGED = "PM 12b: REVISE at abcdef1\n- [other] naming nit\n- the retry loop never ends"
-QA_ALL_OTHER = "QA: REVISE at abcdef1\n1. `other`: screenshot cropped\n2. (other) caption typo"
-QA_PRODUCT = "QA: REVISE at abcdef1\n1. [product] one-click recovery needs two clicks"
+ALL_OTHER = "PM 12b: REVISE at abcdef1\n\n**Findings:**\n- [other] naming nit in a comment\n- other: wording of a log line"
+BEHAVIOR = "PM 12b: REVISE at abcdef1\n\n**Findings:**\n- [behavior-regression] save path drops a pending edit"
+MIXED = "PM 12b: REVISE at abcdef1\n\n**Findings:**\n- [other] naming nit\n- [data-loss/security] token written to a log"
+UNTAGGED = "PM 12b: REVISE at abcdef1\n\n**Findings:**\n- [other] naming nit\n- the retry loop never ends"
+NO_SECTION = "PM 12b: REVISE at abcdef1\n- [other] naming nit"
+QA_ALL_OTHER = "QA: REVISE at abcdef1\n\n**Findings:**\n1. `other`: screenshot cropped\n2. (other) caption typo"
+QA_PRODUCT = "QA: REVISE at abcdef1\n\n**Findings:**\n1. [product] one-click recovery needs two clicks"
+# Shape of the #15265 QA receipt (comment 7248309313): three `other` findings under a bold heading, then
+# ordinary untagged proof bullets under their own heading. The proof bullets are not findings.
+SHA40 = "586116e8927c9e017e051d29d34e7b025183ba52"
+QA_15265 = f"""hd-proof-qa: REVISE at {SHA40}
+
+**REVIEW_CAP_2 stage=qa head={SHA40} marker=/tmp/codex-app-qa-review-15265.txt**
+
+The proof passes at this head. All three open findings are tagged `other`, so they fall under S153.
+
+**Open findings (Codex QA round 2):**
+1. `other`: the catastrophic case is not shown through to what the customer finally sees.
+2. `other`: the P4 unpositioned-timing case asserts `toContain(unresolvedText)` only.
+3. `other`: P5 applies the second layout in the same editor rather than remounting the saved JSON first.
+
+**Proof at {SHA40[:8]} (REMOTE_BOX_RUN; host NOT_RUN per rule 46):**
+- **Proof matrix:** 8/8 mutations went GREEN -> RED -> GREEN.
+- **Affected tests:**
+  - A1 pytest: 79 passed
+- Remote typecheck: app rc=0.
+
+REVIEW_ROUND_RECEIPT: 661c17f2b5eb4ba7b5cb6e5588559942"""
 
 
 class OtherFindingTests(unittest.TestCase):
@@ -82,6 +104,43 @@ class OtherFindingTests(unittest.TestCase):
             self.post(body)
             result = self.run_helper("check")
             self.assertIn("revise_rounds=1 receipts=1", result.stderr, body)
+
+    def test_15265_qa_receipt_counts_zero_rounds_despite_proof_bullets(self):
+        self.post(QA_15265)
+        result = self.run_helper("check", agent="hd-proof-qa")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("REVIEW_CAP_OK stage=qa pr=321 revise_rounds=0 receipts=0", result.stderr)
+
+    def test_15265_shape_with_one_product_or_untagged_finding_counts_one_round(self):
+        for body in (QA_15265.replace("3. `other`:", "3. `product`:"), QA_15265.replace("3. `other`:", "3.")):
+            self.post(body)
+            result = self.run_helper("check", agent="hd-proof-qa")
+            self.assertIn("REVIEW_CAP_OK stage=qa pr=321 revise_rounds=1 receipts=1", result.stderr, body)
+
+    def test_bullets_without_a_findings_section_are_not_waived(self):
+        self.post(NO_SECTION)
+        result = self.run_helper("check")
+        self.assertIn("revise_rounds=1 receipts=1", result.stderr)
+
+    def test_disposition_publishes_same_head_pass_once_per_waived_verdict(self):
+        self.post(QA_15265)
+        shown = self.run_helper("disposition", agent="hd-proof-qa")
+        self.assertEqual(shown.returncode, 0, shown.stderr)
+        self.assertIn(f"PM QA: PASS at {SHA40} (S153 disposition)", shown.stdout)
+        self.assertIn("S153_WAIVED_COMMENT: 1", shown.stdout)
+        self.assertIn("pending=1 posted=0", shown.stderr)
+        self.post(QA_15265, shown.stdout.strip())
+        again = self.run_helper("disposition", agent="hd-proof-qa")
+        self.assertIn("pending=0", again.stderr)
+        self.assertEqual(again.stdout.strip(), "")
+        # The disposition itself is never a verdict or a 12b round-two attestation.
+        counted = self.run_helper("check", agent="hd-proof-qa")
+        self.assertIn("revise_rounds=0 receipts=0", counted.stderr)
+
+    def test_disposition_skips_verdicts_that_count_a_round(self):
+        self.post(MIXED, UNTAGGED, BEHAVIOR)
+        shown = self.run_helper("disposition")
+        self.assertIn("pending=0", shown.stderr)
 
     def test_all_other_verdict_releases_its_reservation(self):
         self.post()

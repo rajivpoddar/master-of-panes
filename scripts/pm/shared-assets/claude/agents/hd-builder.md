@@ -101,9 +101,46 @@ BLOCK/REQUEST_CHANGES when any previously covered site loses coverage. This is a
 ## Final box proof scope (Rajiv C0ALZJHGE49 thread 1795930587.095219; PM retro summary ts 1795932108.775819)
 Source: delivery retro #15150, #15036, #15048, #13766. In each, the first red was PR-caused, in files the box run never executed (hand-picked files only).
 Before handing a head to admission (the final box run on the exact pushed head), the box run executes everything CI will run for this diff, not just the files you picked:
-- the CI selector's file list for the diff: run the same selector CI uses, `scripts/ci/change_scope.py` (its `--select-unit` and `--select-unit-by-area` modes, base..head of the PR; see `--help`), then run the unit shard selector's resulting test files in full;
+- CI's actual unit matrix for the diff, from the trusted selector in CI's gate mode. Run `scripts/ci/change_scope.py --emit-area-matrix` with the same arguments as the "Emit trusted unit matrix" step of `.github/workflows/ci.yml` (selector, area table and durations come from `origin/main`, never from the PR head; `--selection-gate-mode` is the repo variable `FUNCTIONAL_SELECTION_MODE`, currently `enforce_low_risk`), then validate it with `--validate-unit-schedule`, as CI does. Do not hand-pick or re-derive the list. Verified 2026-11-29 on a normal diff (`mode=selected`) and a diff CI cannot map (`mode=uncertain`):
+```bash
+set -uo pipefail
+# Box checkout at the exact pushed head (full history: `git fetch --no-tags --unshallow origin` if shallow).
+HEAD_SHA=$(git rev-parse HEAD)
+git fetch --no-tags origin main
+WORKFLOW_SHA=$(git rev-parse FETCH_HEAD)    # CI runs the selector from the workflow sha, never from the PR head
+BASE_SHA=$WORKFLOW_SHA                      # the PR base tip (ci.yml: pull_request.base.sha)
+MODE=${FUNCTIONAL_SELECTION_MODE:-shadow}   # CI gate mode = repo variable FUNCTIONAL_SELECTION_MODE (read it with `gh variable get FUNCTIONAL_SELECTION_MODE` where gh is authed, currently enforce_low_risk; empty means shadow, as in ci.yml)
+export GITHUB_REPOSITORY=${GITHUB_REPOSITORY:-Scribie/heydonna-app} GITHUB_RUN_ID=box-${HEAD_SHA:0:12} GITHUB_RUN_ATTEMPT=1   # the bindings CI's runner provides
+T=$(mktemp -d)
+for f in change_scope.py unit-functional-areas.json; do git show "$WORKFLOW_SHA:scripts/ci/$f" > "$T/$f"; done
+git show "$WORKFLOW_SHA:scripts/ci/unit-shards/durations.json" > "$T/durations.json"
+# ci.yml "Emit trusted unit matrix", verbatim args, then its schedule validation.
+if python3 -I "$T/change_scope.py" --emit-area-matrix --event pull_request --repo-root "$PWD" \
+     --base "$BASE_SHA" --head "$HEAD_SHA" --unit-execution-sha "$HEAD_SHA" \
+     --unit-workflow-sha "$WORKFLOW_SHA" --unit-expected-workflow-sha "$WORKFLOW_SHA" \
+     --selection-gate-mode "$MODE" --durations "$T/durations.json" --output "$T/schedule" \
+   && python3 -I "$T/change_scope.py" --validate-unit-schedule "$T/schedule" \
+     --unit-execution-sha "$HEAD_SHA" --event pull_request --base "$BASE_SHA"; then
+  python3 -I - "$T" <<'PY'
+import json, pathlib, sys
+t = pathlib.Path(sys.argv[1]); doc = json.loads((t / "schedule").read_text().split("=", 1)[1])
+r, legs = doc["receipt"], doc["matrix"]["include"]
+print(f"UNIT_MATRIX mode={r['mode']} reason={r['reason']} legs={len(legs)} selected_files={r.get('selected_file_count')}")
+if r["mode"] == "selected":
+    for leg in legs: (t / f"leg-{leg['shard']}.txt").write_text(leg["files"] + "\n")
+PY
+else echo "UNIT_MATRIX mode=uncertain reason=selector_unavailable"; fi
+EXCL=(--exclude '**/__tests__/perf/**' --exclude 'convex/__tests__/migrations-nysd-yaml.test.ts'
+      --exclude '**/__tests__/e2e/no-clerk-egress-observer.test.ts'
+      --exclude '**/9882-section-reformat-mangling.integration.test.ts' --exclude '**/route.continuous-loop.test.ts')   # CI's unit excludes
+echo "matrix dir: $T"
+```
+  Then run what the matrix says, with CI's excludes (`EXCL` above), on the box:
+  - `mode=selected`: every `leg-N.txt` in `$T`, in full: `npx vitest run --maxWorkers=2 "${EXCL[@]}" $(cat "$T/leg-N.txt")`;
+  - `mode=zero`: no unit files; CI skips the unit shards too;
+  - `mode=uncertain`, or the emit/validate step failed (`selector_unavailable`): CI would skip unit and leave it to nightly, so the box falls back to the FULL unit suite: `npx vitest run --maxWorkers=2 "${EXCL[@]}"`. Name the reason in the HANDOFF.
 - eslint on every changed file (`git diff --name-only <merge-base>..HEAD`, filtered to lintable extensions);
 - typecheck (the app and tests typecheck CI runs, on the box).
-Hand-picked proof files stay as additions; they never replace the selector's list. The ONE paid CI round then only confirms. Record the selector's file count, the eslint file count and the typecheck rc in the HANDOFF / QA report; a selector, eslint or typecheck failure on the box is fixed before handoff, not found by CI.
+Hand-picked proof files stay as additions; they never replace the matrix's list. The ONE paid CI round then only confirms. Record the `UNIT_MATRIX` line (mode, reason, file count; plus `fallback=full` when used), the eslint file count and the typecheck rc in the HANDOFF / QA report; a unit-matrix, eslint or typecheck failure on the box is fixed before handoff, not found by CI.
 This follows rule 46: runs happen on the remote box, never on the host.
 

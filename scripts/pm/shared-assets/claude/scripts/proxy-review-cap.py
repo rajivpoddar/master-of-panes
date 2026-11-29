@@ -8,8 +8,11 @@ ends without a verdict consumes nothing, so proof/debug runs can never lock QA d
 cap is reached, a brief whose first non-empty line is exactly `MODE: DEBUG` is still allowed (no reservation, no token).
 Outcome first (Rajiv C0ALZJHGE49 thread 1795930587.095219, 29 Nov retro): a posted verdict whose findings are ALL
 tagged `other` (no `data-loss/security`, `behavior-regression` or `product` finding) counts as PASS and consumes no
-round, in either stage; its reservation token is released too. A verdict with any other tag, or with an untagged
-bullet finding, still consumes its round.
+round, in either stage; its reservation token is released too. Only the verdict's findings section is read (a
+heading line naming "findings" up to the next heading); proof bullets elsewhere in the comment never matter. Every
+finding in that section needs an explicit class tag: an untagged finding, a missing section or any other tag keeps
+the round. A posted REVISE cannot be edited, so `disposition` renders (and with `--post` publishes) the same-head
+PASS in the S153 disposition format for each all-`other` verdict that has none yet.
 """
 import json
 import os
@@ -40,25 +43,52 @@ FINDING_TAG = re.compile(
 FINDING_BULLET = re.compile(r"^(?:[-*\u2022]|\d+[.)])\s+\S")
 
 
-def findings_all_other(lines):
-    """True when the verdict lists at least one tagged finding and every finding is tagged `other`.
+_EMPHASIS = re.compile(r"^(?:#{1,6}\s*)?(?:\*\*|__)?|(?:\*\*|__)?:?(?:\*\*|__)?\s*$")
+FINDINGS_HEADING = re.compile(r"\bfindings?\b", re.I)
 
-    An untagged bullet is an unclassified finding, so it keeps the round (conservative).
+
+def _heading(line):
+    """Heading text for a non-list line styled as a heading (# / bold-only / trailing colon), else None."""
+    if FINDING_BULLET.match(line) or len(line) > 100:
+        return None
+    styled = line.startswith("#") or line.startswith(("**", "__")) and line.endswith(("**", "__", "**:", "__:")) \
+        or line.endswith(":")
+    return _EMPHASIS.sub("", line).strip() if styled else None
+
+
+def findings_section(lines):
+    """Finding lines from every findings section: a heading naming "findings", up to the next heading.
+
+    Prose between items is a wrapped continuation and ignored; a bullet or numbered item is one finding.
     """
-    seen = False
+    found, inside = [], False
     for raw in lines:
         line = raw.strip()
+        if not line:
+            continue
+        heading = _heading(line)
+        if heading is not None:
+            inside = bool(FINDINGS_HEADING.search(heading))
+            continue
+        if inside and FINDING_BULLET.match(line):
+            found.append(line)
+    return found
+
+
+def findings_all_other(lines):
+    """True when the findings section lists at least one finding and every one is tagged `other`.
+
+    Proof bullets outside the section are not findings. An untagged finding is unclassified, so it keeps the round.
+    """
+    findings = findings_section(lines)
+    for line in findings:
         tag = FINDING_TAG.match(line)
-        if tag:
-            if next(group for group in tag.groups() if group).lower() != "other":
-                return False
-            seen = True
-        elif FINDING_BULLET.match(line):
+        if not tag or next(group for group in tag.groups() if group).lower() != "other":
             return False
-    return seen
+    return bool(findings)
 
 
-def read_receipts(stage, pages):
+def read_receipts(stage, pages, waived=None):
     if not isinstance(pages, list) or not pages or any(not isinstance(page, list) for page in pages):
         raise ValueError("unexpected comment pages")
     receipts = {}
@@ -96,8 +126,35 @@ def read_receipts(stage, pages):
             key = str(comment["id"])
             if findings_all_other(lines):
                 key = WAIVED + key
+                if waived is not None:
+                    waived.append((comment["id"], first))
             receipts[key] = tokens.pop() if len(tokens) == 1 else None
     return receipts
+
+
+def disposition_body(stage, comment_id, first):
+    """The same-head PASS for an all-`other` verdict, in the S153 disposition format.
+
+    Line two deliberately does not start with S153_REVISE: this waiver is zero rounds, not an attested round two.
+    """
+    sha = re.search(rf"\b(?:at |head=)({SHA})\b", first)
+    if not sha:
+        return None
+    label = "12b" if stage == "12b" else "QA"
+    return (f"PM {label}: PASS at {sha.group(1)} (S153 disposition)\n"
+            f"Reviewer verdict at this head (comment {comment_id}) was REVISE with every finding tagged other, "
+            "so it counted 0 rounds. Auto-waived per S153; the PR moves to the next stage.\n"
+            f"S153_WAIVED_COMMENT: {comment_id}")
+
+
+def pending_dispositions(stage, pages):
+    """Disposition bodies still to publish: one per all-`other` verdict with no disposition naming its comment."""
+    waived = []
+    read_receipts(stage, pages, waived)
+    done = {m for page in pages for c in page for m in re.findall(r"^S153_WAIVED_COMMENT: (\d+)$", c["body"], re.M)
+            if "(S153 disposition)" in (c["body"].splitlines() or [""])[0]}
+    bodies = [disposition_body(stage, cid, first) for cid, first in waived if str(cid) not in done]
+    return [body for body in bodies if body]
 
 
 def merge_receipts(saved, current):
@@ -186,7 +243,24 @@ def reserve_allowed(environ):
     return environ.get("PROXY_REVIEW_CAP_CALLER") == "proxy-agent" or environ.get("PROXY_REVIEW_CAP_INPROCESS") == "1"
 
 
-def main(mode, agent_type, brief_path):
+def disposition(stage, pr, post):
+    response = subprocess.run(
+        ["gh", "api", "--hostname", "github.com", "--paginate", "--slurp",
+         f"repos/Scribie/heydonna-app/issues/{pr}/comments?per_page=100"],
+        check=True, capture_output=True, timeout=30)
+    bodies = pending_dispositions(stage, json.loads(response.stdout))
+    for body in bodies:
+        if post:
+            subprocess.run(["gh", "api", "--hostname", "github.com", "-X", "POST",
+                            f"repos/Scribie/heydonna-app/issues/{pr}/comments", "-f", f"body={body}"],
+                           check=True, capture_output=True, timeout=30)
+        print(body + "\n")
+    print(f"proxy-agent: S153_DISPOSITIONS stage={stage} pr={pr} pending={len(bodies)} posted={len(bodies) if post else 0}",
+          file=sys.stderr)
+    return 0
+
+
+def main(mode, agent_type, brief_path, *flags):
     stage = STAGES[agent_type]
     if mode == "reserve" and not reserve_allowed(os.environ):
         print(f"proxy-agent: MANUAL_RESERVE_FOR_PROXY_LAUNCH stage={stage}; refusing a bare reserve "
@@ -208,6 +282,8 @@ def main(mode, agent_type, brief_path):
             print(f"proxy-agent: REVIEW_CAP_UNKNOWN stage={stage} reason=missing_or_ambiguous_pr", file=sys.stderr)
             return 76
         pr = int(candidates[0])
+        if mode == "disposition":
+            return disposition(stage, pr, "--post" in flags)
         database = root / "proxy-review-cap.sqlite3"
         reserve = mode == "reserve"
         if reserve:
@@ -223,7 +299,7 @@ def main(mode, agent_type, brief_path):
         if token:
             print(token)
         return rc
-    except (OSError, ValueError, sqlite3.Error, TypeError, OverflowError):
+    except (OSError, ValueError, sqlite3.Error, TypeError, OverflowError, subprocess.SubprocessError):
         print(f"proxy-agent: REVIEW_CAP_UNKNOWN stage={stage} reason=state_or_brief_unavailable", file=sys.stderr)
         return 76
     finally:

@@ -33,7 +33,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-builder-agents",
-      "sha256": "525946f7f911067cee1f4f465eed506507e8ad2c855dd223e56f6ff6e52d1595",
+      "sha256": "0d5ea431151b9305067a5ddf265cffcd4adcfd9ffb4b98764e9fefd0c2c4e16b",
       "source_path": "claude/agents/hd-builder.md"
     },
     {
@@ -60,7 +60,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-review-agents",
-      "sha256": "ec5d3a320374bf468e4eceda53b6de2885f1f1c1ff33465d1a9651334402cc8f",
+      "sha256": "49b1aa032f1f1623e51067532f01cb8a421ddc3df367788dc8aba46fb8076871",
       "source_path": "claude/agents/pm-admission-reviewer.md"
     },
     {
@@ -1188,7 +1188,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-proxy-launcher",
-      "sha256": "e14c078ad0f68f5eacc1c42299edf80339506ff15bde68137e35177ff104cc8b",
+      "sha256": "059ab1186214e2dc488214b6588a83615e17f16940f36f0b64ec2f244d61bef0",
       "source_path": "claude/scripts/proxy-review-cap.py"
     },
     {
