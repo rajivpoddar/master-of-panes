@@ -1651,6 +1651,7 @@ proxy_agent_resolve_sarvam_cap() {
 
 # Daily dial (morning brief, proxy-burn-dial.py --apply) writes the caps here; explicit env still wins. SPARK_PROXY_CAP is read too (Rajiv C0ALZJHGE49 thread 1795355101.961449, ts 1795356430.728759: Spark pool 8): it used to be skipped, so the pool kept its default of 6.
 _PROXY_TOTAL_CAP_ENV="${PROXY_AGENT_TOTAL_CAP:-}"
+_PA_CLAUDE_ENV_CAP="${CLAUDE_PROXY_CAP:-${PROXY_AGENT_CLAUDE_CAP:-}}"
 # Snapshot caller overrides before the loader mutates shell variables. Continuations
 # restore these on every admission so file-derived values never become overrides.
 _PA_CAP_KEYS='PROXY_AGENT_TOTAL_CAP PROXY_AGENT_CLAUDE_CAP PM_SUBAGENT_CAP CODEX_PROXY_CAP CLAUDE_PROXY_CAP GROK_PROXY_CAP OPENCODE_PROXY_CAP HY4_PROXY_CAP SARVAM_PROXY_CAP SPARK_PROXY_CAP ULTRA_PROXY_CAP DEEPSEEK_DIRECT_PROXY_CAP'
@@ -1861,7 +1862,7 @@ proxy_agent_type_level() {
 # (proxy_agent_emergency_open) both read it. Prints the model ids, no-Codex flag applied.
 # The first id not capped, cooled, burn-refused or health-gated wins; a level that has none REFUSES (rc 75, the PM queues the launch) and never borrows from the level above.
 # Order by pool (Rajiv C0ALZJHGE49 thread 1795311834.216809, ts 1795315175.684789: "spark -> opencode -> claude proxy -> codex proxy"):
-#   TOP  grok-4.7 -> sarvam-kimi-k3 -> claude-opus-5-5 -> claude-fable-5-2 -> gpt-6.2-sol (ts 1795355545.905379: "grok can be used for top whenever it's available"; Grok is balance-metered, a 402 cools it, GROK_PROXY_CAP=0 = off;
+#   TOP  Sonnet -> Fable -> Sol -> Sarvam Kimi -> Grok, with Opus reserved for eligible primary builders. Grok is balance-metered; a 402 cools it.
 #        Rajiv 23 Nov 00:19 "Kimi should be top tier": Sarvam Kimi K3 is second, behind its availability gate proxy_agent_sarvam_kimi_gated until Sarvam enables the Provisioned Throughput model)
 #   MID  ... after the OpenCode ids come the Sarvam serverless ids sarvam-glm-5.3 / sarvam-deepseek-v4.1-flash / sarvam-105b / sarvam-gemma4 (own cap SARVAM_PROXY_CAP, default 4; the start rotates per launch, proxy_agent_sarvam_rotate)
 #   MID  OpenCode Go deepseek-v4.1-flash / glm-5.3 / hy4-flash-free (the start rotates per launch, proxy_agent_opencode_rotate; hy4 stays behind the
@@ -1874,7 +1875,7 @@ proxy_agent_tier_models() {
   case "$1" in
     LOW) models="inkling-2-mini ornith-1.5-35b-a3b sarvam-glm-5.3 sarvam-deepseek-v4.1-flash sarvam-105b sarvam-gemma4 gpt-6-luna claude-haiku-5-5";;  # inkling-2-mini FIRST for light lanes (Rajiv D0AMF0XE6TS thread 1795763208.280539, ts 1795767932.789039); re-enabled 14:18 IST after proxy-tool-inkfix (--strict-mcp-config) proved multi-turn lanes; earns heavier stages only at >=70% over >=20 lanes
     MID) models="inkling-2-mini hy4-flash-free claude-sonnet-5-5 ultra/claude-sonnet-5-5 gpt-6.1-terra";;  # inkling-2-mini FIRST in MID (Rajiv C0ALZJHGE49 thread 1795783481.695039, ts 1795783781.604859 "add inkling to the mid tier as well. maximise it's use")  # OpenCode Go weekly 62% at 1.87 vs 0.28 %/h budget: paid OpenCode ids (glm, deepseek, muse) out of MID until the Mon 30 Nov 05:30 IST reset (Rajiv D0AMF0XE6TS thread 1795513877.716279, ts 1795515247.892709 "ok"); was: glm-5.3 deepseek-v4.1-flash hy4-flash-free claude-sonnet-5-5 gpt-6.1-terra muse-spark-1.3-contributor;  # Sarvam moved to LOW only (Rajiv ts 1795420232.692599); ornith LOW only (Rajiv ts 1795484559.513619, 24 Nov)
-    TOP) models="claude-opus-5-5 ultra/claude-opus-5-5 claude-fable-5-2 gpt-6.2-sol sarvam-kimi-k3 grok-4.7 muse-spark-1.3-contributor";;  # Rajiv D0AMF0XE6TS thread 1795485653.099709, ts 1795486375.339929 (24 Nov): value-per-$ order, Opus (77x) first, Grok (11-13x) last
+    TOP) models="claude-sonnet-5-5 ultra/claude-sonnet-5-5 claude-fable-5-2 gpt-6.2-sol sarvam-kimi-k3 grok-4.7 muse-spark-1.3-contributor";;  # Opus is added only for eligible primary builder picks below.
     *) return 1;;
   esac
   # No Codex for proxies (Rajiv ts 1794834402.077499): drop gpt-* from every rung while the flag file exists.
@@ -2050,40 +2051,61 @@ proxy_agent_sarvam_record() {
   { printf '%s\n' "$1" > "$tmp" && mv -f "$tmp" "$f"; } 2>/dev/null || rm -f "$tmp" 2>/dev/null
   return 0
 }
+proxy_agent_is_opus_id() {
+  case "$1" in claude-opus-5-5|ultra/claude-opus-5-5) return 0;; *) return 1;; esac
+}
+
+# Rajiv ts 1796025210.007199: Opus is for P0/P1 implementation of lockout/save-path work.
+# Use explicit brief metadata, not mentions of "save" in prose. A resumed lane uses its original brief.
+proxy_agent_opus_eligible() {
+  local brief="${PROXY_RESUME_ORIGINAL:-${ROLE_BRIEF:-}}"
+  [[ "$TYPE" == hd-builder && -r "$brief" ]] || return 1
+  grep -Eiq '^[[:space:]]*WORKSTREAM:[[:space:]]*(lockout|save-path)[[:space:]]*$' "$brief" || return 1
+  [[ -n "${PA_P0_REF:-}" ]] || grep -Eiq '^[[:space:]]*PRIORITY:[[:space:]]*P[01][[:space:]]*$' "$brief"
+}
+
+proxy_agent_opus_room() {
+  local live
+  live="$(proxy_agent_pool_live opus)" && [[ "$live" =~ ^[0-9]+$ && "$live" -lt 2 ]]
+}
+
 # Picks the first usable model of a tier into PICK_MODEL. Second argument "nested" is used for the Haiku/Sonnet/Opus alias picks:
 # those aliases are exported to the child, and an OpenCode id there would run uncounted by OPENCODE_PROXY_CAP (the live count sees
 # only the child's primary --model), so nested picks stay on the existing approved Claude/Grok/Codex routes and never use the pool.
 proxy_agent_pick_tier() {
-  local tier="$1" nested="${2:-}" id skipped="" last="" models rc emergency_ok=1 gate _m _kept="" _blk=1 _unf_refusal="" _fb_why=""
+  local tier="$1" nested="${2:-}" id skipped="" last="" models rc emergency_ok=1 gate _m _pref _kept="" _blk=1 _unf_refusal="" _fb_why=""
   models="$(proxy_agent_tier_models "$tier")" || return 1
   if [[ "$nested" == nested ]]; then
     # ultra/* never rides a nested alias either (25 Nov): the cap counter sees primary `claude -p --model ultra/...` processes only, so a nested child on the Ultra credential would burn it uncounted.
     for _m in $models; do proxy_agent_is_opencode_id "$_m" || proxy_agent_is_sarvam_id "$_m" || [[ "$_m" == ultra/* ]] || _kept="${_kept:+$_kept }$_m"; done
     models="$_kept"
   fi
-  # Judgment-work guard (Rajiv C0ALZJHGE49 thread 1795311834.216809, ts 1795315628.438539: "move claude before codex. prefer claude or
-  # judgement lane"): P0 lanes and diagnosis/verdict roles (12b/pm-admission-reviewer, QA verdicts, admin/merge-adjacent types) never route
-  # to the small local Spark model (Ornith, its legacy Qwen alias, and Inkling) and never to gpt-6-luna (local's
-  # routine fallback). They start on Claude — claude-opus-5-5, then claude-sonnet-5-5 — then the Codex ladder (terra -> sol); every other
-  # tier entry follows in its usual order. The local model stays first for routine build/proof/ops work; caps unchanged (Claude cap 4 from the dial).
-  if proxy_agent_is_judgment_lane; then
-    # REORDER within the tier's own membership (never adds a model a tier does not list): Grok first (it only appears in TOP, whose order is grok -> kimi -> opus -> fable -> sol), then the tier's Claude ids in the
-    # opus -> sonnet preference order, then the Codex ladder (terra -> sol), then whatever else the tier carries. The local id,
-    # inkling and gpt-6-luna are dropped.
+  # Review and proof prefer Sonnet or Codex; retain the existing fallbacks in this tier.
+  local preferred="claude-sonnet-5-5 ultra/claude-sonnet-5-5 gpt-6.2-sol gpt-6.1-terra claude-fable-5-2 sarvam-kimi-k3 grok-4.7"
+  if proxy_agent_is_judgment_lane || [[ "${TYPE:-}" == hd-proof-qa ]]; then
     _kept=""
-    # Kimi K3 (Rajiv 23 Nov 00:19 "Kimi should be top tier") sits right after Grok, before Opus, still behind its availability gate below.
-    for _pref in claude-opus-5-5 ultra/claude-opus-5-5 claude-fable-5-2 claude-sonnet-5-5 ultra/claude-sonnet-5-5 gpt-6.2-sol gpt-6.1-terra sarvam-kimi-k3 grok-4.7; do  # ultra/* (dev@scribie ULTRA, 25 Nov) rides right behind the team id of the same model
+    for _pref in $preferred; do
       for _m in $models; do [[ "$_m" == "$_pref" ]] && _kept="${_kept:+$_kept }$_m"; done
     done
     for _m in $models; do
-      case "$_m" in ornith-1.5-35b-a3b|qwen3.8-flash-next|inkling-2-mini|gpt-6-luna|grok-4.7|sarvam-kimi-k3|claude-opus-5-5|claude-fable-5-2|claude-sonnet-5-5|ultra/claude-opus-5-5|ultra/claude-sonnet-5-5|gpt-6.1-terra|gpt-6.2-sol) continue;; esac
+      case "$_m" in ornith-1.5-35b-a3b|qwen3.8-flash-next|inkling-2-mini|gpt-6-luna|grok-4.7|sarvam-kimi-k3|claude-fable-5-2|claude-sonnet-5-5|ultra/claude-sonnet-5-5|gpt-6.1-terra|gpt-6.2-sol) continue;; esac
       _kept="${_kept:+$_kept }$_m"
     done
+    models="$_kept"
+  fi
+  # Opus is never exported as a nested alias: the subcap counts primary lane processes.
+  if [[ "$nested" != nested && "$tier" != LOW ]] && proxy_agent_opus_eligible; then
+    _kept="claude-opus-5-5 claude-sonnet-5-5"
+    for _m in $models; do [[ "$_m" == claude-sonnet-5-5 ]] || _kept="$_kept $_m"; done
     models="$_kept"
   fi
   # OpenCode ids rotate per launch (see proxy_agent_opencode_rotate). Nested alias picks never contain them.
   if [[ "$nested" != nested ]]; then models="$(proxy_agent_opencode_rotate "$models")"; models="$(proxy_agent_sarvam_rotate "$models")"; fi
   for id in $models; do
+    if proxy_agent_is_opus_id "$id" && ! proxy_agent_opus_room; then
+      skipped="${skipped:+$skipped,}$id:opus_cap"
+      continue
+    fi
     # Unfenced model restriction (launch-agent skill; Rajiv D0AMF0XE6TS thread 1795072506.667829, ts 1795072640.767149 "restrict nonfenced models to gpt and claude
     # models"): PROXY_AGENT_SANDBOX=0 walks only GPT/Claude ids (nested aliases too: they run in the same unfenced child). 26 Nov 21:00-21:47Z four unfenced lanes
     # fell through to grok-4.7 and a triage lane to Sarvam. First in the loop, before `last` is set, so an ineligible id is never the fallback pick either.
@@ -2283,35 +2305,99 @@ proxy_agent_pool_live() {
     printf '%s\n' "$PROXY_AGENT_STUB_POOL_LIVE"
     return 0
   fi
-  python3 -I - "$1" <<'PY'
-import re, subprocess, sys
-pool = sys.argv[1]
-# Same shape as proxy-cap-count.py: one count per real `claude -p` process, not the wrapper line that embeds --model.
-pat = re.compile(r'(?:^|\s)\S*/claude\s+-p\s+--name\s+\S+\s+--model\s+(\S+)')
-try:
-    # utf-8 + errors=replace: a lane command line carries non-ASCII brief text (or is cut mid-character by ps). text=True raised UnicodeDecodeError
-    # here, the count became "unreadable" and every Claude/Grok/Codex launch logged pool_cap UNAVAILABLE and went through uncapped (23 Nov).
-    out = subprocess.check_output(["/bin/ps", "-axo", "command="], encoding="utf-8", errors="replace", timeout=5)
-except Exception:
-    raise SystemExit(1)
-n = 0
-for line in out.splitlines():
-    match = pat.search(line)
-    if not match:
-        continue
-    raw = match.group(1)
-    # Same cut as proxy_agent_router_identity: lowercase, drop the first '(' or '[' suffix, trim.
-    # A decorated OpenCode primary must count toward OPENCODE_PROXY_CAP (CTO REVISE ts 1795010788.320629).
-    model = re.split(r"[(\[]", raw.lower(), 1)[0].strip()
-    kind = "ultra" if model.startswith("ultra/") else "deepseek_direct" if model.startswith("deepseek-direct/") else "claude" if model.startswith("claude-") else "codex" if model.startswith("gpt-") else "grok" if model.startswith("grok") else "spark" if model in ("ornith-1.5-35b-a3b", "qwen3.8-flash-next", "inkling-2-mini", "pi/inkling-2-mini") else "hy4" if model == "hy4-flash-free" else "opencode" if model in ("deepseek-v4.1-flash", "glm-5.3", "muse-spark-1.3-contributor") else "sarvam" if model in ("sarvam-glm-5.3", "sarvam-deepseek-v4.1-flash", "sarvam-105b", "sarvam-gemma4", "sarvam-kimi-k3") else ""
-    if kind == pool:
-        n += 1
-print(n)
-PY
+  proxy_agent_process_policy count "$1"
 }
 
-# 0 when this model id is at or over its own pool cap. Exempt launches and an unreadable count are not blocked
-# for Claude, Grok and Codex. The OpenCode Go pool is the exception: it has no %/h burn meter, so OPENCODE_PROXY_CAP
+# Use one counter at selection and at the actual spawn. Keep the Claude spawn lock
+# until the process is visible or exits so two simultaneous starts cannot take the same slot.
+proxy_agent_process_policy() {
+  python3 -I -c '
+import fcntl, re, subprocess, sys, time
+from pathlib import Path
+
+pat = re.compile(r"^\s*(\d+)\s+(?:\S*/)?claude\s+-p\s+--name\s+\S+\s+--model\s+(\S+)")
+opus = {"claude-opus-5-5", "ultra/claude-opus-5-5"}
+
+def processes():
+    out = subprocess.check_output(["/bin/ps", "-axww", "-o", "pid=,command="],
+                                  encoding="utf-8", errors="replace", timeout=5)
+    matches = (pat.match(line) for line in out.splitlines())
+    return {int(m[1]): re.split(r"[(\[]", m[2].lower(), 1)[0] for m in matches if m}
+
+def pool(model):
+    return "ultra" if model.startswith("ultra/") else "deepseek_direct" if model.startswith("deepseek-direct/") else "claude" if model.startswith("claude-") else "codex" if model.startswith("gpt-") else "grok" if model.startswith("grok") else "spark" if model in ("ornith-1.5-35b-a3b", "qwen3.8-flash-next", "inkling-2-mini", "pi/inkling-2-mini") else "hy4" if model == "hy4-flash-free" else "opencode" if model in ("deepseek-v4.1-flash", "glm-5.3", "muse-spark-1.3-contributor") else "sarvam" if model in ("sarvam-glm-5.3", "sarvam-deepseek-v4.1-flash", "sarvam-105b", "sarvam-gemma4", "sarvam-kimi-k3") else ""
+
+def spawn(model, cap, command):
+    with (Path.home() / ".claude/state/proxy-claude-spawn.lock").open("a") as lock:
+        until = time.monotonic() + 5
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= until:
+                    return 75, "claude_spawn_busy"
+                time.sleep(0.05)
+        live = processes().values()
+        if pool(model) == "claude" and sum(pool(m) == "claude" for m in live) >= int(cap):
+            return 75, "claude_pool_cap"
+        if model in opus and sum(m in opus for m in live) >= 2:
+            return 75, "opus_cap"
+        child = subprocess.Popen(command)
+        while child.poll() is None:
+            try:
+                if child.pid in processes():
+                    break
+            except (OSError, subprocess.SubprocessError):
+                pass  # Keep the lock while we cannot observe this child.
+            time.sleep(0.05)
+    rc = child.wait()
+    return (128 - rc if rc < 0 else rc), None
+
+try:
+    if sys.argv[1] == "count":
+        which = sys.argv[2]
+        print(sum(m in opus if which == "opus" else pool(m) == which for m in processes().values()))
+        sys.exit(0)
+    rc, reason = spawn(sys.argv[2], sys.argv[3], sys.argv[4:])
+except (OSError, subprocess.SubprocessError):
+    if sys.argv[1] == "count":
+        sys.exit(1)
+    rc, reason = 75, "claude_spawn_unavailable"
+if reason:
+    print(f"PROXY_AGENT_CAPACITY_STOP rc={rc} model={sys.argv[2]} reason={reason}", file=sys.stderr)
+sys.exit(rc)
+' "$@"
+}
+
+proxy_agent_claude_cap() {
+  local cap=4 key value
+  value="${_PA_CLAUDE_ENV_CAP-${CLAUDE_PROXY_CAP:-${PROXY_AGENT_CLAUDE_CAP:-}}}"
+  if [[ "$value" =~ ^0*([0-3])$ ]]; then cap="${BASH_REMATCH[1]}"; fi
+  # An older explicit env value must not override a newer hourly HOLD or reduction.
+  if [[ -r "$HOME/.claude/state/proxy-caps.env" ]]; then
+    while IFS== read -r key value; do
+      case "$key" in
+        CLAUDE_PROXY_CAP|PROXY_AGENT_CLAUDE_CAP)
+          if [[ "$value" =~ ^0*([0-3])$ && "${BASH_REMATCH[1]}" -lt "$cap" ]]; then cap="${BASH_REMATCH[1]}"; fi;;
+      esac
+    done < "$HOME/.claude/state/proxy-caps.env"
+  fi
+  printf '%s\n' "$cap"
+}
+
+proxy_agent_run_segment() {
+  local id="$1"
+  shift
+  if [[ "$id" == claude-* ]] || proxy_agent_is_opus_id "$id"; then
+    proxy_agent_process_policy spawn "$id" "$(proxy_agent_claude_cap)" "$@"
+  else
+    "$@"
+  fi
+}
+
+# 0 when this model id is at or over its own pool cap. Team Claude's session cap applies to all new
+# launches, including roles exempt from the total cap. The OpenCode Go pool has no %/h meter, so OPENCODE_PROXY_CAP
 # applies to every new launch, including cap-exempt roles and a P0 override. Otherwise a cooled Claude tier falls
 # through to unlimited deepseek-v4.1-flash (2026-11-18: cap 2, 9 live primaries, all ci-repair-agent or growth,
 # logs "reason=cooled:claude-sonnet-5-5" with no pool_cap skip). The process match already counts those primaries;
@@ -2326,7 +2412,7 @@ proxy_agent_pool_blocked() {
   PA_LAST_POOL=""; PA_LAST_CAP=""
   id="$(proxy_agent_router_identity "$1")"
   case "$id" in
-    claude-*) pool=claude; cap="${CLAUDE_PROXY_CAP:-${PROXY_AGENT_CLAUDE_CAP:-5}}";;
+    claude-*) pool=claude; cap="$(proxy_agent_claude_cap)";;
     # dev@scribie ULTRA credential, own route + own cap (25 Nov): never counted in, or governed by, the team Claude pool.
     ultra/claude-*) pool=ultra; cap="${ULTRA_PROXY_CAP:-4}";;
     # Direct DeepSeek (api.deepseek.com) has no pool here: its only admission is deepseek-direct-gate.py. Any stray caller is told "blocked", never "free".
@@ -2344,9 +2430,6 @@ proxy_agent_pool_blocked() {
     # same proxy-caps.env (proxy_agent_load_caps_env), so its refusal names spark_pool_cap and uses the file's cap, not a hard-coded default.
     *) return 1;;
   esac
-  if [[ "$pool" == claude ]] && declare -F proxy_agent_is_capped >/dev/null && proxy_agent_is_capped "$TYPE" && [[ "$cap" =~ ^[0-9]+$ && "${PROXY_AGENT_CLAUDE_CAP:-5}" =~ ^[0-9]+$ && "${PROXY_AGENT_CLAUDE_CAP:-5}" -lt "$cap" ]]; then
-    cap="${PROXY_AGENT_CLAUDE_CAP:-5}"
-  fi
   case "$cap" in ''|*[!0-9]*) return 1;; esac
   # Cap 0 switches the pool off for every role, without a count or a model probe.
   if [[ "$cap" =~ ^0+$ ]]; then
@@ -2354,7 +2437,8 @@ proxy_agent_pool_blocked() {
   else
     [[ "${2:-}" != off-only ]] || return 1
     # The Sarvam pool, like OpenCode, has no role exemption: paid credits with no meter, so the cap applies to cap-exempt roles and a P0 override too.
-    if [[ "$pool" != opencode && "$pool" != hy4 && "$pool" != sarvam && "$pool" != ultra ]] && proxy_agent_cap_exempt "$TYPE"; then return 1; fi  # ultra: hard cap, no role exemption (25 Nov: cap 4 while the burn rate is measured)
+    # Team Claude session pacing applies to every launch; total-cap and other role exemptions are unchanged.
+    if [[ "$pool" != claude && "$pool" != opencode && "$pool" != hy4 && "$pool" != sarvam && "$pool" != ultra ]] && proxy_agent_cap_exempt "$TYPE"; then return 1; fi
     live="$(proxy_agent_pool_live "$pool")" || live=unknown
     [[ "$live" =~ ^[0-9]+$ ]] || live=unknown
   fi
@@ -2427,6 +2511,16 @@ proxy_agent_primary_pool_guard() {
   local model id
   read -r model _ _ < <(resolve_model "$MODEL")
   id="$(proxy_agent_router_identity "$model")"
+  if proxy_agent_is_opus_id "$id"; then
+    if ! proxy_agent_opus_eligible; then
+      printf 'PROXY_AGENT_FAILED reason=opus_reserved model=%s type=%s (requires P0/P1 hd-builder and WORKSTREAM: lockout or save-path)\n' "$model" "$TYPE" >&2
+      return 2
+    fi
+    if ! proxy_agent_opus_room; then
+      printf 'proxy-agent: REFUSED primary %s (opus_cap)\n' "$model" >&2
+      return 77
+    fi
+  fi
   if proxy_agent_free_guard_refuses "$model"; then
     printf 'proxy-agent: REFUSED free-model guard primary %s identity=%s type=%s\n' "$model" "$id" "$TYPE" >&2
     return 75
@@ -2575,7 +2669,7 @@ proxy_agent_select() {
   fi
   # Exact sol on a conveyor role is that role's top rung, so auto-escalation still reports top_rung instead of rung_unknown.
   if [[ "$requested" == sol && "$max_rung" -gt 0 ]]; then SELECT_RUNG="$max_rung"; fi
-  local guard_rc=0 tried_id picked_reason
+  local guard_rc=0 tried_id picked_reason raw_id
   PA_CAPACITY_SEEN=0; PA_POOL_TRIED=""; PA_FALLTHROUGH_SKIP=""; PA_LAST_POOL=""
   # An explicit --model (tier still RAW here: anything but `auto`, so raw ids and the aliases luna/haiku/terra/sonnet/opus/sol/fable/astra alike) is a PIN (Rajiv D0AMF0XE6TS thread 1795921348.786679,
   # ts 1795921496.807969 "ok"; trigger: pools full, so `--model gpt-6.1-terra` ran three lanes on hy4-flash-free). At capacity or cooldown it queues, never falls through.
@@ -2586,6 +2680,14 @@ proxy_agent_select() {
       proxy_agent_pick_tier "$tier" || return 77
       MODEL="$PICK_MODEL"; picked_reason="$PICK_REASON"
       SELECT_REASON="${PA_FALLTHROUGH_SKIP:+pool_fallthrough:}$picked_reason"
+    else
+      read -r raw_id _ _ < <(resolve_model "$MODEL")
+      raw_id="$(proxy_agent_router_identity "$raw_id")"
+      if proxy_agent_is_opus_id "$raw_id" && proxy_agent_opus_eligible && ! proxy_agent_opus_room; then
+        # Specific exception to exact pins: overflow from Opus goes to Sonnet on the same account route.
+        MODEL="${raw_id/opus/sonnet}"
+        SELECT_REASON=opus_cap_sonnet
+      fi
     fi
     guard_rc=0
     proxy_agent_primary_pool_guard || guard_rc=$?
@@ -3524,8 +3626,9 @@ RESULT_CONTRACT
   # Per-issue handoff (Rajiv D0AMF0XE6TS thread 1795441948.588769, ts 1795443398.969229): append the issue's HANDOFF file plus the boot-restate/handoff contract to the brief at run time. proxy-handoff.py is fail-open (always rc 0).
   printf 'python3 -I %q inject --brief %q --type %q --name %q >> %q 2>> %q || true\n' "$HOME/.claude/scripts/proxy-handoff.py" "${PROXY_RESUME_ORIGINAL:-$PROMPT_FILE}" "$TYPE" "$NAME" "$JOB_DIR/prompt0.md" "$LOG"
   printf 'pa_claude_429=0; pa_retry=0\n'
-  printf 'TYPE=%q; ROLE_BRIEF=%q\n' "$TYPE" "$ROLE_BRIEF"
-  declare -f proxy_agent_cap_exempt
+  printf 'TYPE=%q; ROLE_BRIEF=%q; _PA_CLAUDE_ENV_CAP=%q\n' "$TYPE" "$ROLE_BRIEF" "$_PA_CLAUDE_ENV_CAP"
+  declare -f proxy_agent_cap_exempt proxy_agent_process_policy proxy_agent_claude_cap proxy_agent_is_opus_id proxy_agent_run_segment
+  PA_SEGMENT_ID="$(proxy_agent_router_identity "$MODEL_ID")"
   if proxy_agent_uses_claude_account "$MODEL_ID"; then
     PA_MODEL="$(proxy_agent_router_identity "$MODEL_ID")"
     printf 'pa_claude_429=1; PA_LOG=%q; PA_OUT=%q; PA_JSONL=%q; PA_JOB=%q; PA_MODEL=%q; PA_ALIAS=%q\n' \
@@ -3546,7 +3649,8 @@ RESULT_CONTRACT
   if [[ "$PA_DSD_ADMITTED" == 1 ]]; then  # decided here, not in run.sh: MODEL_ID and the helper functions are only defined in run.sh AFTER its first claude command
     printf 'python3 -I %q started --name %q >/dev/null 2>>%q || { printf "PROXY_AGENT_CAPACITY_STOP rc=75 reason=deepseek_direct_gate_started\\n" >&2; rc=75; exit 75; }\n' "$DSD_GATE" "$PA_DSD_NAME" "$LOG"
   fi
-  printf '%q ' "$CLAUDE_BIN" "${ARGS[@]}"
+  printf 'proxy_agent_run_segment %q %q ' "$PA_SEGMENT_ID" "$CLAUDE_BIN"
+  printf '%q ' "${ARGS[@]}"
   if [[ -n "${PA_DSD_BUDGET:-}" ]]; then printf -- '--max-budget-usd %q ' "$PA_DSD_BUDGET"; fi
   printf '< %q 2>> %q | python3 -I -u %q %q %q\n' "$JOB_DIR/prompt0.md" "$LOG" "$HOME/.claude/scripts/proxy-agent-stream.py" "$OUT" "$JSONL"
   printf 'statuses=("${PIPESTATUS[@]}"); pa_cli_rc=${statuses[0]}; rc=$pa_cli_rc; if [[ "$rc" == 0 ]]; then rc=${statuses[1]}; fi\n'
@@ -3622,7 +3726,8 @@ RESULT_CONTRACT
   printf '    if [[ "$pa_dsd_rc" != 0 || ! "$pa_dsd_budget" =~ ^[0-9]+([.][0-9]+)?$ ]]; then printf "[%%s] PROXY_AGENT_CONTINUE_REFUSED model=%%s rc=%%s reason=deepseek_direct_gate capacity-stop\\n" "$(date -u +%%FT%%TZ)" "$MODEL_ID" "$pa_dsd_rc" >> %q; printf "PROXY_AGENT_CAPACITY_STOP rc=75 model=%%s reason=deepseek_direct_gate\\n" "$MODEL_ID" >&2; rc=75; exit 75; fi\n' "$LOG"
   printf '  fi\n'
   printf '  if [[ "$pa_claude_429" == 1 ]]; then pa_log_start=$(wc -c < "$PA_LOG"); fi\n'
-  printf '  %q ' "$CLAUDE_BIN" "${ARGS[@]}"
+  printf '  proxy_agent_run_segment %q %q ' "$PA_SEGMENT_ID" "$CLAUDE_BIN"
+  printf '%q ' "${ARGS[@]}"
   printf ' ${pa_dsd_budget:+--max-budget-usd "$pa_dsd_budget"} --resume "$pa_sid" < %q 2>> %q | python3 -I -u %q %q %q\n' "$JOB_DIR/continue.md" "$LOG" "$HOME/.claude/scripts/proxy-agent-stream.py" "$OUT.c" "$JSONL.c"
   printf '  statuses=("${PIPESTATUS[@]}"); pa_cli_rc=${statuses[0]}; rc=$pa_cli_rc; if [[ "$rc" == 0 ]]; then rc=${statuses[1]}; fi\n'
   printf '  cat %q >> %q 2>/dev/null; cp %q %q 2>/dev/null\n' "$JSONL.c" "$JSONL" "$OUT.c" "$OUT"
