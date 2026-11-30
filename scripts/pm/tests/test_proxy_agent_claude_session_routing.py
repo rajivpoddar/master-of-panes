@@ -65,12 +65,13 @@ class SessionRouting(unittest.TestCase):
                                     env=env, text=True, capture_output=True, check=True)
             return result.stdout.strip().split("|"), result.stderr
 
-    def test_only_p0_p1_lockout_or_save_path_builders_get_opus(self):
-        for priority, stream in (("P0", "lockout"), ("P1", "save-path")):
+    def test_only_p0_p1_lockout_builders_get_opus(self):
+        for priority, stream in (("P0", "lockout"), ("P1", "lockout")):
             with self.subTest(priority=priority, stream=stream):
                 got, _ = self.select("hd-builder", f"PRIORITY: {priority}\nWORKSTREAM: {stream}\n")
                 self.assertEqual(got, ["0", "claude-opus-5-5", "claude-sonnet-5-5"])
-        for role, brief in (("hd-builder", "PRIORITY: P1\nUnrelated text about save-path."),
+        for role, brief in (("hd-builder", "PRIORITY: P1\nWORKSTREAM: save-path\n"),
+                            ("hd-builder", "PRIORITY: P1\nUnrelated text about save-path."),
                             ("hd-builder", "PRIORITY: P2\nWORKSTREAM: lockout\n"),
                             ("hd-planner", "PRIORITY: P0\nWORKSTREAM: lockout\n"),
                             ("hd-proof-qa", "PRIORITY: P1\nWORKSTREAM: save-path\n")):
@@ -81,7 +82,7 @@ class SessionRouting(unittest.TestCase):
 
     def test_two_live_opus_choose_sonnet_for_auto_and_an_opus_pin(self):
         for model in ("auto", "opus"):
-            got, _ = self.select("hd-builder", "PRIORITY: P1\nWORKSTREAM: save-path\n", model=model,
+            got, _ = self.select("hd-builder", "PRIORITY: P1\nWORKSTREAM: lockout\n", model=model,
                                  opus_live=2, claude_live=2)
             self.assertEqual(got[:2], ["0", "claude-sonnet-5-5"])
 

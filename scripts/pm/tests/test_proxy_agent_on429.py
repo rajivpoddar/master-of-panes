@@ -30,6 +30,11 @@ LAUNCHER = Path(__file__).resolve().parents[1] / "shared-assets/claude/scripts/p
         ("success_mentions_429", "claude-sonnet-5-5", 0, 1, 0, False),
         ("unrelated_failure", "claude-sonnet-5-5", 7, 1, 0, False),
         ("pool_saturated_at_spawn", "claude-sonnet-5-5", 75, 0, 0, False),
+        ("opus_last_slot", "claude-opus-5-5", 0, 1, 0, False),
+        ("opus_last_slot_team_full", "claude-opus-5-5", 75, 0, 0, False),
+        ("opus_provider_75", "claude-opus-5-5", 75, 1, 0, False),
+        ("visibility_stuck", "claude-sonnet-5-5", 0, 1, 0, False),
+        ("visibility_unreadable", "claude-sonnet-5-5", 0, 1, 0, False),
     ],
 )
 def test_terminal_quota_replay(tmp_path, case, model, rc, attempts, switches, cooldown):
@@ -41,10 +46,10 @@ def test_terminal_quota_replay(tmp_path, case, model, rc, attempts, switches, co
     (config / "client.env").write_text("CLIPROXY_API_KEY=fixture\n")
     (state / "proxy-caps.env").write_text("PROXY_AGENT_TOTAL_CAP=8\n")
     (state / "proxy-claude-account-pin").write_text("first@example.test\n")
-    role = "remote-qa-runner" if case == "single_shot_role" else "claude"
+    role = "hd-builder" if case.startswith("opus_") else "remote-qa-runner" if case == "single_shot_role" else "claude"
     (agents / f"{role}.md").write_text("Fixture agent.\n")
     brief, out = tmp_path / "brief.md", tmp_path / "lane.md"
-    brief.write_text("A byte-identical brief, including this line.\n")
+    brief.write_text("PRIORITY: P1\nWORKSTREAM: lockout\nA byte-identical brief.\n")
 
     def executable(path, body, interpreter=sys.executable):
         path.write_text(f"#!{interpreter}\n{body}\n")
@@ -64,24 +69,48 @@ if cmd == 'new-session':
     # against a private process table too; don't inherit the developer's live lanes
     # or add a bypass to production admission.
     ps = bin_dir / "fixture-process-table"
-    executable(ps, '''import os
-if os.environ['PROXY_AGENT_FIXTURE_CASE'] == 'pool_saturated_at_spawn':
+    executable(ps, '''import os, pathlib, sys
+case = os.environ['PROXY_AGENT_FIXTURE_CASE']
+seen = pathlib.Path(os.environ['TMPDIR']) / 'ps-seen'
+if case == 'visibility_unreadable':
+    if seen.exists():
+        sys.exit(1)
+    seen.touch()
+if case == 'pool_saturated_at_spawn':
     for pid in range(1, 5):
-        print(f'{pid} /fixture/claude -p --name other-{pid} --model claude-sonnet-5-5')''')
+        print(f'{pid} /fixture/claude -p --name other-{pid} --model claude-sonnet-5-5')
+if case in ('opus_last_slot', 'opus_last_slot_team_full'):
+    for pid in range(1, 3):
+        print(f'{pid} /fixture/claude -p --name other-{pid} --model claude-opus-5-5')
+    if case == 'opus_last_slot_team_full':
+        for pid in range(3, 5):
+            print(f'{pid} /fixture/claude -p --name other-{pid} --model claude-sonnet-5-5')''')
     source = LAUNCHER.read_text()
     ps_call = '["/bin/ps", "-axww", "-o", "pid=,command="]'
     assert source.count(ps_call) == 1
     launcher = tmp_path / LAUNCHER.name
     launcher.write_text(source.replace(ps_call, f'[{json.dumps(str(ps))}, "-axww", "-o", "pid=,command="]'))
-    executable(bin_dir / "claude", '''import json, os, pathlib, sys
+    patched = launcher.read_text()
+    start = patched.index("\nproxy_agent_process_policy() {") + 1
+    end = patched.index("\n}\n", start) + 2
+    gate = tmp_path / "second-gate.sh"
+    gate.write_text(patched[start:end] + '\nproxy_agent_process_policy spawn claude-sonnet-5-5 4 /usr/bin/touch "$TMPDIR/overbooked"\n')
+    executable(bin_dir / "claude", '''import json, os, pathlib, subprocess, sys, time
 root = pathlib.Path(os.environ['TMPDIR'])
 calls = root / 'calls'
 first = not calls.exists()
 with calls.open('a') as f:
     print(json.dumps([sys.argv[1:], sys.stdin.read()]), file=f)
 case = os.environ['PROXY_AGENT_FIXTURE_CASE']
+if case.startswith('visibility_'):
+    time.sleep(6.5)
+    second = subprocess.run(['/bin/bash', str(root / 'second-gate.sh')], capture_output=True, text=True)
+    (root / 'second-gate-result').write_text(str(second.returncode) + '\\n' + second.stderr)
 print(json.dumps(dict(type='system', subtype='init')))
-if case == 'success_mentions_429' or not first and case != 'second_429':
+if case == 'opus_provider_75':
+    print(json.dumps(dict(type='result', is_error=True, result='provider failure')))
+    sys.exit(75)
+if case in ('success_mentions_429', 'opus_last_slot', 'visibility_stuck', 'visibility_unreadable') or not first and case != 'second_429':
     print(json.dumps(dict(type='result', subtype='success', result='DONE: 429 fixture verified')))
     sys.exit(0)
 if case in ('changed_pin_failed_restart', 'already_verified'):
@@ -121,7 +150,7 @@ else:
 raw = sys.stdin.read()
 pathlib.Path(sys.argv[2]).write_text(raw)
 pathlib.Path(sys.argv[1]).write_text(json.loads(raw.splitlines()[-1])['result'] if raw else '')''')
-    executable(scripts / "proxy-agent-stop.sh", 'printf "%s\\n" "$2" >> "$TMPDIR/stops"', "/bin/bash")
+    executable(scripts / "proxy-agent-stop.sh", 'printf "%s\\n" "$2" >> "$TMPDIR/stops"; printf "%s\\n" "$PROXY_AGENT_STOP_MODEL" > "$TMPDIR/stop-model"', "/bin/bash")
     for helper in ("proxy-run-state", "proxy-assignment-notice"):
         (scripts / f"{helper}.py").write_text("raise SystemExit(0)\n")
 
@@ -143,8 +172,22 @@ pathlib.Path(sys.argv[1]).write_text(json.loads(raw.splitlines()[-1])['result'] 
     assert len(calls) == attempts
     if calls:
         assert calls == [calls[0]] * attempts  # byte-identical replay of every CLI arg and the actual stdin brief
+    if case == "opus_last_slot":
+        assert calls[0][0][calls[0][0].index("--model") + 1] == "claude-sonnet-5-5"
+        assert "PROXY_AGENT_OPUS_CAP_FALLBACK model=claude-sonnet-5-5" in log
+        assert "PROXY_AGENT_ACTUAL_MODEL model=claude-sonnet-5-5" in log
+        assert (tmp_path / "stop-model").read_text().strip() == "claude-sonnet-5-5"
+    if case == "opus_provider_75":
+        assert calls[0][0][calls[0][0].index("--model") + 1] == model
+        assert "PROXY_AGENT_OPUS_CAP_FALLBACK" not in log
+    if case.startswith("visibility_"):
+        assert "PROXY_AGENT_VISIBILITY_PENDING" in log
+        assert "75\n" in (tmp_path / "second-gate-result").read_text()
+        assert "reason=claude_visibility_pending" in (tmp_path / "second-gate-result").read_text()
+        assert not (tmp_path / "overbooked").exists()
+        assert not (state / "proxy-claude-spawn.lock").read_text().strip()
     if not attempts:
-        assert "PROXY_AGENT_CAPACITY_STOP rc=75 model=claude-sonnet-5-5 reason=claude_pool_cap" in log
+        assert f"PROXY_AGENT_CAPACITY_STOP rc=75 model={model} reason=claude_pool_cap" in log
     assert (tmp_path / "stops").read_text().splitlines() == [str(rc)]
     switch_log = tmp_path / "switches"
     assert (len(switch_log.read_text().splitlines()) if switch_log.exists() else 0) == switches

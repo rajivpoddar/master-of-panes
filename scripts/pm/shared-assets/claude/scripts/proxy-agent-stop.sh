@@ -84,7 +84,7 @@ if [[ -n "${PROXY_AGENT_RUN_TOKEN:-}" && -n "${PROXY_AGENT_RUN_NAME:-}" ]]; then
   elif [[ "$rc" != 0 ]]; then
     status=failed
   fi
-  python3 -I "$HOME/.claude/scripts/proxy-run-state.py" finish --name "$PROXY_AGENT_RUN_NAME" --token "$PROXY_AGENT_RUN_TOKEN" --rc "$rc" --reason "$status" --result "$display" \
+  python3 -I "$HOME/.claude/scripts/proxy-run-state.py" finish --name "$PROXY_AGENT_RUN_NAME" --token "$PROXY_AGENT_RUN_TOKEN" --model "${PROXY_AGENT_STOP_MODEL:-}" --rc "$rc" --reason "$status" --result "$display" \
     --result-status "$RESULT_STATUS" --result-json "$RESULT_JSON" --head "$RESULT_HEAD" \
     || printf 'PROXY_AGENT_WARN reason=run_state_finish_failed\n' >&2
 fi

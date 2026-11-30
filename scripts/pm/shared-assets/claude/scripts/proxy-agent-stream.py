@@ -38,7 +38,17 @@ def feed(label, text):
     secs = max(0, int(time.time() - START))
     run = f'+{secs // 3600}h{secs % 3600 // 60:02d}m' if secs >= 3600 else f'+{secs // 60}m{secs % 60:02d}s'
     # Proxy name + model on every line (Rajiv D0AMF0XE6TS ts 1794636833.872949).
-    line = f'{stamp} {run} {COMBINED_TAG} [{label}] ' + ' '.join(redact(str(text)).split())[:400]
+    tag = COMBINED_TAG
+    actual_file = os.environ.get('PA_ACTUAL_MODEL_FILE')
+    if actual_file:
+        try:
+            with open(actual_file, encoding='utf-8') as source:
+                actual = source.read().strip()
+            if actual:
+                tag = '%s %s' % (os.environ.get('PROXY_AGENT_NAME') or os.environ.get('PROXY_AGENT_RUN_NAME') or 'px-?', actual)
+        except OSError:
+            pass
+    line = f'{stamp} {run} {tag} [{label}] ' + ' '.join(redact(str(text)).split())[:400]
     print(line, flush=True)
     # Combined log for all proxies (Rajiv ts 1794635703.245649): the identical line.
     try:

@@ -2055,12 +2055,12 @@ proxy_agent_is_opus_id() {
   case "$1" in claude-opus-5-5|ultra/claude-opus-5-5) return 0;; *) return 1;; esac
 }
 
-# Rajiv ts 1796025210.007199: Opus is for P0/P1 implementation of lockout/save-path work.
-# Use explicit brief metadata, not mentions of "save" in prose. A resumed lane uses its original brief.
+# Rajiv ts 1796025210.007199 and PM clarification: Opus is for P0/P1 lockout implementation.
+# Use explicit brief metadata, not mentions in prose. A resumed lane uses its original brief.
 proxy_agent_opus_eligible() {
   local brief="${PROXY_RESUME_ORIGINAL:-${ROLE_BRIEF:-}}"
   [[ "$TYPE" == hd-builder && -r "$brief" ]] || return 1
-  grep -Eiq '^[[:space:]]*WORKSTREAM:[[:space:]]*(lockout|save-path)[[:space:]]*$' "$brief" || return 1
+  grep -Eiq '^[[:space:]]*WORKSTREAM:[[:space:]]*lockout[[:space:]]*$' "$brief" || return 1
   [[ -n "${PA_P0_REF:-}" ]] || grep -Eiq '^[[:space:]]*PRIORITY:[[:space:]]*P[01][[:space:]]*$' "$brief"
 }
 
@@ -2317,7 +2317,7 @@ proxy_agent_pool_live() {
 # until the process is visible or exits so two simultaneous starts cannot take the same slot.
 proxy_agent_process_policy() {
   python3 -I -c '
-import fcntl, re, subprocess, sys, time
+import fcntl, os, re, subprocess, sys, time
 from pathlib import Path
 
 pat = re.compile(r"^\s*(\d+)\s+(?:\S*/)?claude\s+-p\s+--name\s+\S+\s+--model\s+(\S+)")
@@ -2333,7 +2333,7 @@ def pool(model):
     return "ultra" if model.startswith("ultra/") else "deepseek_direct" if model.startswith("deepseek-direct/") else "claude" if model.startswith("claude-") else "codex" if model.startswith("gpt-") else "grok" if model.startswith("grok") else "spark" if model in ("ornith-1.5-35b-a3b", "qwen3.8-flash-next", "inkling-2-mini", "pi/inkling-2-mini") else "hy4" if model == "hy4-flash-free" else "opencode" if model in ("deepseek-v4.1-flash", "glm-5.3", "muse-spark-1.3-contributor") else "sarvam" if model in ("sarvam-glm-5.3", "sarvam-deepseek-v4.1-flash", "sarvam-105b", "sarvam-gemma4", "sarvam-kimi-k3") else ""
 
 def spawn(model, cap, command):
-    with (Path.home() / ".claude/state/proxy-claude-spawn.lock").open("a") as lock:
+    with (Path.home() / ".claude/state/proxy-claude-spawn.lock").open("a+") as lock:
         until = time.monotonic() + 5
         while True:
             try:
@@ -2343,20 +2343,73 @@ def spawn(model, cap, command):
                 if time.monotonic() >= until:
                     return 75, "claude_spawn_busy"
                 time.sleep(0.05)
-        live = processes().values()
+        lock.seek(0)
+        if lock.read().strip():
+            return 75, "claude_visibility_pending"
+        live = list(processes().values())
         if pool(model) == "claude" and sum(pool(m) == "claude" for m in live) >= int(cap):
             return 75, "claude_pool_cap"
         if model in opus and sum(m in opus for m in live) >= 2:
-            return 75, "opus_cap"
-        child = subprocess.Popen(command)
-        while child.poll() is None:
+            if sum(pool(m) == "claude" for m in live) >= int(cap):
+                return 75, "claude_pool_cap"
+            if os.environ.get("PA_ALLOW_OPUS_FALLBACK") != "1":
+                return 75, "opus_cap"
+            # This is the trusted, locked pre-spawn decision, not a provider rc.
+            replacement = model.replace("opus", "sonnet")
+            try:
+                index = command.index("--model") + 1
+                if command[index] != model:
+                    return 75, "claude_model_mismatch"
+                command[index] = replacement
+            except (ValueError, IndexError):
+                return 75, "claude_model_mismatch"
+            model = replacement
+            print(f"PROXY_AGENT_OPUS_CAP_FALLBACK model={model}", file=sys.stderr)
+        # A crash anywhere after reservation leaves a conservative, operator-visible
+        # fence. Only this owner clears it after visibility or confirmed child exit.
+        lock.seek(0)
+        lock.write(f"pending owner={os.getpid()} model={model}\n")
+        lock.flush()
+        try:
+            if os.environ.get("PA_ACTUAL_MODEL_FILE"):
+                Path(os.environ["PA_ACTUAL_MODEL_FILE"]).write_text(model + "\n")
+            child = subprocess.Popen(command)
+        except BaseException:
+            lock.seek(0); lock.truncate(); lock.flush()
+            raise
+        deadline = time.monotonic() + 5
+        visible = False
+        while child.poll() is None and time.monotonic() < deadline:
             try:
                 if child.pid in processes():
+                    visible = True
                     break
             except (OSError, subprocess.SubprocessError):
-                pass  # Keep the lock while we cannot observe this child.
+                pass
             time.sleep(0.05)
+        pending = not visible and child.poll() is None
+        if not pending:
+            lock.seek(0); lock.truncate(); lock.flush()
+        else:
+            print(f"PROXY_AGENT_VISIBILITY_PENDING pid={child.pid} model={model}", file=sys.stderr)
     rc = child.wait()
+    if pending:
+        # Never release an unobserved live child from accounting. If this owner is
+        # killed the fence intentionally remains until an operator reconciles it.
+        with (Path.home() / ".claude/state/proxy-claude-spawn.lock").open("r+") as lock:
+            until = time.monotonic() + 5
+            while True:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= until:
+                        print("PROXY_AGENT_VISIBILITY_FENCE_RETAINED reason=lock_busy", file=sys.stderr)
+                        return (128 - rc if rc < 0 else rc), None
+                    time.sleep(0.05)
+            lock.seek(0)
+            if lock.read().startswith(f"pending owner={os.getpid()} "):
+                lock.seek(0); lock.truncate(); lock.flush()
     return (128 - rc if rc < 0 else rc), None
 
 try:
@@ -2518,7 +2571,7 @@ proxy_agent_primary_pool_guard() {
   id="$(proxy_agent_router_identity "$model")"
   if proxy_agent_is_opus_id "$id"; then
     if ! proxy_agent_opus_eligible; then
-      printf 'PROXY_AGENT_FAILED reason=opus_reserved model=%s type=%s (requires P0/P1 hd-builder and WORKSTREAM: lockout or save-path)\n' "$model" "$TYPE" >&2
+      printf 'PROXY_AGENT_FAILED reason=opus_reserved model=%s type=%s (requires P0/P1 hd-builder and WORKSTREAM: lockout)\n' "$model" "$TYPE" >&2
       return 2
     fi
     if ! proxy_agent_opus_room; then
@@ -3508,16 +3561,17 @@ REVIEW_ROUND_TOKEN="$(proxy_agent_review_cap reserve)" || exit $?
   # cannot leave a dead pane if kill-window itself fails.
   printf 'OWN_WINDOW_ID="$(tmux display-message -p -t "$TMUX_PANE" "#{window_id}" 2>/dev/null || true)"\n'
   printf 'tmux set-option -w -t "$TMUX_PANE" remain-on-exit off || true\n'
-  printf 'complete() { rc=$?; trap - EXIT;\n'
+  printf 'PA_ACTUAL_MODEL=%q; export PA_ACTUAL_MODEL_FILE=%q\n' "$MODEL_ID" "$JOB_DIR/actual-model"
+  printf 'complete() { rc=$?; trap - EXIT; if [[ -s "$PA_ACTUAL_MODEL_FILE" ]]; then IFS= read -r PA_ACTUAL_MODEL < "$PA_ACTUAL_MODEL_FILE"; fi\n'
   # PROXY_STOP (stop script) must return before kill-window. Out/log/jsonl are
   # already on disk; this only closes the tmux window.
-  printf 'PROXY_AGENT_STOP_MODEL=%q PROXY_AGENT_STOP_LOG=%q PROXY_AGENT_STOP_JSONL=%q PROXY_AGENT_STOP_TYPE=%q PROXY_AGENT_STOP_BRIEF=%q bash %q %q "$rc" %q %q\n' "$MODEL_ID" "$LOG" "$JSONL" "$TYPE" "${PROXY_RESUME_ORIGINAL:-$PROMPT_FILE}" "$HOME/.claude/scripts/proxy-agent-stop.sh" "$NAME" "$OUT" "$DELIVERY"
+  printf 'PROXY_AGENT_STOP_MODEL="$PA_ACTUAL_MODEL" PROXY_AGENT_STOP_LOG=%q PROXY_AGENT_STOP_JSONL=%q PROXY_AGENT_STOP_TYPE=%q PROXY_AGENT_STOP_BRIEF=%q bash %q %q "$rc" %q %q\n' "$LOG" "$JSONL" "$TYPE" "${PROXY_RESUME_ORIGINAL:-$PROMPT_FILE}" "$HOME/.claude/scripts/proxy-agent-stop.sh" "$NAME" "$OUT" "$DELIVERY"
   # Issue-thread result line (Rajiv DM D0AMF0XE6TS ts 1794720957.200479). Runs synchronously but is
   # budget-bounded and fail-open (always exits 0); it must finish before kill-window, like the stop relay.
   case "$TYPE" in
     hd-planner|hd-builder|hd-proof-qa|hd-investigator)
-      printf 'PROXY_AGENT_NAME=%q python3 -I %q stop --type %q --brief %q --name %q --model %q --out %q --jsonl %q --rc "$rc" </dev/null >/dev/null 2>>%q || true\n' \
-        "$NAME" "$HOME/.claude/scripts/proxy-agent-notify.py" "$TYPE" "$PROMPT_FILE" "$NAME" "$MODEL_ID" "$OUT" "$JSONL" "$LOG";;
+      printf 'PROXY_AGENT_NAME=%q python3 -I %q stop --type %q --brief %q --name %q --model "$PA_ACTUAL_MODEL" --out %q --jsonl %q --rc "$rc" </dev/null >/dev/null 2>>%q || true\n' \
+        "$NAME" "$HOME/.claude/scripts/proxy-agent-notify.py" "$TYPE" "$PROMPT_FILE" "$NAME" "$OUT" "$JSONL" "$LOG";;
   esac
   printf 'printf "%%s\\n" "$rc" > %q\n' "$JOB_DIR/rc"
   printf 'printf "PROXY_AGENT_DONE rc=%%s\\n" "$rc"\n'
@@ -3634,6 +3688,9 @@ RESULT_CONTRACT
   printf 'TYPE=%q; ROLE_BRIEF=%q; _PA_CLAUDE_ENV_CAP=%q\n' "$TYPE" "$ROLE_BRIEF" "$_PA_CLAUDE_ENV_CAP"
   declare -f proxy_agent_cap_exempt proxy_agent_process_policy proxy_agent_claude_cap proxy_agent_is_opus_id proxy_agent_run_segment
   PA_SEGMENT_ID="$(proxy_agent_router_identity "$MODEL_ID")"
+  printf 'PA_SEGMENT_ID=%q; PA_ARGS=(' "$PA_SEGMENT_ID"
+  printf '%q ' "${ARGS[@]}"
+  printf ')\n'
   if proxy_agent_uses_claude_account "$MODEL_ID"; then
     PA_MODEL="$(proxy_agent_router_identity "$MODEL_ID")"
     printf 'pa_claude_429=1; PA_LOG=%q; PA_OUT=%q; PA_JSONL=%q; PA_JOB=%q; PA_MODEL=%q; PA_ALIAS=%q\n' \
@@ -3654,11 +3711,11 @@ RESULT_CONTRACT
   if [[ "$PA_DSD_ADMITTED" == 1 ]]; then  # decided here, not in run.sh: MODEL_ID and the helper functions are only defined in run.sh AFTER its first claude command
     printf 'python3 -I %q started --name %q >/dev/null 2>>%q || { printf "PROXY_AGENT_CAPACITY_STOP rc=75 reason=deepseek_direct_gate_started\\n" >&2; rc=75; exit 75; }\n' "$DSD_GATE" "$PA_DSD_NAME" "$LOG"
   fi
-  printf 'proxy_agent_run_segment %q %q ' "$PA_SEGMENT_ID" "$CLAUDE_BIN"
-  printf '%q ' "${ARGS[@]}"
+  printf 'PA_ALLOW_OPUS_FALLBACK=$((1-pa_retry)) proxy_agent_run_segment "$PA_SEGMENT_ID" %q "${PA_ARGS[@]}" ' "$CLAUDE_BIN"
   if [[ -n "${PA_DSD_BUDGET:-}" ]]; then printf -- '--max-budget-usd %q ' "$PA_DSD_BUDGET"; fi
   printf '< %q 2>> %q | python3 -I -u %q %q %q\n' "$JOB_DIR/prompt0.md" "$LOG" "$HOME/.claude/scripts/proxy-agent-stream.py" "$OUT" "$JSONL"
   printf 'statuses=("${PIPESTATUS[@]}"); pa_cli_rc=${statuses[0]}; rc=$pa_cli_rc; if [[ "$rc" == 0 ]]; then rc=${statuses[1]}; fi\n'
+  printf 'if [[ -s "$PA_ACTUAL_MODEL_FILE" ]]; then IFS= read -r PA_ACTUAL_MODEL < "$PA_ACTUAL_MODEL_FILE"; if [[ "$PA_ACTUAL_MODEL" != "$PA_SEGMENT_ID" ]]; then printf "PROXY_AGENT_ACTUAL_MODEL model=%%s\\n" "$PA_ACTUAL_MODEL" >> %q; PA_SEGMENT_ID="$PA_ACTUAL_MODEL"; PA_MODEL="$PA_ACTUAL_MODEL"; PA_ALIAS=sonnet; export PROXY_AGENT_NOTICE_MODEL="$PA_ACTUAL_MODEL"; for ((pa_i=0; pa_i<${#PA_ARGS[@]}-1; pa_i++)); do if [[ "${PA_ARGS[pa_i]}" == --model ]]; then PA_ARGS[pa_i+1]="$PA_ACTUAL_MODEL"; break; fi; done; fi; fi\n' "$LOG"
   # Production-touching / safety-stop agent types NEVER auto-continue (side-agent flag
   # 2026-11-12): a deliberate abort must not be retried. Single-shot by type.
   case "$TYPE" in
@@ -3676,7 +3733,7 @@ RESULT_CONTRACT
   # with no override the current file is read the same way (first valid value, else 2), not the last file value
   # (PM decision ts 1795012176.225749). A refused continuation exits 75 (capacity-stop), not the prior turn's rc.
   # Role exemption is unchanged: this check runs only for an OpenCode identity, and pool_blocked still skips the exemption for that pool only.
-  printf 'MODEL_ID=%q\n' "$MODEL_ID"
+  printf 'MODEL_ID="$PA_SEGMENT_ID"\n'
   declare -f proxy_agent_router_identity
   declare -f proxy_agent_is_opencode_id
   declare -f proxy_agent_pool_live
@@ -3731,8 +3788,7 @@ RESULT_CONTRACT
   printf '    if [[ "$pa_dsd_rc" != 0 || ! "$pa_dsd_budget" =~ ^[0-9]+([.][0-9]+)?$ ]]; then printf "[%%s] PROXY_AGENT_CONTINUE_REFUSED model=%%s rc=%%s reason=deepseek_direct_gate capacity-stop\\n" "$(date -u +%%FT%%TZ)" "$MODEL_ID" "$pa_dsd_rc" >> %q; printf "PROXY_AGENT_CAPACITY_STOP rc=75 model=%%s reason=deepseek_direct_gate\\n" "$MODEL_ID" >&2; rc=75; exit 75; fi\n' "$LOG"
   printf '  fi\n'
   printf '  if [[ "$pa_claude_429" == 1 ]]; then pa_log_start=$(wc -c < "$PA_LOG"); fi\n'
-  printf '  proxy_agent_run_segment %q %q ' "$PA_SEGMENT_ID" "$CLAUDE_BIN"
-  printf '%q ' "${ARGS[@]}"
+  printf '  PA_ALLOW_OPUS_FALLBACK=0 proxy_agent_run_segment "$PA_SEGMENT_ID" %q "${PA_ARGS[@]}" ' "$CLAUDE_BIN"
   printf ' ${pa_dsd_budget:+--max-budget-usd "$pa_dsd_budget"} --resume "$pa_sid" < %q 2>> %q | python3 -I -u %q %q %q\n' "$JOB_DIR/continue.md" "$LOG" "$HOME/.claude/scripts/proxy-agent-stream.py" "$OUT.c" "$JSONL.c"
   printf '  statuses=("${PIPESTATUS[@]}"); pa_cli_rc=${statuses[0]}; rc=$pa_cli_rc; if [[ "$rc" == 0 ]]; then rc=${statuses[1]}; fi\n'
   printf '  cat %q >> %q 2>/dev/null; cp %q %q 2>/dev/null\n' "$JSONL.c" "$JSONL" "$OUT.c" "$OUT"

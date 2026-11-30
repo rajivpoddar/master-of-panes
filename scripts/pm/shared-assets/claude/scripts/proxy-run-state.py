@@ -428,6 +428,14 @@ def main():
             if not owned or data.get('token') != a.token or data.get('finished_at'):
                 return
             data.update(state='running', running_at=now_iso(), pid=pid)
+            actual_file = os.environ.get('PA_ACTUAL_MODEL_FILE')
+            if actual_file:
+                try:
+                    actual = Path(actual_file).read_text().strip()
+                    if actual:
+                        data['model'] = actual
+                except OSError:
+                    pass
             atomic(base / 'manifest.json', json.dumps(data) + '\n')
             upsert(a.name, data, data.get('suppress_until') or in_minutes(LEASE_TTL_MIN))
             try:
@@ -554,6 +562,7 @@ def main():
             refused = a.rc in ('74', '75') and not terminal
             state = 'refused' if refused else ('done' if terminal else 'failed')
             data.update(rc=a.rc, reason=a.reason, result=a.result, finished_at=now, state=state)
+            if a.model: data['model'] = a.model
             if a.result_status: data['result_status'] = a.result_status
             if a.head: data['head'] = a.head
             if a.result_json:
