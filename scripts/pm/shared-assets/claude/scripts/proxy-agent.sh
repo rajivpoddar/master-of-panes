@@ -3118,6 +3118,12 @@ except Exception:
     pass
 keep.append({"matcher": "Bash", "hooks": [{"type": "command",
              "command": "bash /Users/rajiv/.claude/hooks/block-force-push-rebase.sh"}]})
+# Deletion guard (Rajiv 2026-11-30, same class as the PM pane's guard): every lane (fenced or not) may only delete
+# under /tmp (or via the allowlisted trash helper). Without this, unfenced lanes had NO delete protection and fenced
+# lanes relied on the PreToolUse hook failing to see Python/Node deletes. The wrapper exits 0 when the script is
+# missing (a hook exit 2 would block every Bash call).
+keep.append({"matcher": "Bash", "hooks": [{"type": "command",
+             "command": "bash /Users/rajiv/.claude/hooks/pretooluse-reason-wrapper.sh /Users/rajiv/.claude/hooks/block-rm-rf-with-clean-next-hint.py"}]})
 # MoP bulk-read guard (Rajiv D0AMF0XE6TS ts 1795287629.063499; PM 22 Nov 00:54 IST: proxy lanes must load it). It redirects a >400-line Read or lone
 # cat/head/tail without offset/limit to bulk-read, for routine lanes only: the hook exempts judgment/P0 lanes (BULK_READ_EXEMPT, PROXY_AGENT_TYPE) and
 # fails open. The wrapper exits 0 when the script is missing (a hook exit 2 would block every Read and Bash).
@@ -3150,7 +3156,7 @@ if os.environ.get("HELPER_READONLY") == "1":
 # ("ok", ts 1795011133.027879): agents must not delete directories with Python shutil.
 # bypassPermissions (--dangerously-skip-permissions) leaves the sandbox off unless
 # allowUnsandboxedCommands is false. No repo root, no $HOME and no .git entry is writable;
-# only the paths below are. Network is limited to the package and GitHub hosts below.
+# only the paths below are. Network is unrestricted (see below).
 # enableWeakerNetworkIsolation lets Go/Security-framework clients (gh) reach trustd for
 # TLS verification (the 2026-11-18 x509 OSStatus -26276 failure). GH_TOKEN is exported by
 # the runner outside the sandbox (see run.sh generation), never logged.
@@ -3214,14 +3220,12 @@ excluded_commands = [
     # Rajiv D0AMF0XE6TS ts 1795017876.764629: exempt ssh; ssh back to this Mac is denied by the permission rules below.
     "ssh *",
 ]
-allowed_domains = [
-    "registry.npmjs.org",
-    "registry.yarnpkg.com",
-    "objects.githubusercontent.com",
-    "github.com",
-    "api.github.com",
-    "codeload.github.com",
-]
+# Network is intentionally NOT restricted (Rajiv 2026-11-30, steer 1): the sandbox is only for preventing runaway
+# deletes. The installed Claude Code (2.1.332) applies no network filtering when the sandbox.network key is absent
+# (needsNetworkRestriction = false), which keeps the write fence intact while leaving the network open. The earlier
+# 6-host allowlist was dropped because it is the failure mode behind the 2026-11-30 fenced-lane GitHub failures
+# ("Proxy CONNECT aborted" / "127.0.0.1:<port> refused"): a strict allowlist with no TTY prompt denies every host
+# outside the list, and the list never matched what the lane actually needed. Not adding more hosts.
 # Ops-repair lanes must write MoP/autoscaler repos, ~/.claude/scripts and restart launchd (sandbox9 BLOCKED
 # 2026-11-18 21:03 IST: "Sandbox denies MoP repository metadata writes and launchd access"). They run
 # unsandboxed; deletion/cleanup briefs never go to these types (launch-agent rule, Rajiv ts 1795011960.567969).
@@ -3236,7 +3240,7 @@ _ops_lane = (os.environ.get("PROXY_AGENT_TYPE_FOR_SANDBOX", "") in ("mop-main-re
 # rework leaves that default untouched. Compound commands ("cd x && git worktree add ...") don't match the exclusion
 # patterns, so the always-on fence broke ordinary lanes (mm14039b) and the 21:06 heartbeat. Cleanup/deletion lanes MUST
 # launch with PROXY_AGENT_SANDBOX=1 (launch-agent rule).
-_fence_on = (os.environ.get("PROXY_AGENT_SANDBOX", "0") == "1") and not _ops_lane  # opt-in ONLY: cleanup/deletion lanes (launch-agent rule) keep the write fence, because the PreToolUse trash hook reads shell text and cannot see Python/Node deletes. Rajiv C0ALZJHGE49 thread 1795864215.406099 ts 1795871219.881369 picked option 1: the OS sandbox is OFF for all lanes, because Claude Code cannot open the network under the write fence. Delete protection = permissions.deny + the PreToolUse trash hook. Was: (PROXY_AGENT_SANDBOX != "0") and not _ops_lane
+_fence_on = (os.environ.get("PROXY_AGENT_SANDBOX", "0") == "1") and not _ops_lane  # opt-in ONLY: cleanup/deletion lanes (launch-agent rule) keep the write fence. 2026-11-30: the fence no longer restricts the network (network key omitted), so the write fence is filesystem-only and git/clone/push work under it. Was: opt-in with a 6-host network allowlist that broke GitHub access.
 json.dump({"hooks": {"PreToolUse": keep},
            "permissions": {"deny": deny},
            "sandbox": {
@@ -3246,7 +3250,6 @@ json.dump({"hooks": {"PreToolUse": keep},
                "allowUnsandboxedCommands": False,
                "enableWeakerNetworkIsolation": True,
                "excludedCommands": excluded_commands,
-               "network": {"allowedDomains": allowed_domains},
                "filesystem": {
                    "allowWrite": allow_write,
                    "denyWrite": [],
