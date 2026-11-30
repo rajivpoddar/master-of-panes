@@ -3118,7 +3118,12 @@ fi
 read -r MODEL_ID WINDOW MAX_OUT < <(resolve_model "$MODEL")
 # Rajiv: only Inkling slots are supposed to be fenced (both launch routes).
 FENCE_ON=0
-if [[ "$MODEL_ID" == pi/inkling-2-mini || "$MODEL_ID" == inkling-2-mini ]]; then FENCE_ON=1; fi
+# Rajiv C0ALZJHGE49 thread 1795941578.477919, ts 1796057406.193279 ("start queued up work with claude code on inkling unfenced") and
+# ts 1796058028.396399 ("unfenced is also broken. it still fails on github."): Inkling lanes run UNFENCED by default; set
+# PROXY_AGENT_INKLING_FENCE=1 to opt back in. Deployed-copy edit first (S19); MoP source sync to follow.
+# CTO REVISE (thread 1796046299.209449, ts 1796059095.126149): Pi keeps its write fence (the shim requires it); only native CC-on-Inkling is unfenced by default.
+if [[ "$MODEL_ID" == pi/inkling-2-mini ]]; then FENCE_ON=1; fi
+if [[ "$MODEL_ID" == inkling-2-mini && "${PROXY_AGENT_INKLING_FENCE:-0}" == 1 ]]; then FENCE_ON=1; fi
 # Direct DeepSeek emergency gate, on the CANONICAL router identity and BEFORE the dry-run return (CTO REVISE of fbdfbdc, C0ALZJHGE49
 # thread 1795038046.056679, ts 1795038184.764339). The earlier gate matched the raw $MODEL after the dry-run exit, so a supported suffix
 # (`deepseek-flash-4.1(high)`, `[1m]`), other case or padding skipped it while CLIProxyAPI still routed to the same direct, balance-metered
@@ -3623,7 +3628,7 @@ if [[ "$MODEL_ID" == pi/inkling-2-mini ]]; then
   fi
 fi
 CLAUDE_CMD=("$CLAUDE_BIN")
-if [[ "$MODEL_ID" == inkling-2-mini ]]; then
+if [[ "$MODEL_ID" == inkling-2-mini && "$FENCE_ON" == 1 ]]; then
   if [[ -z "$WRITE_FENCE_PROFILE" || ! -x /usr/bin/sandbox-exec ]]; then
     printf 'PROXY_AGENT_FAILED reason=native_inkling_write_fence_unavailable\n' >&2
     exit 2
