@@ -338,6 +338,17 @@ o = label_exact(dict(clean, attempts={}), 'NO_DISPATCH', 0)
 check('exact: zero live calls stays lane-ok-onmiss-replay-only (an empty publication plan is not capture proof)', o.startswith('lane-ok-onmiss-replay-only|ON_MISS_REPLAY_ONLY|0'), o)
 o = label(clean, report=False)
 check('missing controller report fails closed', o.startswith('lane-fail|ON_MISS_UNVERIFIED|1|QA_ONMISS_REPORT_MISSING'), o)
+# 2026-11-30: rtb up failed (RTB_POOL_BUSY) -> no box, no spec, no ledger. Typed as such, never as a lost report next to legs=GREEN.
+def label_nobox():
+    d = Path(tempfile.mkdtemp())
+    return subprocess.run(['bash', '-c', 'qa_no_box=1\n' + fn + '\nonmiss_label "$1" 0; echo "$ONMISS_VERDICT|$ONMISS_LABEL|$ONMISS_RC|$ONMISS_REASON|$ONMISS_CAPTURES"', '_', str(d)],
+                          capture_output=True, text=True).stdout.strip()
+o = label_nobox()
+check('no box acquired (pool busy) is lane-fail QA_ONMISS_BOX_NOT_ACQUIRED, not REPORT_MISSING', o == 'lane-fail|ON_MISS_NOT_RUN|1|QA_ONMISS_BOX_NOT_ACQUIRED|unknown', o)
+check('cleanup sets qa_no_box only when no box was acquired, and records the up.log tail',
+      'qa_no_box=1' in SPEC_SH and 'if [ -z "$box" ]; then' in SPEC_SH and 'QA_BOX_NOT_ACQUIRED playwright_ran=no' in SPEC_SH)
+o = label(clean, report=False)
+check('a box that ran but wrote no ledger still fails closed REPORT_MISSING (qa_no_box unset)', o.startswith('lane-fail|ON_MISS_UNVERIFIED|1|QA_ONMISS_REPORT_MISSING'), o)
 o = label(dict(clean, canonical_fixture_keys=['fixtures/x'], fixtures_written=['fixtures/x']))
 check('S161: a report with guarded canonical publication is still ON_MISS_CAPTURED (the pre-S161 zero-canonical-write pin is retired)',
       o.startswith('ON_MISS_CAPTURED|ON_MISS_CAPTURED|0|'), o)

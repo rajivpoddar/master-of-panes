@@ -1334,7 +1334,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-qa-tooling",
-      "sha256": "85a8c0e4cc8749c4ac5e2f43c2b5dabca9ee4eb2e977ed8811d88c2014e4aadc",
+      "sha256": "f191b1b49973f2fd34a534aa8fd4ac6a14ed428f012f84acef78c9e5d271f522",
       "source_path": "claude/scripts/remote-qa-spec-onmiss-stub.test.py"
     },
     {
@@ -1343,7 +1343,7 @@
       "dependency_status": "closed",
       "mode": 493,
       "ownership_class": "shared-claude-qa-tooling",
-      "sha256": "deb45712df97889ab681cb2e5b1d7638be502275f6233fc1dc0510b9b138780f",
+      "sha256": "87ebebdffb0c125ab18e41eb105636d0e7042c68da419dca2097a0acb16188bb",
       "source_path": "claude/scripts/remote-qa-spec.sh"
     },
     {

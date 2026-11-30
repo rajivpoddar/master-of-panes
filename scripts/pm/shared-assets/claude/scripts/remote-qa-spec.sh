@@ -616,6 +616,9 @@ onmiss_label() {
   ONMISS_JOIN=$(sed -n 's/^QA_ONMISS_JOIN_RESULT status=\([A-Z_]*\).*/\1/p' "$out/llm-join.txt" 2>/dev/null | head -1)
   ONMISS_MATCH=$(python3 -I -c 'import json,sys; print(int((json.load(open(sys.argv[1])).get("exact") or {}).get("readback_match", 0)))' "$out/out/llm-ledger.json" 2>/dev/null || echo 0)
   if [ -n "$ONMISS_REASON" ]; then ONMISS_LABEL=ON_MISS_TERMINAL; ONMISS_RC=1
+  # No box was ever acquired (rtb up failed, e.g. RTB_POOL_BUSY): no spec or proxy ran, so there is no ledger to read. Say that, not
+  # "report missing" next to a legs=GREEN plan line (2026-11-30: 6 runs on #15026/#15085/#15194 read as a passing spec with a lost report).
+  elif [ "$ONMISS_CAPTURES" = unknown ] && [ "${qa_no_box:-}" = 1 ]; then ONMISS_LABEL=ON_MISS_NOT_RUN; ONMISS_REASON=QA_ONMISS_BOX_NOT_ACQUIRED; ONMISS_RC=1
   elif [ "$ONMISS_CAPTURES" = unknown ]; then ONMISS_LABEL=ON_MISS_UNVERIFIED; ONMISS_REASON=QA_ONMISS_REPORT_MISSING; ONMISS_RC=1
   elif [ "$ONMISS_CAPTURES" -gt 0 ]; then ONMISS_LABEL=ON_MISS_CAPTURED
   else ONMISS_LABEL=ON_MISS_REPLAY_ONLY; fi
@@ -814,6 +817,11 @@ cleanup() {
   local verdict reason=''
   verdict=$([ "$rc" = 0 ] && echo lane-ok || echo lane-fail)
   if [ -n "$llm_onmiss" ]; then
+    qa_no_box=''
+    if [ -z "$box" ]; then
+      qa_no_box=1
+      echo "QA_BOX_NOT_ACQUIRED playwright_ran=no detail=$(tail -n 1 "$out/up.log" 2>/dev/null | cut -c1-200)" | tee -a "$out/lane.txt" >&2
+    fi
     onmiss_label "$out" "$rc"; rc=$ONMISS_RC; verdict=$ONMISS_VERDICT; reason=$ONMISS_REASON
     echo "LLM_MODE=$(llm_label) label=$ONMISS_LABEL live_captures=$ONMISS_CAPTURES charged_upper_bound_usd=$ONMISS_BOUND${exact_manifest:+ exact_manifest_sha256=$exact_digest readback_match=$ONMISS_MATCH join=$ONMISS_JOIN}${reason:+ reason=$reason} payloads=staged+canonical-put-if-absent canonical_writes=$ONMISS_PUBLISHED" | tee -a "$out/lane.txt"
   fi
