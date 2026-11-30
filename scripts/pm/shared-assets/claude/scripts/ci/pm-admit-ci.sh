@@ -567,7 +567,7 @@ read_pr_head() {
 
 main_merge_probe() {
   local MAIN_REPO="$MERGE_PROBE_REPO"
-  local head="$1" mergeable="$2" main base pr_files main_files overlap count=0 rc=0 reason basis=none shared=- nearest=- hres hrc=0 hdec=no_overlap hn=0
+  local head="$1" mergeable="$2" main base pr_files main_files overlap count=0 rc=0 reason basis=none shared=- nearest=- hres hrc=0 hdec=no_overlap hn=0 hyd_fail=0
   git -C "$MAIN_REPO" fetch -q --no-tags origin +refs/heads/main:refs/remotes/origin/main "refs/pull/$PR/head" || return 1
   main=$(git -C "$MAIN_REPO" rev-parse --verify 'origin/main^{commit}') || return 1
   base=$(git -C "$MAIN_REPO" merge-base --all "$main" "$head") || return 1
@@ -589,7 +589,6 @@ main_merge_probe() {
     # resolves through trees and never reads or fetches the blob; a blob:none fetch already brought every tree), with NO per-object presence check,
     # (2) fetch them ALL in ONE batched `git fetch origin <oids>` under the HYDRATE_TIMEOUT deadline (fetch never lazy-recurses, and objects already
     # present are not re-sent). A fetch that fails or times out skips the helper: the decision is unknown (overlap_unverified, REFUSE), never "no overlap".
-    local hyd_fail=0
     if [ "$(git -C "$MAIN_REPO" config --get remote.origin.promisor 2>/dev/null || true)" = true ]; then
       local pf_oids="" pf_path pf_rev pf_oid
       while IFS= read -r pf_path; do
