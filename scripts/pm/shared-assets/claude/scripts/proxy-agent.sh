@@ -2327,7 +2327,7 @@ def processes():
     out = subprocess.check_output(["/bin/ps", "-axww", "-o", "pid=,command="],
                                   encoding="utf-8", errors="replace", timeout=5)
     matches = (pat.match(line) for line in out.splitlines())
-    return {int(m[1]): re.split(r"[(\[]", m[2].lower(), 1)[0] for m in matches if m}
+    return {int(m[1]): re.split(r"[(\[]", m[2].lower(), maxsplit=1)[0] for m in matches if m}
 
 def pool(model):
     return "ultra" if model.startswith("ultra/") else "deepseek_direct" if model.startswith("deepseek-direct/") else "claude" if model.startswith("claude-") else "codex" if model.startswith("gpt-") else "grok" if model.startswith("grok") else "spark" if model in ("ornith-1.5-35b-a3b", "qwen3.8-flash-next", "inkling-2-mini", "pi/inkling-2-mini") else "hy4" if model == "hy4-flash-free" else "opencode" if model in ("deepseek-v4.1-flash", "glm-5.3", "muse-spark-1.3-contributor") else "sarvam" if model in ("sarvam-glm-5.3", "sarvam-deepseek-v4.1-flash", "sarvam-105b", "sarvam-gemma4", "sarvam-kimi-k3") else ""
