@@ -1134,7 +1134,7 @@
       "dependency_status": "closed",
       "mode": 493,
       "ownership_class": "shared-claude-proxy-launcher",
-      "sha256": "f7091791715cccee3b6caa827baa27dd32201575f96ae626f3b67be40e98daa0",
+      "sha256": "5ef7d15767f41d466ceab83d613de0c74554e6ade6d27e7f97d7fd13278a37b1",
       "source_path": "claude/scripts/proxy-agent.sh"
     },
     {

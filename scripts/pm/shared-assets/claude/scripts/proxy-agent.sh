@@ -3292,20 +3292,7 @@ done
 
 # Split frontmatter: body -> system prompt; `tools:` -> --allowedTools (when present and not '*').
 BODY="$(awk 'BEGIN{fm=0} NR==1&&/^---$/{fm=1;next} fm==1&&/^---$/{fm=2;next} fm!=1{print}' "$AGENT_FILE")"
-TOOLS="$(awk '
-  NR==1 && /^---$/ { fm=1; next }
-  fm && /^---$/ { exit }
-  fm && /^tools:/ {
-    sub(/^tools:[[:space:]]*/, ""); sub(/(^|[[:space:]])#.*/, "")
-    if (length) { print; exit }
-    list=1; next
-  }
-  list && /^[[:space:]]*-[[:space:]]+/ {
-    sub(/^[[:space:]]*-[[:space:]]+/, ""); sub(/[[:space:]]+#.*/, ""); printf "%s ", $0; next
-  }
-  list && /^[[:space:]]*($|#)/ { next }
-  list { exit }
-' "$AGENT_FILE" | tr -d "[]\"'" )"
+TOOLS="$(awk 'NR==1&&/^---$/{fm=1;next} fm==1&&/^---$/{exit} fm==1&&/^tools:/{sub(/^tools:[ ]*/,"");print}' "$AGENT_FILE" | tr -d '[]"' )"
 
 # CLIProxyAPI env, scoped to this child process only. Never echo the key.
 # shellcheck disable=SC1091
@@ -3575,6 +3562,13 @@ fi
 case "$MODEL_ID" in
   claude-*|ultra/claude-*) ARGS+=(--effort "$PROXY_AGENT_EFFORT");;
 esac
+# Inkling lanes load NO MCP servers (27 Nov, proxy-tool-inkfix; Rajiv ts 1795767932.789039 approval). inkling-2-mini is an unrecognized model id, so
+# Claude Code cannot defer MCP tool schemas behind tool search and inlines every connected server's tools on the request after the server connects:
+# the sprinto MCP added 454 tools (~942 KB, ~300k tokens) on request 2, past the 262144 window (vLLM 400 "maximum context length", then Claude Code's
+# synthetic "Prompt is too long"). Inkling lanes are light work (cleanup, triage, read-only investigation) and never need MCP tools.
+if [[ "$MODEL_ID" == inkling-2-mini ]]; then
+  ARGS+=(--strict-mcp-config)
+fi
 # PM-only skills: PM-type proxies load them through a plugin (skills dir symlinked to heydonna-app/.claude/skills),
 # NOT through the project setting source, which would also load the PM project hooks (rule 50). Dev types get no plugin.
 PM_SKILLS_PLUGIN_DIR="/Users/rajiv/.claude/pm-skills-plugin"
@@ -3639,47 +3633,7 @@ CHANNEL="proxy-agent-$$-$STAMP"
 NAME="${PROXY_AGENT_NAME:-proxy-$TYPE-$STAMP}"
 CLAUDE_BIN="$(command -v claude)"
 # pi harness: Claude-CLI-shaped wrapper named `claude`, so liveness (pgrep "claude -p --name") and pool counting match unchanged.
-if [[ "$MODEL_ID" == pi/inkling-2-mini ]]; then
-  CLAUDE_BIN="$HOME/.claude/scripts/pi-lane/claude"
-else
-  # Default to no MCP on every Claude Code route, including native Inkling. Derive the
-  # exception from the selected agent's tools field, never from its prompt or all agents.
-  ARGS+=(--strict-mcp-config)
-  if [[ "$TOOLS" == *mcp__* ]]; then
-    # Only user-registered definitions may be explicitly loaded: passing a project's
-    # .mcp.json here would promote even unapproved repo-controlled server commands.
-    # Keep config values out of argv/logs and preserve helpers such as headersHelper.
-    python3 -I - "$TOOLS" "$HOME/.claude.json" "$JOB_DIR/mcp.json" <<'PY' || exit 2
-import json, os, re, sys
-
-tools, source, target = sys.argv[1:]
-names = set()
-for tool in re.split(r"[,\s]+", tools):
-    if tool.startswith("mcp__"):
-        server = tool[5:].split("__", 1)[0]
-        if re.fullmatch(r"[A-Za-z0-9_-]+", server):
-            names.add(server)
-if not names:
-    sys.exit(0)
-try:
-    with open(source, encoding="utf-8") as fh:
-        servers = json.load(fh).get("mcpServers", {})
-    if not isinstance(servers, dict):
-        raise ValueError
-    missing = sorted(name for name in names if not isinstance(servers.get(name), dict))
-    if missing:
-        sys.exit("PROXY_AGENT_FAILED reason=mcp_server_not_registered names=" + ",".join(missing))
-    os.umask(0o077)
-    with open(target, "x", encoding="utf-8") as fh:
-        json.dump({"mcpServers": {name: servers[name] for name in sorted(names)}}, fh)
-except (OSError, ValueError, AttributeError):
-    sys.exit("PROXY_AGENT_FAILED reason=mcp_config_unavailable")
-PY
-    if [[ -f "$JOB_DIR/mcp.json" ]]; then
-      ARGS+=(--mcp-config "$JOB_DIR/mcp.json")
-    fi
-  fi
-fi
+if [[ "$MODEL_ID" == pi/inkling-2-mini ]]; then CLAUDE_BIN="$HOME/.claude/scripts/pi-lane/claude"; fi
 [[ "$OUT" = /* ]] || OUT="$PWD/$OUT"
 [[ "$LOG" = /* ]] || LOG="$PWD/$LOG"
 REVIEW_ROUND_TOKEN="$(proxy_agent_review_cap reserve)" || exit $?
@@ -4001,9 +3955,8 @@ tmux wait-for "$CHANNEL"
 [[ -s "$JOB_DIR/rc" ]] || { echo "PROXY_AGENT_FAILED reason=missing_completion_rc" >&2; exit 125; }
 read -r RC < "$JOB_DIR/rc"
 [[ "$RC" =~ ^[0-9]+$ ]] || exit 125
-# Clear secret-bearing launch files after completion; retain result/rc for inspection.
+# Clear secret-bearing runner after completion; retain result/rc for inspection.
 : > "$JOB_DIR/run.sh"
-if [[ -f "$JOB_DIR/mcp.json" ]]; then : > "$JOB_DIR/mcp.json"; fi
 # Claude's final 429 is recorded inside the runner, where each attempt has its
 # own log boundary. Keep the legacy cooldown behavior for every other pool.
 if [[ "$RC" -ne 0 ]] && ! proxy_agent_uses_claude_account "$MODEL_ID"; then
