@@ -15,7 +15,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-review-agents",
-      "sha256": "55d9ae4f579f373ec04fc56eeddd4531a3730ed59862e1b3f353c44918364402",
+      "sha256": "2c6d877a1c3c337cde00daab755b712ba0a730abe5c0e308ee5e5f8f8850423b",
       "source_path": "claude/agents/codex-code-reviewer.md"
     },
     {
@@ -24,7 +24,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-review-agents",
-      "sha256": "766b5bf55670155026ec670b72bac3c61f090488f3e43a3ba40b60f75b5a1ac5",
+      "sha256": "5d0b522c9c99bc9d1ba000ffe068383ad1221cb4bb8daddc8dc22abdd6f828ca",
       "source_path": "claude/agents/codex-plan-reviewer.md"
     },
     {
@@ -51,7 +51,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-planning-agents",
-      "sha256": "376218ad2131c79222445beeca87083d6107098d4f8c9e359abf6ef13351411e",
+      "sha256": "e114aa03c60dd13519ff6751628b87e6fed098a0db82ee365acbb1c94e1e51e8",
       "source_path": "claude/agents/plan-agent.md"
     },
     {
@@ -384,7 +384,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-pm-review-agents",
-      "sha256": "d332c45f72ad3ca2270b64b93e05cee90eb90fe55eb7a303a7c4f167e4e49dc2",
+      "sha256": "1d4810685d017683c81ec73c35769e5c7b85a851df6f8299b8317c7f512454e4",
       "source_path": "claude/project-agents/pm-code-reviewer.md"
     },
     {
@@ -393,7 +393,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-pm-review-agents",
-      "sha256": "2505aa0d6c1eb3e806826fdfbbf67f7333079d7f91960e4876d7415cb5dbb7f9",
+      "sha256": "3694d2d8293c0dfe6ad856ad1972396b95a304e7e73a4e556c2841a194e668b0",
       "source_path": "claude/project-agents/pm-plan-reviewer.md"
     },
     {
