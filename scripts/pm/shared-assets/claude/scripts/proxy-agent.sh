@@ -3761,6 +3761,8 @@ PA_WATCH_BODY
     sandbox_note='SANDBOX: no OS write fence; network is open. Follow the deletion and checkout rules in your brief.'
   fi
   printf '{ cat %q; printf "\\n\\n---\\nNOTE: Project skills may not be discoverable through Skill in proxy sessions. If a skill is unavailable, read its SKILL.md directly from %%s and follow its instructions; do not repeatedly self-call an unknown skill.\\nPROXY RUN CONTRACT: end your turn ONLY when the task is finished or truly blocked, with a final line starting DONE:, BLOCKED: (exact external blocker) or HANDOFF:. Ending without a marker auto-resumes this session.\\nDo not send interim progress peer messages to PM; send ONE message only for a blocker that needs a PM decision, plus the final Stop.\\n%%s\\nTo check out a PR, fetch and check out its branch, never refs/pull/<n>/merge or head.\\n" %q %q; } > %q\n' "$PROMPT_FILE" "$SKILL_NOTE_DIRS" "$sandbox_note" "$JOB_DIR/prompt0.md"
+  wait_instruction="Waiting on a remote run or log: Claude Code blocks 'sleep N; <cmd>'. Use ONE blocking until-loop on a real condition, e.g. until grep -qE 'DONE|FAIL|rc=' <log>; do sleep 30; done (or run the command in the background and wait for it). Never retry a blocked command unchanged."
+  printf 'printf "\\n%%s\\n" %q >> %q\n' "$wait_instruction" "$JOB_DIR/prompt0.md"
   # Structured exit result contract (Rajiv D0AMF0XE6TS thread 1795436469.682079, ts 1795438159.967189): proxy-agent-notify.py result parses and
   # validates this block at exit; a missing or invalid one is recorded as UNSTRUCTURED. It sits BEFORE the final marker line, so the
   # DONE:/BLOCKED:/HANDOFF: terminal-marker contract (proxy-agent-result.py, auto-continue) is unchanged.

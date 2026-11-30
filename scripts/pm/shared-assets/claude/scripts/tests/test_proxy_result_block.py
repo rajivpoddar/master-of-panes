@@ -235,6 +235,13 @@ def test_old_run_scripts_without_the_new_env_still_stop_cleanly(world):
     assert done.returncode == 0 and 'RESULT DONE: old lane' in (home / 'messages').read_text()
 
 
+def test_the_launcher_adds_the_remote_wait_instruction_to_every_lane_preamble():
+    launcher = (SCRIPTS / 'proxy-agent.sh').read_text()
+    instruction = "Waiting on a remote run or log: Claude Code blocks 'sleep N; <cmd>'. Use ONE blocking until-loop on a real condition, e.g. until grep -qE 'DONE|FAIL|rc=' <log>; do sleep 30; done (or run the command in the background and wait for it). Never retry a blocked command unchanged."
+    assert f'wait_instruction="{instruction}"' in launcher
+    assert '"$wait_instruction" "$JOB_DIR/prompt0.md"' in launcher
+
+
 def test_the_launcher_adds_the_result_block_instruction_to_every_lane_preamble():
     launcher = (SCRIPTS / 'proxy-agent.sh').read_text()
     assert 'RESULT BLOCK (required): immediately BEFORE your final DONE:/BLOCKED:/HANDOFF: line' in launcher
