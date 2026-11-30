@@ -235,10 +235,12 @@ def test_old_run_scripts_without_the_new_env_still_stop_cleanly(world):
     assert done.returncode == 0 and 'RESULT DONE: old lane' in (home / 'messages').read_text()
 
 
-def test_the_launcher_adds_the_remote_wait_instruction_to_every_lane_preamble():
+def test_the_launcher_adds_the_bounded_remote_wait_instruction_to_every_lane_preamble():
+    # The wait itself is exercised in scripts/pm/tests/test_wait_terminal.py; the rendered preamble in test_proxy_lane_launch_states.py.
     launcher = (SCRIPTS / 'proxy-agent.sh').read_text()
-    instruction = "Waiting on a remote run or log: Claude Code blocks 'sleep N; <cmd>'. Use ONE blocking until-loop on a real condition, e.g. until grep -qE 'DONE|FAIL|rc=' <log>; do sleep 30; done (or run the command in the background and wait for it). Never retry a blocked command unchanged."
-    assert f'wait_instruction="{instruction}"' in launcher
+    assert 'wait-terminal.py "$RUN_ID" <log> --deadline <seconds>' in launcher and 'do NOT resubmit the run' in launcher
+    assert 'Never retry a blocked or refused command unchanged.' in launcher
+    assert 'until grep' not in launcher  # CTO REVISE ts 1796066624.241149: no unbounded until-loop / generic log predicate in the preamble
     assert '"$wait_instruction" "$JOB_DIR/prompt0.md"' in launcher
 
 

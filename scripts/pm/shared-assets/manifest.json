@@ -1152,7 +1152,7 @@
       "dependency_status": "closed",
       "mode": 493,
       "ownership_class": "shared-claude-proxy-launcher",
-      "sha256": "6a6b4a0911e6ae7fab70e2264830b25195c5bd68bcee8650493a80041cb27d96",
+      "sha256": "0759b9bcc89feab4110d1a5f0c532f5c7fef74dbd9b6968ca6fb702270762cd5",
       "source_path": "claude/scripts/proxy-agent.sh"
     },
     {
@@ -1514,7 +1514,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-proxy-launcher",
-      "sha256": "8497e522de9d5aeaecf7b90871c86e531bf79b2f2421c47ace62fabb7d592dfa",
+      "sha256": "841f2a458d0296f5f41b8a1f402f285d03fa6937c9fd3d8cdfd7fed1ae222685",
       "source_path": "claude/scripts/tests/test_proxy_lane_launch_states.py"
     },
     {
@@ -1550,7 +1550,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-proxy-launcher",
-      "sha256": "3ecbcf87f1cdf6d8bc3dde2c535eba4922192c5b62502eab026d58e5c3248f4a",
+      "sha256": "9dd8287e6ab27333fda940932487afa3b00d97f305ca98747ddc7610b9af4b48",
       "source_path": "claude/scripts/tests/test_proxy_result_block.py"
     },
     {
@@ -1570,6 +1570,15 @@
       "ownership_class": "shared-claude-issue-contract-ledger",
       "sha256": "3f503e12287ab82d81486f59f1f4acec9c01a6381e39998037c7271f300de4db",
       "source_path": "claude/scripts/validate-issue-contract-ledger.py"
+    },
+    {
+      "canonical_target": "/Users/rajiv/.claude/scripts/wait-terminal.py",
+      "dependencies": [],
+      "dependency_status": "closed",
+      "mode": 493,
+      "ownership_class": "shared-claude-proxy-launcher",
+      "sha256": "7535c525a65787b17421c20a5af94fbc05d1f206952099a696f3a6d914c1fc3c",
+      "source_path": "claude/scripts/wait-terminal.py"
     },
     {
       "canonical_target": "/Users/rajiv/.claude/skills/anthropic-529-overload-inline-fallback/SKILL.md",
@@ -2520,7 +2529,7 @@
         "path": "~/.codex/skills/codex-stdio-send-message/.git"
       }
     ],
-    "selected_count": 276,
+    "selected_count": 277,
     "source_roots": [
       "~/.claude/dev-slot-rules/22-slot-pushya.md",
       "~/.claude/dev-slot-rules/22-slot-revati.md",
