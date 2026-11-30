@@ -754,6 +754,67 @@ def body_excerpt(body: str, limit: int = BODY_EXCERPT_MAX) -> str:
     return re.sub(r"\s+", " ", body or "").strip()[:limit]
 
 
+CODEX_FINDINGS_MAX = 200
+CODEX_FINDING_TEXT_MAX = 8000
+
+
+def collect_codex_findings(pr: dict[str, Any]) -> list[dict[str, Any]]:
+    """Every item authored by the Codex connector bot, with text and permalink.
+
+    Sources: issue comments, review bodies and inline review comments
+    (`pr["inlineReviewComments"]`, REST pulls/N/comments). No keyword filter and
+    no mention limit: authorship is the only criterion.
+    """
+    pr_url = str(pr.get("url") or "")
+    found: list[dict[str, Any]] = []
+
+    def add(source: str, item: dict[str, Any], permalink: str) -> None:
+        author = item.get("author") if isinstance(item.get("author"), dict) else item.get("user")
+        login = author.get("login") if isinstance(author, dict) else None
+        if not is_codex_connector_login(login):
+            return
+        text = str(item.get("body") or "").strip()
+        if not text:
+            return
+        finding: dict[str, Any] = {
+            "source": source,
+            "author": login,
+            "permalink": permalink,
+            "text": text[:CODEX_FINDING_TEXT_MAX],
+            "created_at": item.get("created_at") or item.get("createdAt") or item.get("submittedAt"),
+        }
+        if len(text) > CODEX_FINDING_TEXT_MAX:
+            finding["text_truncated"] = True
+        for key in ("path", "line", "commit_id"):
+            if item.get(key) is not None:
+                finding[key] = item[key]
+        state = item.get("state")
+        if state:
+            finding["state"] = state
+        found.append(finding)
+
+    for item in pr.get("comments") or []:
+        add("comment", item, str(item.get("url") or item.get("html_url") or pr_url))
+    for item in pr.get("reviews") or []:
+        add("review", item, str(item.get("url") or item.get("html_url") or pr_url))
+    for item in pr.get("inlineReviewComments") or []:
+        add("inline", item, str(item.get("html_url") or item.get("url") or pr_url))
+    return found
+
+
+def fetch_inline_review_comments(pr_number: int) -> tuple[list[dict[str, Any]], str | None]:
+    """Inline (diff-anchored) review comments; `gh pr view` does not return them."""
+    try:
+        raw = sh(["gh", "api", "--paginate", "--slurp", f"repos/{REPO}/pulls/{pr_number}/comments?per_page=100"])
+        pages = json.loads(raw)
+    except Exception as exc:  # noqa: BLE001 - retro stays best-effort.
+        return [], f"inline review comments unavailable for PR #{pr_number}: {exc}"
+    items: list[dict[str, Any]] = []
+    for page in pages if isinstance(pages, list) else []:
+        items.extend(page if isinstance(page, list) else [page])
+    return [item for item in items if isinstance(item, dict)], None
+
+
 def safe_json(text: str) -> Any:
     cleaned = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", text)
     return json.loads(cleaned)
@@ -943,6 +1004,13 @@ def companion_review_summary(pr: dict[str, Any], issue: str | None) -> tuple[dic
             })
             seen_marker_paths.add(marker_path)
 
+    # Authored Codex findings are captured FIRST, from every GitHub surface
+    # (issue comments, review bodies and INLINE review comments), before the
+    # generic review-text filter and the 25-mention limit below. Inline comments
+    # are not in `gh pr view --json comments,reviews` at all, and the filter
+    # drops a bare finding that never says "Codex" or "code review".
+    codex_findings = collect_codex_findings(pr)
+
     github_mentions: list[dict[str, Any]] = []
     github_by_type: Counter[str] = Counter()
     for source_name, items in (("comment", pr.get("comments") or []), ("review", pr.get("reviews") or [])):
@@ -1027,6 +1095,8 @@ def companion_review_summary(pr: dict[str, Any], issue: str | None) -> tuple[dic
         "events": events[:25],
         "markers": markers[:25],
         "github_mentions": github_mentions[:25],
+        "codex_findings_count": len(codex_findings),
+        "codex_findings": codex_findings[:CODEX_FINDINGS_MAX],
     }, warnings
 
 
@@ -1347,6 +1417,11 @@ def main() -> int:
     ])
     if pr.get("state") != "MERGED":
         raise SystemExit(f"PR #{args.pr} is not merged; state={pr.get('state')}")
+
+    inline_comments, inline_warning = fetch_inline_review_comments(int(pr.get("number") or args.pr))
+    pr["inlineReviewComments"] = inline_comments
+    if inline_warning:
+        sys.stderr.write(inline_warning + "\n")
 
     issue = first_issue(pr, args.issue)
     blob = comment_blob(pr)

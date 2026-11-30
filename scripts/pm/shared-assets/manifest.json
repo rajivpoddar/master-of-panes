@@ -1098,7 +1098,7 @@
       "dependency_status": "closed",
       "mode": 493,
       "ownership_class": "shared-claude-pm-delivery-retro",
-      "sha256": "4cfe98b9ffe411840e46f1f76c497142538679bbf0e4f7fd1b3b3f19616e8a58",
+      "sha256": "a91ba31bd395bd9b9f58a012b94bd3ebb49ed0679c99f97e7eaaa9d5ee0859ee",
       "source_path": "claude/scripts/pr-delivery-retro.py"
     },
     {
