@@ -8,6 +8,9 @@ read-only), so the MAIN_MERGE_REASON line is the one PM sees:
   (b) shared file, hunks within 20 lines                    -> merge (basis=hunk)
   (c) shared top-level symbol, hunks far apart              -> merge (basis=symbol)
   (d) GitHub reports a conflict                             -> merge (basis=conflict)
+Test-file ownership (CTO C0ALZJHGE49 thread 1796004681.388549, ts 1796005163.898179, #15390): changed lines resolve to their innermost
+describe/it/test from committed source. Different it in one describe -> skip; same it -> merge; describe header/own lines on both
+sides -> merge; unparseable file -> OWNERSHIP_UNKNOWN refusal.
 Run: python3 -I ~/.claude/scripts/ci/tests/test_pm_admit_hunk_overlap.py
 """
 import os
@@ -38,6 +41,25 @@ def template_lines():
     return ['export function editorConfig() {', '  const version = 1;', '  const help = `'] + [
         'Line of help copy %d' % i for i in range(1, 40)
     ] + ['`;', '  // Display copy to the editor.', '  return { version, help };', '}']
+
+
+def spec_file(its, describe='describe', header="describe('Alpha', () => {"):
+    """A vitest file: an import, a blank line, then one describe holding the given (title, body_lines) `it` blocks separated by blank lines.
+
+    Returns (lines, where) with where['header'], where['close'] and where[title] = line number of the FIRST body line of that it.
+    """
+    out = ["import { describe, it } from 'vitest';", '', header]
+    where = {'header': len(out)}
+    for n, (title, body) in enumerate(its):
+        if n:
+            out.append('')
+        out.append("  it('%s', () => {" % title)
+        where[title] = len(out) + 1
+        out += ['    expect(%d).toBe(%d);' % (i, i) for i in range(body)]
+        out.append('  });')
+    out.append('});')
+    where['close'] = len(out)
+    return out, where
 
 
 def edit(lines, lineno, text):
@@ -95,7 +117,7 @@ class Fixture:
         bin_dir = os.path.join(self.root, 'bin')
         os.makedirs(bin_dir)
         stubs = {
-            'git': ('#!/bin/bash\nif [ "$1" = -C ] && [ "$2" = /Users/rajiv/Downloads/projects/heydonna-app ]; '\n'
+            'git': ('#!/bin/bash\nif [ "$1" = -C ] && [ "$2" = /Users/rajiv/Downloads/projects/heydonna-app ]; '
                     'then shift 2; set -- -C "$CHECKOUT" "$@"; fi\nexec "$REAL_GIT" "$@"\n'),
             'sleep': '#!/bin/sh\nexit 0\n',
             'gh': ('#!/bin/bash\nprintf "%s\\n" "$*" >> "$CALLS"\n'
@@ -194,6 +216,58 @@ class HelperDecisionTest(unittest.TestCase):
         f = self.fx(edit(b, 10, '  const v8 = 800;'), edit(b, 150, '  const v48 = 4800;'), extra_main={'new.txt': 'main\n'})
         self.assertEqual(f.helper(), 'no_overlap 0 none lib/editor.ts:140')   # new.txt is main-only, not shared
 
+    SPEC = 'lib/spec.test.ts'
+    ITS = [('first', 12), ('second', 30), ('third', 12)]
+
+    def test_spec_different_it_in_same_describe_is_not_shared(self):
+        b, at = spec_file(self.ITS)
+        f = self.fx(edit(b, at['first'], '    expect(1).toBe(100);'), edit(b, at['third'], '    expect(1).toBe(300);'),
+                    path=self.SPEC, base=b)
+        self.assertEqual(f.helper(), 'no_overlap 0 none lib/spec.test.ts:%d' % (at['third'] - at['first']))
+
+    def test_spec_same_it_far_apart_is_shared(self):
+        b, at = spec_file(self.ITS)
+        f = self.fx(edit(b, at['second'], '    expect(1).toBe(100);'), edit(b, at['second'] + 29, '    expect(1).toBe(300);'),
+                    path=self.SPEC, base=b)
+        self.assertEqual(f.helper(), 'overlap 1 symbol lib/spec.test.ts:29@sym=describe:Alpha_>_it:second')
+
+    def test_spec_describe_header_and_own_lines_are_shared(self):
+        # The PR edits the describe header line, main edits its closing line: both are the describe's own lines.
+        b, at = spec_file(self.ITS)
+        f = self.fx(edit(b, at['header'], "describe('Alpha', { retry: 1 }, () => {"), edit(b, at['close'], '}); // end Alpha'),
+                    path=self.SPEC, base=b)
+        self.assertEqual(f.helper(), 'overlap 1 symbol lib/spec.test.ts:%d@sym=describe:Alpha' % (at['close'] - at['header']))
+
+    def test_spec_header_edit_does_not_share_with_an_it_inside(self):
+        b, at = spec_file(self.ITS)
+        f = self.fx(edit(b, at['header'], "describe('Alpha', { retry: 1 }, () => {"), edit(b, at['third'], '    expect(1).toBe(300);'),
+                    path=self.SPEC, base=b)
+        self.assertEqual(f.helper(), 'no_overlap 0 none lib/spec.test.ts:%d' % (at['third'] - at['header']))
+
+    def test_spec_different_describes_are_not_shared(self):
+        a, at_a = spec_file(self.ITS)
+        c, at_c = spec_file(self.ITS, header="describe('Beta', () => {")
+        b = a + [''] + c[2:]   # second describe reuses the same it titles under a different describe
+        off = len(a) + 1 - 2
+        f = self.fx(edit(b, at_a['second'], '    expect(1).toBe(100);'), edit(b, at_c['second'] + off, '    expect(1).toBe(300);'),
+                    path=self.SPEC, base=b)
+        self.assertTrue(f.helper().startswith('no_overlap 0 none lib/spec.test.ts:'), f.helper())
+
+    def test_spec_modifiers_and_tables_resolve_like_plain_calls(self):
+        its = [('first', 12), ('second', 30), ('third', 12)]
+        b, at = spec_file(its, header="describe.skip('Alpha', () => {")
+        b = [l.replace("it('first'", "it.only('first'").replace("it('third'", "it.each([1, 2])('third %s'") for l in b]
+        # table form: it.each([1, 2])('third %s', ...) is one it; the callee call itself is not a second scope
+        f = self.fx(edit(b, at['first'], '    expect(1).toBe(100);'), edit(b, at['third'], '    expect(1).toBe(300);'),
+                    path=self.SPEC, base=b)
+        self.assertEqual(f.helper(), 'no_overlap 0 none lib/spec.test.ts:%d' % (at['third'] - at['first']))
+
+    def test_spec_unparseable_tip_is_ownership_unknown(self):
+        b, at = spec_file(self.ITS)
+        f = self.fx(edit(b, at['first'], '    expect(1).toBe(;'), edit(b, at['third'], '    expect(1).toBe(300);'),
+                    path=self.SPEC, base=b)
+        self.assertEqual(f.helper(expected_rc=3), 'unknown 0 ownership lib/spec.test.ts:%d' % (at['third'] - at['first']))
+
     def test_unreadable_repo_fails_safe(self):
         r = subprocess.run([sys.executable, '-I', HELPER, '--repo', os.path.join(self.tmp, 'missing'), '--base', 'a' * 40,
                             '--pr', 'b' * 40, '--main', 'c' * 40], capture_output=True, text=True, timeout=60)
@@ -210,8 +284,8 @@ class MergeOnlyDecisionTest(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def run_case(self, pr, main, mergeable='MERGEABLE', *, base=None):
-        f = Fixture(self.tmp, pr, main, base=base)
+    def run_case(self, pr, main, mergeable='MERGEABLE', *, base=None, path='lib/editor.ts'):
+        f = Fixture(self.tmp, pr, main, base=base, path=path)
         r = f.merge_only(mergeable)
         with open(f.calls) as fh:
             calls = fh.read()
@@ -251,6 +325,14 @@ class MergeOnlyDecisionTest(unittest.TestCase):
                          'files=0 shared=lib/editor.ts nearest=lib/editor.ts:48' % (f.head, f.main))
         with open(f.calls) as fh:
             self.assertNotIn('update-branch', fh.read())
+
+    def test_spec_different_it_in_same_describe_skips(self):
+        b, at = spec_file(HelperDecisionTest.ITS)
+        f, out = self.run_case(edit(b, at['first'], '    expect(1).toBe(100);'), edit(b, at['third'], '    expect(1).toBe(300);'),
+                               base=b, path='lib/spec.test.ts')
+        self.assertEqual(reason_line(out), 'MAIN_MERGE_REASON: decision=skip reason=none rule=62 head=%s main=%s files=0 '
+                         'shared=lib/spec.test.ts nearest=lib/spec.test.ts:%d' % (f.head, f.main, at['third'] - at['first']))
+        self.assertIn('MAIN_MERGE: skipped head=%s reason=no_conflict_no_overlap' % f.head, out.splitlines())
 
     def test_d_github_conflict_merges(self):
         b = base_lines()

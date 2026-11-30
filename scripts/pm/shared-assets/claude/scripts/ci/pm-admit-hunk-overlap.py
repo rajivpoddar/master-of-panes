@@ -13,6 +13,17 @@ new lines in each tip as well, so new and renamed declarations participate. Git 
 JavaScript/TypeScript use MoP's installed TypeScript parser, Python uses ast, and shell ownership is unknown
 (no trusted shell parser). Unsupported file types use hunk proximity only.
 
+Test-file ownership (CTO C0ALZJHGE49 thread 1796004681.388549, ts 1796005163.898179, from #15390): in JS/TS a top-level
+describe(...) is not a declaration, so every line of a test file used to be ownerless. Each changed line is now also resolved,
+from the COMMITTED blob of that revision (never the working tree), to its INNERMOST enclosing describe/it/test call and named by
+the title chain, e.g. `describe:A > it:B`. Calls with modifiers or tables (describe.skip, it.only, test.each(t)(title, fn),
+it.each`t`(title, fn), suite) count the same way. Two hunks share ownership only when they change
+  * the same innermost it/test (same chain), or
+  * the same describe's own lines: its header, its closing line, or a non-test statement in its body (beforeEach, a helper), or
+  * the same top-level declaration, as before.
+A different it/test inside the same describe is NOT shared. Blank and comment-only lines between a describe's children are neutral
+(they own nothing). If the file does not parse, ownership stays unknown and the receipt stays `unknown 0 ownership` (exit 3).
+
 A hunk `@@ -a,b` covers old lines [a, a+b-1]. For a pure insertion (b == 0), use the base anchor `a`
 (the line immediately before the insertion, or 0 at the start). The distance is 0 for overlapping ranges,
 20 for a hunk at line 10 and a hunk at line 30.
@@ -56,8 +67,41 @@ function names(node) {
   }
   return [];
 }
-const owners = [];
 const line = pos => source.getLineAndCharacterOfPosition(pos).line + 1;
+const startLine = node => line(node.getStart(source));
+const endLine = node => line(node.getEnd() - 1);
+// line -> {n: owner names, z: neutral (owns nothing), top: painted by a top-level declaration}
+const grid = new Array(line(source.getEnd()) + 2).fill(null);
+function paint(lo, hi, cell) { for (let l = lo; l <= hi; l++) grid[l] = cell; }
+const KIND = { describe: 'describe', suite: 'describe', it: 'it', test: 'it' };
+// A describe/it/test call, including modifiers (describe.skip, it.only) and tables (it.each(t)(title, fn), it.each`t`(title, fn)).
+function testCall(node) {
+  if (!ts.isCallExpression(node)) return null;
+  let callee = node.expression;
+  if (ts.isCallExpression(callee)) callee = callee.expression;
+  else if (ts.isTaggedTemplateExpression(callee)) callee = callee.tag;
+  while (ts.isPropertyAccessExpression(callee)) callee = callee.expression;
+  if (!ts.isIdentifier(callee) || !Object.prototype.hasOwnProperty.call(KIND, callee.text)) return null;
+  const arg = node.arguments[0];
+  const title = !arg ? '?' : ts.isStringLiteralLike(arg) ? arg.text : arg.getText(source);
+  return { kind: KIND[callee.text], title: title.replace(/\s+/g, ' ') };
+}
+function walk(node, chain) {
+  const t = testCall(node);
+  if (!t) { ts.forEachChild(node, c => walk(c, chain)); return; }
+  const next = [...chain, t.kind + ':' + t.title];
+  paint(startLine(node), endLine(node), { n: [next.join(' > ')] });
+  if (t.kind === 'it') return;
+  // Lines of a describe body outside every statement are blank or comment-only: neutral.
+  for (const fn of node.arguments) {
+    if (!(ts.isArrowFunction(fn) || ts.isFunctionExpression(fn)) || !ts.isBlock(fn.body)) continue;
+    const inside = new Set();
+    for (const st of fn.body.statements) for (let l = startLine(st); l <= endLine(st); l++) inside.add(l);
+    const neutral = { n: [], z: 1 };
+    for (let l = startLine(fn.body) + 1; l < endLine(fn.body); l++) if (!inside.has(l)) grid[l] = neutral;
+  }
+  for (const arg of node.arguments) walk(arg, next);
+}
 for (const stmt of source.statements) {
   let ids = [];
   if (ts.isVariableStatement(stmt)) {
@@ -68,7 +112,20 @@ for (const stmt of source.statements) {
     if (stmt.name) ids = names(stmt.name);
   }
   if (stmt.modifiers?.some(m => m.kind === ts.SyntaxKind.DefaultKeyword)) ids.push('default');
-  if (ids.length) owners.push([line(stmt.getStart(source)), line(stmt.getEnd() - 1), ids]);
+  if (ids.length) {
+    for (let l = startLine(stmt); l <= endLine(stmt); l++) {
+      grid[l] = grid[l] && grid[l].top ? { n: [...grid[l].n, ...ids], top: 1 } : { n: ids, top: 1 };
+    }
+  }
+  walk(stmt, []);
+}
+const owners = [];
+for (let l = 1; l < grid.length; l++) {
+  const cell = grid[l];
+  if (!cell) continue;
+  const last = owners[owners.length - 1];
+  const sameRun = last && last[1] === l - 1 && JSON.stringify(last[2]) === JSON.stringify(cell.n) && !!last[3] === !!cell.z;
+  if (sameRun) last[1] = l; else owners.push(cell.z ? [l, l, [], 1] : [l, l, cell.n]);
 }
 process.stdout.write(JSON.stringify(owners));
 '''
@@ -175,8 +232,8 @@ def owners(hunks, old_ranges, new_ranges):
                 continue
             end = start + length - 1
             covered_until = start - 1
-            for lo, hi, names in ranges or ():
-                if names and lo <= end and start <= hi:
+            for lo, hi, names, *neutral in ranges or ():
+                if (names or neutral) and lo <= end and start <= hi:
                     unknown |= lo > covered_until + 1
                     covered_until = max(covered_until, hi)
                     found.update(names)
@@ -252,7 +309,7 @@ def render(rows):
     for path, b, dist, syms in rows:
         item = '%s:%s' % (clean(path), '?' if dist is None else dist)
         if b == 'symbol':
-            item += '@sym=' + '|'.join(sorted(clean(s) for s in syms))
+            item += '@sym=' + '|'.join(sorted(clean(s)[:120] for s in syms))
         parts.append(item)
     return '%s %d %s %s' % (decision, len(hits), basis, ','.join(parts) or '-')
 
