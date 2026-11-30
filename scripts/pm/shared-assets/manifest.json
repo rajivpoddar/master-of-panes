@@ -33,7 +33,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-builder-agents",
-      "sha256": "b4019d669ad6feb009b345e270ef077af7c80bb0b1ad74b21dad9b33a0b97b78",
+      "sha256": "057a656d81739810b134ca27fdec82aff2784d2da055df4c3f632bcedcbd85ac",
       "source_path": "claude/agents/hd-builder.md"
     },
     {
