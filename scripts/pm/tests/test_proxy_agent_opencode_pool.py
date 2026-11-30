@@ -565,7 +565,7 @@ def test_live_counter_uses_the_same_router_cut_as_admission():
 
 def test_auto_continuation_rechecks_opencode_cap_before_the_fresh_spawn():
     gate = SRC.index('if proxy_agent_is_opencode_id "$MODEL_ID"')
-    spawn = SRC.index("printf '  proxy_agent_run_segment %q %q '", gate)
+    spawn = SRC.index('proxy_agent_run_segment "$PA_SEGMENT_ID"', gate)
     between = SRC[gate:spawn]
     assert 'proxy_agent_pool_blocked "$MODEL_ID"' in between
     assert 'PROXY_AGENT_CONTINUE_REFUSED' in between
