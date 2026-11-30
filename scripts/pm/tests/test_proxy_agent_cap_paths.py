@@ -214,7 +214,7 @@ def _settings(tmp_path, role, helper_readonly):
     out = tmp_path / 'settings.json'
     env = {'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'HOME': str(tmp_path), 'PROXY_AGENT_SANDBOX': '1',
            'HELPER_READONLY': '1' if helper_readonly else '0', 'PROXY_AGENT_TYPE_FOR_SANDBOX': role}
-    result = subprocess.run(['python3', '-I', '-', str(tmp_path / 'missing-settings.json'), str(out)],
+    result = subprocess.run(['python3', '-I', '-', str(tmp_path / 'missing-settings.json'), str(out), '1'],
                             input=_settings_script(), capture_output=True, text=True, env=env)
     assert result.returncode == 0, result.stderr
     return json.loads(out.read_text())

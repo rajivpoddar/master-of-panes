@@ -1842,9 +1842,7 @@ proxy_agent_is_unresolved_auto() {
 # Type -> level table: the ONE place a role gets its model level (Rajiv C0ALZJHGE49 thread 1795351517.305319: ts 1795354409.166279 levels and types, ts 1795355545.905379 final mapping;
 # principle ts 1795353913.416459: "stronger models should drive weaker ones. so planning should be on top tier, build/proover on mid/low"). Anything not listed is MID.
 # A role leaves its level only on an explicit escalation (--rung 2+, --model opus / sol), never by default and never because its own level is full.
-# LOW = the LIGHT lanes: the same set that may run in the sandbox fence (Rajiv 24 Nov: D0AMF0XE6TS thread 1795469138.551439, ts 1795483655.065659 "lets just keep it only for light work";
-# C0ALZJHGE49 thread 1795481047.444089, ts 1795484559.513619 "drop the 23 Nov burn directive. ornith keeps stalling. only give with light workload. uses sandbox only for light workload as well.").
-# Light = disk/file cleanup and deletion (cleanup-pr-runner), triage (pm-triage-agent, pm-backlog-promoter alias) and the heartbeat/digest brief of the generic claude type.
+# LOW = the light lanes: cleanup, triage and heartbeat/digest. Model level is independent of the filesystem fence.
 # Ornith (Spark) is listed ONLY in the LOW tier (proxy_agent_tier_models), so only these lanes ever get it. Judgment/read-only investigators (customer-artifact-investigator,
 # e2e-failure-investigator) start on Claude anyway (proxy_agent_is_judgment_lane) and stay MID.
 proxy_agent_type_level() {
@@ -1893,9 +1891,7 @@ proxy_agent_tier_models() {
     _kept=""; for _m in $models; do case "$_m" in ornith-1.5-35b-a3b|qwen3.8-flash-next) ;; *) _kept="${_kept:+$_kept }$_m";; esac; done
     models="$_kept"
   fi
-  # Inkling (local Spark, vLLM --max-num-seqs 16 since 28 Nov, was 2; Rajiv C0ALZJHGE49 thread 1795597777.761599, ts 1795741969.632649): kept only for FENCED
-  # (PROXY_AGENT_SANDBOX=1) light-work lanes: LOW types (triage, cleanup, heartbeat/digest) and read-only investigators. Unfenced lanes stay
-  # GPT/Claude only (Rajiv ts 1795072640.767149) until Rajiv approves Inkling there. The judgment guard in pick_tier still drops it for its own types.
+  # Keep the role-based Inkling routing policy separate from sandboxing.
   if ! proxy_agent_inkling_eligible; then
     _kept=""; for _m in $models; do [[ "$_m" == inkling-2-mini ]] || _kept="${_kept:+$_kept }$_m"; done
     models="$_kept"
@@ -1906,21 +1902,19 @@ proxy_agent_tier_models() {
 proxy_agent_inkling_eligible() {
   # Rajiv-approved per-lane override (C0ALZJHGE49 thread 1795708051.426209, ts 1795849435.386649 "can we put it on tess?"): any type may run on Inkling/Tess.
   [[ "${PROXY_AGENT_INKLING_TYPE_OK:-}" =~ ^rajiv:[0-9]+\.[0-9]+$ ]] && { printf 'proxy-agent: INKLING_TYPE_OVERRIDE %s type=%s\n' "$PROXY_AGENT_INKLING_TYPE_OK" "$TYPE" >&2; return 0; }
-  # Unfenced allowed (Rajiv D0AMF0XE6TS thread 1795778423.893189, ts 1795784407.240529 "yes to unfenced allow"): MID builder/QA too; pool cap stays 2.
+  # MID builder/QA may use Inkling too; pool admission is separate.
   proxy_agent_is_judgment_lane && return 1
   [[ "$(proxy_agent_type_level "$TYPE")" == LOW ]] && return 0
   case "$TYPE" in docx-artifact-forensics|issue-contract-auditor|hd-builder|hd-proof-qa|remote-qa-runner) return 0;; *) return 1;; esac  # remote-qa-runner: Rajiv D0AMF0XE6TS thread 1795867385.172389 ts 1795918293.443859 "approved" (24h Inkling trial)
 }
 
-proxy_agent_unfenced_eligible() {
-  [[ "${PROXY_AGENT_SANDBOX:-1}" != 0 ]] && return 0
-  case "$1" in
-    gpt-*|claude-*|ultra/claude-*) return 0;;
-    hy4-flash-free) case "$TYPE" in hd-builder|hd-proof-qa) return 0;; esac;;
-    pi/inkling-2-mini) case "$TYPE" in hd-builder|hd-proof-qa|remote-qa-runner) return 0;; esac;;  # pi harness: heavy types run unfenced (fence_policy refuses them fenced)
-    inkling-2-mini) return 0;;  # local Spark; Rajiv ts 1795784407.240529 "yes to unfenced allow" (type gate in proxy_agent_inkling_eligible)
+# Rajiv ts 1796055134.071119: only local-model lanes get the filesystem fence.
+# Use the routed identity, not the role, tier or legacy PROXY_AGENT_SANDBOX setting.
+proxy_agent_is_local_model() {
+  case "$(proxy_agent_router_identity "$1")" in
+    pi/*|inkling-2-mini|ornith-1.5-35b-a3b|qwen3.8-flash-next) return 0;;
+    *) return 1;;
   esac
-  return 1
 }
 
 proxy_agent_codex_p0_only() {
@@ -2075,11 +2069,12 @@ proxy_agent_opus_room() {
 # those aliases are exported to the child, and an OpenCode id there would run uncounted by OPENCODE_PROXY_CAP (the live count sees
 # only the child's primary --model), so nested picks stay on the existing approved Claude/Grok/Codex routes and never use the pool.
 proxy_agent_pick_tier() {
-  local tier="$1" nested="${2:-}" id skipped="" last="" models rc emergency_ok=1 gate _m _pref _kept="" _blk=1 _unf_refusal="" _fb_why=""
+  local tier="$1" nested="${2:-}" id skipped="" last="" models rc emergency_ok=1 gate _m _pref _kept="" _blk=1 _fb_why=""
   models="$(proxy_agent_tier_models "$tier")" || return 1
   if [[ "$nested" == nested ]]; then
     # ultra/* never rides a nested alias either (25 Nov): the cap counter sees primary `claude -p --model ultra/...` processes only, so a nested child on the Ultra credential would burn it uncounted.
-    for _m in $models; do proxy_agent_is_opencode_id "$_m" || proxy_agent_is_sarvam_id "$_m" || [[ "$_m" == ultra/* ]] || _kept="${_kept:+$_kept }$_m"; done
+    # Nested tools share the primary lane's sandbox; do not export local model aliases to cloud lanes.
+    for _m in $models; do proxy_agent_is_local_model "$_m" || proxy_agent_is_opencode_id "$_m" || proxy_agent_is_sarvam_id "$_m" || [[ "$_m" == ultra/* ]] || _kept="${_kept:+$_kept }$_m"; done
     models="$_kept"
   fi
   # Only proof and admission get the new preference; other judgment roles keep
@@ -2113,16 +2108,7 @@ proxy_agent_pick_tier() {
       skipped="${skipped:+$skipped,}$id:opus_cap"
       continue
     fi
-    # Unfenced model restriction (launch-agent skill; Rajiv D0AMF0XE6TS thread 1795072506.667829, ts 1795072640.767149 "restrict nonfenced models to gpt and claude
-    # models"): PROXY_AGENT_SANDBOX=0 walks only GPT/Claude ids (nested aliases too: they run in the same unfenced child). 26 Nov 21:00-21:47Z four unfenced lanes
-    # fell through to grok-4.7 and a triage lane to Sarvam. First in the loop, before `last` is set, so an ineligible id is never the fallback pick either.
-    # Eligible: gpt-*, claude-*, ultra/claude-*, and the exact hy4-flash-free id for hd-builder/hd-proof-qa only (free window, ts 1795104956.054309 / 1795106112.425109).
     if [[ "$nested" != nested && " ${PA_FALLTHROUGH_SKIP:-} " == *" $id "* ]]; then continue; fi
-    if ! proxy_agent_unfenced_eligible "$id"; then
-      skipped="${skipped:+$skipped,}$id:unfenced_ineligible"
-      [[ "$nested" == nested ]] || printf 'proxy-agent: unfenced_ineligible skip model=%s (PROXY_AGENT_SANDBOX=0: GPT/Claude only)\n' "$id" >&2
-      continue
-    fi
     # Free-model guard (unconditional): before the emergency gate and before `last` is set, so a refused id can never become the fallback pick.
     if proxy_agent_free_guard_refuses "$id"; then
       skipped="${skipped:+$skipped,}$id:free_model_guard"
@@ -2228,12 +2214,9 @@ proxy_agent_pick_tier() {
       fi
     fi
   done
-  # Unfenced walk with nothing eligible free: one explicit refusal the PM queues (rc 75), never a Grok/Sarvam/OpenCode fallback.
-  [[ "$nested" == nested || "${PROXY_AGENT_SANDBOX:-1}" != 0 ]] || _unf_refusal="proxy-agent: REFUSED unfenced_model_ineligible tier=$tier type=${TYPE:-} (PROXY_AGENT_SANDBOX=0 allows only GPT/Claude, plus exact hy4-flash-free for hd-builder/hd-proof-qa; none free: $skipped)"
   if proxy_agent_burn_enforced || [[ "$nested" != nested && "${PA_CAPACITY_SEEN:-0}" == 1 ]]; then
     # Never use an unchecked fallback after we encountered a cap.
     PICK_MODEL=""
-    [[ -z "${_unf_refusal:-}" ]] || printf '%s\n' "$_unf_refusal" >&2
     printf 'proxy-agent: REFUSED no usable tier model (%s)\n' "$skipped" >&2
     return 75
   fi
@@ -2248,7 +2231,6 @@ proxy_agent_pick_tier() {
   fi
   if [[ -n "$_fb_why" ]]; then
     PICK_MODEL=""
-    [[ -z "${_unf_refusal:-}" ]] || printf '%s\n' "$_unf_refusal" >&2
     printf 'proxy-agent: REFUSED fallback_last %s (%s)\n' "${last:-none}" "$_fb_why" >&2
     return 75
   fi
@@ -2733,12 +2715,8 @@ proxy_agent_primary_pool_guard() {
          return 2;;
     esac
   fi
-  if ! proxy_agent_unfenced_eligible "$id"; then
-    printf 'PROXY_AGENT_FAILED reason=unfenced_model_ineligible model=%s type=%s\n' "$model" "$TYPE" >&2
-    return 2
-  fi
   if [[ "$id" == inkling-2-mini ]] && { [[ "$model" != "$id" ]] || ! proxy_agent_inkling_eligible; }; then
-    printf 'PROXY_AGENT_FAILED reason=inkling_requires_fenced_light_lane model=%s type=%s\n' "$model" "$TYPE" >&2
+    printf 'PROXY_AGENT_FAILED reason=inkling_requires_eligible_exact_model model=%s type=%s\n' "$model" "$TYPE" >&2
     return 2
   fi
   if [[ "$id" == gpt-* && -e "$HOME/.claude/state/proxy-no-codex" ]] || proxy_agent_codex_p0_only "$id"; then
@@ -3126,33 +3104,6 @@ proxy_agent_review_cap() {
       return 76;;
   esac
 }
-# Fence policy (Rajiv D0AMF0XE6TS thread 1795469138.551439, ts 1795483655.065659, 24 Nov: "lets just keep it only for light work"):
-# PROXY_AGENT_SANDBOX=1 is for LIGHT work only (disk/file cleanup and deletion, triage, read-only investigators). Builders, provers/QA,
-# admission and box lanes run unfenced: a fenced lane cannot SSH to a box or fetch. The default is unchanged (the heredoc below still
-# reads an unset variable as ON); this gate only refuses an EXPLICIT fence request on a heavy type and warns when a heavy type would
-# inherit the default. rc 2 = config failure (PROXY_AGENT_FAILED), never rc 75 (that queues CAPACITY_WAIT for a policy refusal).
-# Runs after proxy_agent_resolve_type (pm-hotfix/pm-proof-qa compat types are gated as hd-builder/hd-proof-qa) and before any burn probe.
-proxy_agent_fence_policy() {
-  local sb="${PROXY_AGENT_SANDBOX:-}"
-  # Inkling is fenced-only until Rajiv approves it for unfenced lanes (ts 1795072640.767149: unfenced = GPT/Claude only). A raw --model skips the tier loop's guard, so refuse here.
-  # Stale since Rajiv ts 1795784407.240529 ("yes to unfenced allow"): only refuse types outside proxy_agent_inkling_eligible (Rajiv ts 1795843752.211929: test unfenced Claude Code lanes with real work).
-  if [[ "$sb" == 0 && "$(proxy_agent_router_identity "$MODEL")" == inkling-2-mini ]] && ! proxy_agent_inkling_eligible; then
-    printf 'PROXY_AGENT_FAILED reason=unfenced_model_ineligible model=inkling-2-mini type=%s (PROXY_AGENT_SANDBOX=0 allows only GPT/Claude, Rajiv ts 1795072640.767149; Inkling needs Rajiv approval for unfenced lanes)\n' "$TYPE" >&2
-    return 2
-  fi
-  case "$TYPE" in
-    hd-builder|hd-proof-qa|remote-qa-runner|remote-test-runner|ci-repair-agent)
-      if [[ -n "$sb" && "$sb" != 0 ]]; then
-        printf 'PROXY_AGENT_FAILED reason=fence_refused_heavy_lane type=%s (PROXY_AGENT_SANDBOX=%s: the fence is for light work only; builders, provers/QA, admission and box lanes cannot SSH or fetch fenced; launch with PROXY_AGENT_SANDBOX=0)\n' "$TYPE" "$sb" >&2
-        return 2
-      fi
-      if [[ -z "$sb" ]]; then
-        printf 'proxy-agent: WARNING fence policy: type=%s is a heavy lane but PROXY_AGENT_SANDBOX is unset (the launcher default is fence ON); pass PROXY_AGENT_SANDBOX=0\n' "$TYPE" >&2
-      fi;;
-  esac
-  printf 'proxy-agent: fence policy light-work-only (PROXY_AGENT_SANDBOX=1 only for cleanup/deletion, triage, read-only investigators; builders, provers/QA, admission and box lanes unfenced) type=%s PROXY_AGENT_SANDBOX=%s\n' "$TYPE" "${sb:-unset}" >&2
-}
-proxy_agent_fence_policy || exit $?
 # Selection can preempt an incumbent for a P0. Refuse known pressure before that side effect.
 proxy_agent_memory_gate || exit $?
 pa_select_rc=0
@@ -3163,6 +3114,11 @@ if [[ "$pa_select_rc" == 77 ]]; then
   exit "$pa_capacity_rc"
 fi
 [[ "$pa_select_rc" == 0 ]] || exit "$pa_select_rc"
+# Resolve once, after selection (including fallback and the default Pi conversion).
+# The dry run and the real Claude/Pi launch use this same policy.
+read -r MODEL_ID WINDOW MAX_OUT < <(resolve_model "$MODEL")
+FENCE_ON=0
+if proxy_agent_is_local_model "$MODEL_ID"; then FENCE_ON=1; fi
 # Direct DeepSeek emergency gate, on the CANONICAL router identity and BEFORE the dry-run return (CTO REVISE of fbdfbdc, C0ALZJHGE49
 # thread 1795038046.056679, ts 1795038184.764339). The earlier gate matched the raw $MODEL after the dry-run exit, so a supported suffix
 # (`deepseek-flash-4.1(high)`, `[1m]`), other case or padding skipped it while CLIProxyAPI still routed to the same direct, balance-metered
@@ -3213,7 +3169,7 @@ DSD_GRANT="${OUT%.md}.dsd-grant"  # the gate writes the segment's --max-budget-u
 PA_DSD_ADMITTED=0
 PA_DSD_BUDGET=""
 PA_DSD_NAME="${PROXY_AGENT_NAME:-proxy-$TYPE-$$}"
-read -r _dsd_id _ _ < <(resolve_model "$MODEL")
+_dsd_id="$MODEL_ID"
 if proxy_agent_is_deepseek_direct_id "$_dsd_id"; then
   _dsd_args=(admit --name "$PA_DSD_NAME" --model "$_dsd_id" --pid "$$" --jsonl "$JSONL" --log "$LOG" --grant-file "$DSD_GRANT")
   if [[ "${PROXY_AGENT_DRY_RUN:-}" == 1 ]]; then _dsd_args+=(--dry-run --hold "${PROXY_AGENT_DSD_DRYRUN_HOLD_S:-0}"); fi
@@ -3238,6 +3194,7 @@ fi
 if [[ "${PROXY_AGENT_DRY_RUN:-}" == "1" ]]; then
   proxy_agent_review_cap preview || exit $?
   proxy_agent_print_selection
+  printf 'PROXY_AGENT_SANDBOX_POLICY model=%s filesystem_fence=%s network=open\n' "$MODEL_ID" "$FENCE_ON" >&2
   printf 'proxy-agent: nested haiku=%s sonnet=%s opus=%s\n' "${HAIKU_MODEL:-<unset>}" "${SONNET_MODEL:-<unset>}" "${OPUS_MODEL:-<unset>}" >&2
   proxy_agent_print_metering >&2
   if [[ "$(proxy_agent_router_identity "$MODEL")" == pi/inkling-2-mini ]]; then
@@ -3290,8 +3247,6 @@ export PROXY_AGENT_TYPE="$TYPE"
 if proxy_agent_is_judgment_lane; then export BULK_READ_EXEMPT=1; fi
 if [[ "$PM_ROLE" == "1" ]]; then SETTING_SOURCES="user"; else SETTING_SOURCES="user,project"; fi
 
-# Launch resolution. Same table as the dry-run line; defined above so dry-run can print it.
-read -r MODEL_ID WINDOW MAX_OUT < <(resolve_model "$MODEL")
 # MODEL_ID stays canonical (run state, notices, stop relay, cooldown records); LAUNCH_MODEL carries the reasoning-effort suffix and is what --model receives.
 LAUNCH_MODEL="$(proxy_agent_launch_model_id "$MODEL_ID")"
 # Emergency Muse Spark launches are logged (primary model and any nested alias that resolved to it). Best effort, never blocks a launch.
@@ -3393,7 +3348,7 @@ if [[ "${PROXY_AGENT_NAME:-}" == *heartbeat* || "${PROXY_AGENT_NAME:-}" == *hour
 # No PM-admission grant here (CTO REVISE of 707e4c1, C0ALZJHGE49 thread 1795038046.056679, ts 1795038184.764339): a brief's first line is
 # lane-authored text, so it cannot lift the read-only lane's CI admission deny. Read-only helpers stay denied pm-admit-ci.sh; admission runs
 # through the existing trusted owner (the PM pane or its in-process agent), never a read-only proxy lane.
-HELPER_READONLY="$_HELPER_READONLY" PROXY_AGENT_TYPE_FOR_SANDBOX="$TYPE" PROXY_AGENT_SANDBOX="${PROXY_AGENT_SANDBOX:-1}" python3 - "/Users/rajiv/Downloads/projects/heydonna-app/.claude/settings.json" "$SAFETY_SETTINGS" <<'PY'
+HELPER_READONLY="$_HELPER_READONLY" PROXY_AGENT_TYPE_FOR_SANDBOX="$TYPE" python3 - "/Users/rajiv/Downloads/projects/heydonna-app/.claude/settings.json" "$SAFETY_SETTINGS" "$FENCE_ON" <<'PY'
 import json, sys
 src, out = sys.argv[1], sys.argv[2]
 want = ("block-cto-mention-without-ladder", "block-invalid-backlog-issue-create",
@@ -3447,16 +3402,10 @@ if os.environ.get("HELPER_READONLY") == "1":
 # ("ok", ts 1795011133.027879): agents must not delete directories with Python shutil.
 # bypassPermissions (--dangerously-skip-permissions) leaves the sandbox off unless
 # allowUnsandboxedCommands is false. No repo root, no $HOME and no .git entry is writable;
-# only the paths below are. Network is unrestricted (see below).
-# enableWeakerNetworkIsolation lets Go/Security-framework clients (gh) reach trustd for
-# TLS verification (the 2026-11-18 x509 OSStatus -26276 failure). GH_TOKEN is exported by
-# the runner outside the sandbox (see run.sh generation), never logged.
-# Only these commands run outside the sandbox: the two remote-box scripts and lane-worktree.sh (worktree add/remove must
-# write the main repo's .git, so it goes through that helper, which only touches /private/tmp/<lane>-* worktrees, runs
-# git with hooks suppressed and never removes an unregistered path). Raw "ssh *" and "git worktree *" (plain or RTK
-# rewritten) are NOT excluded any more (CTO REVISE on f203baec, C0ALZJHGE49 thread 1795015806.949919, ts 1795015902.846089):
-# lanes reach remote boxes only through remote-test-box.sh / remote-browser-box.sh. gh and interpreters (python, node,
-# bash, npm) are never excluded.
+# only the paths below are. Network is unrestricted (see below). GH_TOKEN is exported
+# by the runner outside the sandbox (see run.sh generation), never logged.
+# The named helper exemptions below are for filesystem writes outside the allowlist.
+# Raw ssh, git worktree, gh and general-purpose interpreters stay inside the fence.
 allow_write = [
     "/tmp",
     "/private/tmp",
@@ -3502,36 +3451,16 @@ excluded_commands = [
     # box scripts above. pq14072e/f BLOCKED 2026-11-19 04:32/04:40 IST (lease writes, Convex node probes) inside the fence.
     "~/.claude/scripts/remote-qa-spec.sh *",
     "/Users/rajiv/.claude/scripts/remote-qa-spec.sh *",
-    # bulk-read cannot run inside the fence (live probe 22 Nov 01:40 IST: the loopback CLIProxyAPI router is "Operation not permitted" and
-    # ~/.local/share/master-of-panes/bulk-read is not writable). Exempt: ONLY this absolute launcher in the release directory (CTO REVISE
+    # The bulk-read output directory ~/.local/share/master-of-panes/bulk-read is outside the write fence.
+    # Exempt: ONLY this absolute launcher in the release directory (CTO REVISE
     # C0ALZJHGE49 ts 1795293836.257189), never the bare command or a link. Its shebang is the fixed Apple python3 with -IS, it scrubs the environment,
     # binds the router route itself, and enforces the input boundary BEFORE opening anything (tracked source in an approved checkout or registered
     # worktree, restricted classes, size caps, pinned destinations, the DISABLED marker at entry, one hard deadline). code-write is NOT excluded.
     "/Users/rajiv/.local/share/master-of-panes/current/scripts/bulk-read-lane *",
-    # Rajiv D0AMF0XE6TS ts 1795017876.764629: exempt ssh; ssh back to this Mac is denied by the permission rules below.
-    "ssh *",
 ]
-# Network is intentionally NOT restricted (Rajiv 2026-11-30, steer 1): the sandbox is only for preventing runaway
-# deletes. The installed Claude Code (2.1.332) applies no network filtering when the sandbox.network key is absent
-# (needsNetworkRestriction = false), which keeps the write fence intact while leaving the network open. The earlier
-# 6-host allowlist was dropped because it is the failure mode behind the 2026-11-30 fenced-lane GitHub failures
-# ("Proxy CONNECT aborted" / "127.0.0.1:<port> refused"): a strict allowlist with no TTY prompt denies every host
-# outside the list, and the list never matched what the lane actually needed. Not adding more hosts.
-# Ops-repair lanes must write MoP/autoscaler repos, ~/.claude/scripts and restart launchd (sandbox9 BLOCKED
-# 2026-11-18 21:03 IST: "Sandbox denies MoP repository metadata writes and launchd access"). They run
-# unsandboxed; deletion/cleanup briefs never go to these types (launch-agent rule, Rajiv ts 1795011960.567969).
-_ops_lane = (os.environ.get("PROXY_AGENT_TYPE_FOR_SANDBOX", "") in ("mop-main-repair", "autoscaler-main-repair", "pm-ops-tooling", "pm-triage-agent", "pm-backlog-promoter", "cleanup-pr-runner")  # cleanup-pr-runner: state lane (pm-ops.db, receipts, retros); deletions = own git worktrees + merged branches only (Rajiv D0AMF0XE6TS ts 1795070120.628959)
-             or os.environ.get("HELPER_READONLY") == "1")
-# Ops/state lanes (MoP + autoscaler repair, PM ops tooling, triage, heartbeat/hourly helpers) must write ~/.claude
-# state (pm-ops.db, state files) and restart launchd. Claude Code's sandbox protects .claude paths even when they are
-# allow-listed (21:06 IST heartbeat: 16 ops failed with EPERM / "unable to open database file"), so these lanes run
-# unsandboxed. Cleanup/deletion briefs never go to these types (launch-agent rule, Rajiv ts 1795011960.567969).
-# 2026-11-18 21:08 IST PM: fence was made OPT-IN until the lane-worktree.sh helper is proven through this launcher
-# (CTO REVISE on f203baec); the 21:17 live edit below made it default-ON again (Rajiv "sandbox now") and the helper
-# rework leaves that default untouched. Compound commands ("cd x && git worktree add ...") don't match the exclusion
-# patterns, so the always-on fence broke ordinary lanes (mm14039b) and the 21:06 heartbeat. Cleanup/deletion lanes MUST
-# launch with PROXY_AGENT_SANDBOX=1 (launch-agent rule).
-_fence_on = (os.environ.get("PROXY_AGENT_SANDBOX", "0") == "1") and not _ops_lane  # opt-in ONLY: cleanup/deletion lanes (launch-agent rule) keep the write fence. 2026-11-30: the fence no longer restricts the network (network key omitted), so the write fence is filesystem-only and git/clone/push work under it. Was: opt-in with a 6-host network allowlist that broke GitHub access.
+# Omit sandbox.network entirely. Claude Code then leaves the network alone instead
+# of setting up its local CONNECT proxy. The Pi shim uses only the filesystem part.
+_fence_on = sys.argv[3] == "1"
 json.dump({"hooks": {"PreToolUse": keep},
            "permissions": {"deny": deny},
            "sandbox": {
@@ -3539,7 +3468,7 @@ json.dump({"hooks": {"PreToolUse": keep},
                "failIfUnavailable": _fence_on,
                "autoAllowBashIfSandboxed": True,
                "allowUnsandboxedCommands": False,
-               "enableWeakerNetworkIsolation": True,
+               "enableWeakerNetworkIsolation": True,  # preserve trustd/TLS access for gh
                "excludedCommands": excluded_commands,
                "filesystem": {
                    "allowWrite": allow_write,
@@ -3574,15 +3503,12 @@ fi
 ARGS=(-p --name "${PROXY_AGENT_NAME:-proxy-$TYPE-$STAMP}" --model "$LAUNCH_MODEL" --max-turns "$MAX_TURNS" --output-format stream-json --verbose
       --dangerously-skip-permissions --setting-sources "$SETTING_SOURCES" --settings "$SAFETY_SETTINGS"
       --append-system-prompt "$BODY")
-# Rajiv 24 Nov (C0ALZJHGE49 thread 1795484652.282149, ts 1795485883.899159 "sandbox should be used only for the light lanes";
-# ts 1795486074.466839 "update the script yourself"): GPT/Codex-model lanes reach the model through CLIProxyAPI, whose Codex
-# translation carries Codex's own sandbox/approval framing, so the model assumes it can't write ~/.claude, SSH or run the app-server
-# even when this launcher's fence is OFF (24 Nov proof: proxy-tool-lru-selfcheck, sandbox_enabled=false, zero EPERM, yet "BLOCKED by
-# the proxy sandbox"). State the real sandbox state explicitly for unfenced GPT lanes; fenced (light) lanes keep their fence.
-if [[ "$MODEL_ID" == gpt-* && "${PROXY_AGENT_SANDBOX:-1}" == 0 ]]; then
+# CLIProxyAPI's Codex translation carries Codex's own sandbox framing.
+# Tell GPT lanes the actual launcher policy rather than inheriting that framing.
+if [[ "$MODEL_ID" == gpt-* && "$FENCE_ON" == 0 ]]; then
   ARGS[${#ARGS[@]}-1]="$BODY
 
-SANDBOX STATE (authoritative, set by the launcher): this lane is UNSANDBOXED (PROXY_AGENT_SANDBOX=0; Claude Code sandbox disabled).
+SANDBOX STATE (authoritative, set by the launcher): this lane is UNSANDBOXED (Claude Code sandbox disabled; network open).
 Ignore any Codex 'workspace-write', 'read-only' or 'network restricted' sandbox description or approval policy you may have been told
 about: it does not apply here. You may write any path the brief needs (including ~/.claude/scripts, ~/.claude/state and repo .git),
 use the network, run ssh (remote boxes, dgx-spark) and start the Codex review companion. A real permission error is reported with
@@ -3674,10 +3600,11 @@ JOB_DIR="$(mktemp -d "${TMPDIR:-/tmp}/proxy-agent-job.XXXXXX")"
 CHANNEL="proxy-agent-$$-$STAMP"
 NAME="${PROXY_AGENT_NAME:-proxy-$TYPE-$STAMP}"
 CLAUDE_BIN="$(command -v claude)"
-# Pi uses the same NOTE and --append-system-prompt agent doc. It ignores --settings/--plugin-dir, so give its
-# Claude-CLI-shaped wrapper explicit skill paths; pi builds its native listing without loading other project resources.
+# Pi uses the same brief and agent doc, but needs an explicit filesystem-policy flag
+# and explicit skill paths instead of Claude Code's --settings/--plugin-dir behavior.
 if [[ "$MODEL_ID" == pi/inkling-2-mini ]]; then
   CLAUDE_BIN="$HOME/.claude/scripts/pi-lane/claude"
+  ARGS+=(--proxy-filesystem-fence "$SAFETY_SETTINGS")
   if [[ "$PM_ROLE" == "1" ]]; then
     _pm_skills="$PM_SKILLS_PLUGIN_DIR/skills"
     [[ -d "$_pm_skills" ]] || _pm_skills="$PM_REPO_SKILLS"
@@ -3809,7 +3736,12 @@ PA_WATCH_BODY
   printf 'PA_START=$(date +%%s); export PA_START PROXY_AGENT_NOTICE_MODEL=%q\n' "$MODEL_ID"
   printf 'python3 -I - %q %q %q %q %q > %q <<'"'"'PY'"'"'\n' "$PROMPT_FILE" "$NAME" "$MODEL" "$MODEL_ID" "$PM_ROLE" "$LOG"
   printf '%s\n' 'import datetime, pathlib, re, sys' 'brief, name, alias, model, pm = sys.argv[1:]' 'text = pathlib.Path(brief).read_text(errors="replace")' 'refs = []' 'for key in ("ISSUE", "PR"):' '    m = re.search(r"^\s*" + key + r"\s*:\s*#?(\d{3,6})\b", text, re.I | re.M)' '    refs.append(key + ":" + (m.group(1) if m else "UNKNOWN"))' 'print("[{}] LAUNCH name={} {} model_alias={} model_id={} MODE:{}".format(datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), name, " ".join(refs), alias, model, "pm" if pm == "1" else "dev"))' 'PY'
-  printf '{ cat %q; printf "\\n\\n---\\nNOTE: Project skills may not be discoverable through Skill in proxy sessions. If a skill is unavailable, read its SKILL.md directly from %s and follow its instructions; do not repeatedly self-call an unknown skill.\\nPROXY RUN CONTRACT: end your turn ONLY when the task is finished or truly blocked, with a final line starting DONE:, BLOCKED: (exact external blocker) or HANDOFF:. Ending without a marker auto-resumes this session.\\nDo not send interim progress peer messages to PM; send ONE message only for a blocker that needs a PM decision, plus the final Stop.\\nSANDBOX (OS write fence ON, Rajiv 18 Nov): you can write only to /tmp, \$TMPDIR and caches. git worktree add is blocked, so create checkouts with: ~/.claude/scripts/lane-clone.sh clone /tmp/<lane>-<x> [<branch>|origin/<branch>]. It makes a small sparse checkout (~350 MB) that shares one object mirror instead of a full ~1.2 GB clone, and keeps every source and build-input tree; do not hand-roll git clone in /tmp. Then git fetch origin. Run ~/.claude/scripts/remote-test-box.sh and remote-browser-box.sh as a BARE command: no cd x && prefix, no pipe (| tail, | grep), no redirect (2>&1, > file), no ; or && chaining, or the sandbox refuses its ssh. Read long output from the file the tool saves it to instead of piping. If a needed write is refused, report BLOCKED with the path; never work around the fence. To check out a PR, fetch and check out its BRANCH (git fetch origin <branch> && git checkout -B pr origin/<branch>), never refs/pull/<n>/merge or head, which are GitHub test-merge commits.\\n"; } > %q\n' "$PROMPT_FILE" "$SKILL_NOTE_DIRS" "$JOB_DIR/prompt0.md"
+  if [[ "$FENCE_ON" == 1 ]]; then
+    sandbox_note='SANDBOX: filesystem writes are fenced; network is open. Work from a disposable checkout under /tmp (use ~/.claude/scripts/lane-clone.sh). If a needed write is refused, report BLOCKED with the path; never work around the fence.'
+  else
+    sandbox_note='SANDBOX: no OS write fence; network is open. Follow the deletion and checkout rules in your brief.'
+  fi
+  printf '{ cat %q; printf "\\n\\n---\\nNOTE: Project skills may not be discoverable through Skill in proxy sessions. If a skill is unavailable, read its SKILL.md directly from %%s and follow its instructions; do not repeatedly self-call an unknown skill.\\nPROXY RUN CONTRACT: end your turn ONLY when the task is finished or truly blocked, with a final line starting DONE:, BLOCKED: (exact external blocker) or HANDOFF:. Ending without a marker auto-resumes this session.\\nDo not send interim progress peer messages to PM; send ONE message only for a blocker that needs a PM decision, plus the final Stop.\\n%%s\\nTo check out a PR, fetch and check out its branch, never refs/pull/<n>/merge or head.\\n" %q %q; } > %q\n' "$PROMPT_FILE" "$SKILL_NOTE_DIRS" "$sandbox_note" "$JOB_DIR/prompt0.md"
   # Structured exit result contract (Rajiv D0AMF0XE6TS thread 1795436469.682079, ts 1795438159.967189): proxy-agent-notify.py result parses and
   # validates this block at exit; a missing or invalid one is recorded as UNSTRUCTURED. It sits BEFORE the final marker line, so the
   # DONE:/BLOCKED:/HANDOFF: terminal-marker contract (proxy-agent-result.py, auto-continue) is unchanged.

@@ -1,88 +1,79 @@
-"""Proxy Bash sandbox allowlist (added to the repo; not executed on the host).
-
-Rajiv DM D0AMF0XE6TS thread 1795004502.133389, ts 1795006580.326659; layer 2 approved
-("ok", ts 1795011133.027879) because agents deleted directories with Python shutil.
-Proxy Bash runs inside Claude Code's sandbox: writes only to /tmp, the package caches
-and the two ~/.claude state dirs; no repo root, no $HOME and no .git entry is writable.
-The network is limited to the package and GitHub hosts. Only the remote-box scripts and
-ssh run outside the sandbox ("git worktree *" was removed after the CTO REVISE on f203baec,
-C0ALZJHGE49 thread 1795015806.949919, ts 1795015902.846089; Rajiv D0AMF0XE6TS ts 1795017876.764629
-then exempted ssh and denies ssh back to this Mac).
-The fence is default-ON again (PM live edit 21:17 IST, Rajiv "sandbox now", DM D0AMF0XE6TS ts
-1795016785.315309; opt-out PROXY_AGENT_SANDBOX=0) and never applies to ops/state lanes.
-The PM pane does not load this file.
-"""
+"""Local model lanes get a write fence, not an egress filter."""
+import json
+import os
 import re
+import runpy
+import subprocess
+import sys
 from pathlib import Path
 
-SRC = (Path(__file__).parents[1] / "shared-assets/claude/scripts/proxy-agent.sh").read_text()
+import pytest
+
+SCRIPTS = Path(__file__).parents[1] / "shared-assets/claude/scripts"
+SRC = (SCRIPTS / "proxy-agent.sh").read_text()
 
 
-def _list(name):
-    match = re.search(name + r" = \[(.*?)\n\]", SRC, re.S)
-    assert match, name + " list missing"
-    body = "\n".join(line for line in match.group(1).splitlines() if not line.lstrip().startswith("#"))
-    return re.findall(r'"([^"]+)"', body)
+def settings_for(tmp_path, fence):
+    start = SRC.index('HELPER_READONLY="$_HELPER_READONLY" PROXY_AGENT_TYPE_FOR_SANDBOX')
+    code = SRC[start:].split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+    dest = tmp_path / "settings.json"
+    subprocess.run([sys.executable, "-I", "-", str(tmp_path / "no-project-settings"), str(dest), str(fence)],
+                   input=code, text=True, check=True, env={**os.environ, "HELPER_READONLY": "0",
+                                                           "PROXY_AGENT_TYPE_FOR_SANDBOX": "claude"})
+    return dest
 
 
-def test_sandbox_is_default_on_and_cannot_be_bypassed():
-    assert '_fence_on = (os.environ.get("PROXY_AGENT_SANDBOX", "1") != "0") and not _ops_lane' in SRC
-    assert 'PROXY_AGENT_SANDBOX="${PROXY_AGENT_SANDBOX:-1}"' in SRC
-    assert '"enabled": _fence_on' in SRC
-    assert '"failIfUnavailable": _fence_on' in SRC
-    assert '"autoAllowBashIfSandboxed": True' in SRC
-    assert '"allowUnsandboxedCommands": False' in SRC
-    assert '"enableWeakerNetworkIsolation": True' in SRC
-    assert "strictAllowlist" not in SRC
+@pytest.mark.parametrize("model,fence", [
+    ("gpt-6.2-sol(high)", 0), ("claude-sonnet-5-5", 0), ("ultra/claude-sonnet-5-5", 0),
+    ("grok-4.7", 0), ("pi/inkling-2-mini", 1), ("inkling-2-mini", 1),
+    ("ornith-1.5-35b-a3b", 1), ("qwen3.8-flash-next", 1),
+])
+def test_fence_follows_routed_model_with_no_network_policy(tmp_path, model, fence):
+    functions = "\n".join(re.search(rf"^{name}\(\) \{{\n.*?^\}}", SRC, re.M | re.S).group()
+                          for name in ("proxy_agent_router_identity", "proxy_agent_is_local_model"))
+    policy = re.search(r"^FENCE_ON=0\n[^\n]+", SRC, re.M).group()
+    for override in ("", "0", "1"):
+        result = subprocess.run(["bash", "-c", functions + '\nMODEL_ID="$1"\n' + policy + '\nprintf "%s" "$FENCE_ON"',
+                                 "test", model], capture_output=True, text=True, check=True,
+                                env={**os.environ, "PROXY_AGENT_SANDBOX": override})
+        assert result.stdout == str(fence)
+    sandbox = json.loads(settings_for(tmp_path, fence).read_text())["sandbox"]
+    assert sandbox["enabled"] is bool(fence)
+    assert sandbox["failIfUnavailable"] is bool(fence)
+    assert sandbox["autoAllowBashIfSandboxed"] is True
+    assert sandbox["allowUnsandboxedCommands"] is False
+    assert "network" not in sandbox
 
 
-def test_only_the_named_paths_are_writable():
-    assert _list("allow_write") == [
-        "/tmp",
-        "/private/tmp",
-        "/Users/rajiv/.npm",
-        "/Users/rajiv/.bun",
-        "/Users/rajiv/.cache",
-        "/Users/rajiv/.claude/state",
-        "/Users/rajiv/.claude/projects",
-        "/tmp/proxy-agent",
-        "/tmp/agent-progress",
-    ]
-    for path in _list("allow_write"):
-        assert not path.endswith("/.git") and "/.git/" not in path
-        assert path not in ("/Users/rajiv", "/Users/rajiv/.heydonna")
-        assert "Downloads/projects" not in path
+def test_only_the_named_paths_are_writable(tmp_path):
+    sandbox = json.loads(settings_for(tmp_path, 1).read_text())["sandbox"]
+    assert set(sandbox["filesystem"]["allowWrite"]) == {
+        "/tmp", "/private/tmp", "/Users/rajiv/.heydonna/qa-convex-leases", "/Users/rajiv/.npm",
+        "/Users/rajiv/.bun", "/Users/rajiv/.cache", "/Users/rajiv/.claude/state",
+        "/Users/rajiv/.claude/projects", "/tmp/proxy-agent", "/tmp/agent-progress",
+    }
+    for command in sandbox["excludedCommands"]:
+        assert command.split()[0] not in ("ssh", "gh", "python", "python3", "node", "npm", "npx",
+                                         "bash", "sh", "bun", "git", "rtk")
 
 
-def test_network_is_limited_to_package_and_github_hosts():
-    assert _list("allowed_domains") == [
-        "registry.npmjs.org",
-        "registry.yarnpkg.com",
-        "objects.githubusercontent.com",
-        "github.com",
-        "api.github.com",
-        "codeload.github.com",
-    ]
+def test_pi_applies_the_same_write_allowlist_without_a_network_profile(tmp_path):
+    path = settings_for(tmp_path, 1)
+    fence = runpy.run_path(str(SCRIPTS / "pi-lane/claude"))["fenced_pi_argv"]
+    cmd, flag, profile, *rest = fence(["pi", "--mode", "rpc"], path)
+    assert (cmd, flag, rest) == ("/usr/bin/sandbox-exec", "-p", ["pi", "--mode", "rpc"])
+    assert "(allow default)" in profile and "(deny file-write*)" in profile
+    roots = json.loads(path.read_text())["sandbox"]["filesystem"]["allowWrite"]
+    assert all(f"(subpath {json.dumps(os.path.realpath(p))})" in profile for p in roots)
+    assert "network" not in profile
+    with pytest.raises(ValueError, match="did not enable"):
+        fence(["pi"], settings_for(tmp_path, 0))
 
 
-def test_only_remote_box_scripts_and_ssh_run_outside_the_sandbox():
-    # Live contract (Rajiv D0AMF0XE6TS ts 1795017876.764629): ssh is exempt, and ssh back to this Mac is denied below.
-    assert _list("excluded_commands") == [
-        "~/.claude/scripts/remote-test-box.sh *",
-        "/Users/rajiv/.claude/scripts/remote-test-box.sh *",
-        "~/.claude/scripts/remote-browser-box.sh *",
-        "/Users/rajiv/.claude/scripts/remote-browser-box.sh *",
-        "ssh *",
-    ]
-    for command in _list("excluded_commands"):
-        first = command.split()[0]
-        assert first not in ("gh", "python", "python3", "node", "npm", "npx", "bash", "sh", "bun", "git", "rtk")
-
-
-def test_ssh_back_to_this_mac_is_denied():
-    deny = SRC.split("deny += [\"Bash(ssh *localhost*)\"", 1)[1].split("\nif os.environ.get(\"HELPER_READONLY\")", 1)[0]
+def test_ssh_back_to_this_mac_is_denied(tmp_path):
+    deny = json.loads(settings_for(tmp_path, 1).read_text())["permissions"]["deny"]
     for target in ("localhost", "127.0.0.1", "heydonna.local", "192.168.68.111"):
-        assert "ssh *" + target + "*" in deny
+        assert f"Bash(ssh *{target}*)" in deny
 
 
 def test_runner_resolves_gh_token_at_run_time_and_never_writes_it():

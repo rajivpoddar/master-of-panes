@@ -41,9 +41,11 @@ Contract (stdout = stream-json for proxy-agent-stream.py, so OUT/JSONL/PROXY_STO
     hashes trigger the existing stop-and-change-approach steer and PM notice. A recurrence aborts pi and emits an S131
     BLOCKED receipt. PROXY_PI_LOOP_DETECT=0 disables detection.
   * tools and output: pi's native bash timeout is at most 20 min. Each model completion is capped at 8,192 tokens.
+  * --proxy-filesystem-fence carries the launcher's filesystem settings; Pi and its tools inherit a macOS write fence.
+    It does not filter network access or configure a proxy. Older runners do not pass this flag.
 Claude-only flags (--settings, --setting-sources, --allowedTools, --effort, --strict-mcp-config, --plugin-dir, ...) are
-accepted and ignored; any unknown flag fails closed (rc 2) rather than being misparsed. --proxy-skill-paths passes
-explicitly selected SKILL.md files to pi without enabling automatic skill discovery or project trust.
+accepted and ignored; any unknown flag fails closed (rc 2). --proxy-skill-paths passes explicitly selected SKILL.md
+files to pi without enabling automatic skill discovery or project trust.
 """
 import importlib.util
 import json
@@ -59,7 +61,7 @@ import uuid
 
 VALUE_FLAGS = {"--name", "--model", "--max-turns", "--output-format", "--setting-sources", "--settings",
                "--append-system-prompt", "--allowedTools", "--effort", "--plugin-dir", "--resume", "--max-budget-usd",
-               "--disallowed-tools", "--disallowedTools", "--proxy-skill-paths"}
+               "--disallowed-tools", "--disallowedTools", "--proxy-skill-paths", "--proxy-filesystem-fence"}
 BOOL_FLAGS = {"-p", "--print", "--verbose", "--dangerously-skip-permissions", "--strict-mcp-config"}
 DROP_TYPES = {"message_update", "tool_execution_update", "result"}  # only this shim emits the terminal result
 PI_MODEL_ID = "pi/inkling-2-mini"
@@ -424,6 +426,24 @@ def build_pi_argv(pi_bin, opts, served_model, session_dir, session_id, sys_file)
     return argv
 
 
+def fenced_pi_argv(argv, settings_path):
+    """Apply the launcher's write allowlist to Pi and every descendant, not just Bash."""
+    with open(settings_path, encoding="utf-8") as fh:
+        sandbox = json.load(fh)["sandbox"]
+    if sandbox["enabled"] is not True:
+        raise ValueError("proxy settings did not enable the Pi write fence")
+    roots = sandbox["filesystem"]["allowWrite"]
+    if not isinstance(roots, list) or not roots or not all(isinstance(p, str) and os.path.isabs(p) for p in roots):
+        raise ValueError("expected absolute writable paths")
+    roots = sorted({os.path.realpath(p) for p in roots})
+    if "/" in roots:
+        raise ValueError("refusing unbounded writable path")
+    profile = ["(version 1)", "(allow default)", "(deny file-write*)",
+               '(allow file-write-data (literal "/dev/null"))']
+    profile += [f"(allow file-write* (subpath {json.dumps(p, ensure_ascii=False)}))" for p in roots]
+    return ["/usr/bin/sandbox-exec", "-p", "\n".join(profile), *argv]
+
+
 def main(argv):
     try:
         opts = parse_args(argv)
@@ -487,10 +507,21 @@ def main(argv):
                PI_GUARD_PYTHON=sys.executable, PI_GUARD_SCRIPT=GUARD_SCRIPT,
                PI_PROXY_SKILL_PATHS=opts.get("--proxy-skill-paths", ""))
     pi_argv = build_pi_argv(pi_bin, opts, served_model, session_dir, session_id, sys_file)
+    if "--proxy-filesystem-fence" in opts:
+        try:
+            pi_argv = fenced_pi_argv(pi_argv, opts["--proxy-filesystem-fence"])
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            print(f"pi-lane: could not configure the filesystem fence: {exc}", file=sys.stderr)
+            return 2
+        env["TMPDIR"] = "/private/tmp"  # tools' scratch files stay within the allowlist
     if os.environ.get("PROXY_PI_PRINT_ARGV") == "1":
         print("pi-lane argv: " + json.dumps(pi_argv), file=sys.stderr)
-    proc = subprocess.Popen(pi_argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env, start_new_session=True,
-                            text=True, errors="replace")
+    try:
+        proc = subprocess.Popen(pi_argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env, start_new_session=True,
+                                text=True, errors="replace")
+    except OSError as exc:
+        print(f"pi-lane: could not start Pi: {exc}", file=sys.stderr)
+        return 2
     link = PiLink(proc, inbox_path)  # records the inbox end now: only lines appended after launch are forwarded
     watcher = threading.Thread(target=link.watch, daemon=True)
     watching = False

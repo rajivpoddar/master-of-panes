@@ -846,7 +846,7 @@
       "dependency_status": "closed",
       "mode": 493,
       "ownership_class": "shared-claude-proxy-launcher",
-      "sha256": "6df074793549d33a39d90a52f387d64d865eab04dc3a5752084e1de633905a08",
+      "sha256": "79fcea93d0857c88ca7d97d10701300aea330370d5f9935fa4e6788f35a7b69c",
       "source_path": "claude/scripts/pi-lane/claude"
     },
     {
@@ -1152,7 +1152,7 @@
       "dependency_status": "closed",
       "mode": 493,
       "ownership_class": "shared-claude-proxy-launcher",
-      "sha256": "c53042c7751737ecad1139e6788b03ea59e3c7395bf6358f92749ec776404e52",
+      "sha256": "cf74cd45f05662eab6befe3fbcb6f2a0ac0a5b4f04f8932be5adad1a76cac1ef",
       "source_path": "claude/scripts/proxy-agent.sh"
     },
     {
