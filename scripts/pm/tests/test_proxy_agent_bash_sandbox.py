@@ -1,4 +1,4 @@
-"""Both Inkling routes get a write fence, not an egress filter."""
+"""Pi stays fenced; native Inkling can opt into the same write-only policy."""
 import json
 import os
 import re
@@ -29,29 +29,60 @@ def settings_for(tmp_path, fence):
     return policy_for(tmp_path, fence)[0]
 
 
-@pytest.mark.parametrize("model,fence", [
-    ("gpt-6.2-sol(high)", 0), ("gpt-6-luna", 0), ("gpt-6.1-terra", 0),
-    ("claude-sonnet-5-5", 0), ("ultra/claude-sonnet-5-5", 0), ("grok-4.7", 0),
-    ("pi/inkling-2-mini", 1), ("inkling-2-mini", 1), ("pi/other", 0),
-    ("ornith-1.5-35b-a3b", 0), ("qwen3.8-flash-next", 0),
+FENCE_POLICY = re.search(r"^FENCE_ON=0\n.*?(?=^# Direct DeepSeek emergency gate,)", SRC, re.M | re.S).group()
+NATIVE_COMMAND = re.search(r'^CLAUDE_CMD=\("\$CLAUDE_BIN"\)\n.*?^fi$', SRC, re.M | re.S).group()
+
+
+def choose_fence(model, opt_in):
+    env = {k: v for k, v in os.environ.items() if k != "PROXY_AGENT_INKLING_FENCE"}
+    if opt_in is not None:
+        env["PROXY_AGENT_INKLING_FENCE"] = opt_in
+    result = subprocess.run(["bash", "-c", 'MODEL_ID="$1"\n' + FENCE_POLICY + '\nprintf "%s" "$FENCE_ON"',
+                             "test", model], capture_output=True, text=True, check=True, env=env)
+    return int(result.stdout)
+
+
+@pytest.mark.parametrize("opt_in", [None, "0", "1"])
+@pytest.mark.parametrize("model", [
+    "gpt-6.2-sol(high)", "gpt-6-luna", "gpt-6.1-terra", "claude-sonnet-5-5", "ultra/claude-sonnet-5-5", "grok-4.7",
+    "pi/inkling-2-mini", "inkling-2-mini", "pi/other", "ornith-1.5-35b-a3b", "qwen3.8-flash-next",
 ])
-def test_fence_follows_routed_model_with_no_network_policy(tmp_path, model, fence):
-    functions = "\n".join(re.search(rf"^{name}\(\) \{{\n.*?^\}}", SRC, re.M | re.S).group()
-                          for name in ("proxy_agent_router_identity", "proxy_agent_is_local_model"))
-    policy = re.search(r"^FENCE_ON=0\n[^\n]+", SRC, re.M).group()
-    for override in ("", "0", "1"):
-        result = subprocess.run(["bash", "-c", functions + '\nMODEL_ID="$1"\n' + policy + '\nprintf "%s" "$FENCE_ON"',
-                                 "test", model], capture_output=True, text=True, check=True,
-                                env={**os.environ, "PROXY_AGENT_SANDBOX": override})
-        assert result.stdout == str(fence)
+def test_fence_follows_routed_model_with_no_network_policy(tmp_path, model, opt_in):
+    fence = choose_fence(model, opt_in)
+    assert fence == int(model == "pi/inkling-2-mini" or (model == "inkling-2-mini" and opt_in == "1"))
     settings, profile = policy_for(tmp_path, fence, model)
     sandbox = json.loads(settings.read_text())["sandbox"]
-    assert bool(profile) is (model == "inkling-2-mini")
+    assert bool(profile) is (model == "inkling-2-mini" and opt_in == "1")
     assert sandbox["enabled"] is (model == "pi/inkling-2-mini")
     assert sandbox["failIfUnavailable"] is sandbox["enabled"]
     assert sandbox["autoAllowBashIfSandboxed"] is True
     assert sandbox["allowUnsandboxedCommands"] is False
     assert "network" not in sandbox
+
+
+def native_command(fence, profile):
+    script = 'MODEL_ID=inkling-2-mini\nFENCE_ON="$1"\nWRITE_FENCE_PROFILE="$2"\nCLAUDE_BIN=/mock/claude\n'
+    return subprocess.run(["bash", "-c", script + NATIVE_COMMAND + '\nprintf "%s\\n" "${CLAUDE_CMD[@]}"',
+                           "test", str(fence), profile], capture_output=True, text=True)
+
+
+def test_native_default_launch_does_not_wrap_or_refuse_when_profile_is_missing():
+    result = native_command(choose_fence("inkling-2-mini", None), "")
+    assert (result.returncode, result.stdout.splitlines(), result.stderr) == (0, ["/mock/claude"], "")
+
+
+def test_native_opt_in_refuses_missing_profile_and_restores_macos_wrapper(tmp_path):
+    fence = choose_fence("inkling-2-mini", "1")
+    result = native_command(fence, "")
+    assert result.returncode == 2
+    assert "reason=native_inkling_write_fence_unavailable" in result.stderr
+    if os.access("/usr/bin/sandbox-exec", os.X_OK):
+        _, profile = policy_for(tmp_path, fence, "inkling-2-mini")
+        result = native_command(fence, profile)
+        assert result.returncode == 0, result.stderr
+        assert result.stdout == (
+            f"/usr/bin/sandbox-exec\n-p\n{profile}\n/usr/bin/env\nTMPDIR=/private/tmp\n/mock/claude\n"
+        )
 
 
 def test_only_the_named_paths_are_writable(tmp_path):
