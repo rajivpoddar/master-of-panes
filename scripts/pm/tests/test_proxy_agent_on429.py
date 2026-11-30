@@ -94,8 +94,8 @@ if case in ('opus_last_slot', 'opus_last_slot_team_full'):
     start = patched.index("\nproxy_agent_process_policy() {") + 1
     end = patched.index("\n}\n", start) + 2
     gate = tmp_path / "second-gate.sh"
-    gate.write_text(patched[start:end] + '\nproxy_agent_process_policy spawn claude-sonnet-5-5 4 /usr/bin/touch "$TMPDIR/overbooked"\n')
-    executable(bin_dir / "claude", '''import json, os, pathlib, subprocess, sys, time
+    gate.write_text(patched[start:end] + '\nproxy_agent_process_policy spawn claude-sonnet-5-5 "$1" /usr/bin/touch "$2"\n')
+    executable(bin_dir / "claude", '''import fcntl, json, os, pathlib, subprocess, sys
 root = pathlib.Path(os.environ['TMPDIR'])
 calls = root / 'calls'
 first = not calls.exists()
@@ -103,9 +103,13 @@ with calls.open('a') as f:
     print(json.dumps([sys.argv[1:], sys.stdin.read()]), file=f)
 case = os.environ['PROXY_AGENT_FIXTURE_CASE']
 if case.startswith('visibility_'):
-    time.sleep(6.5)
-    second = subprocess.run(['/bin/bash', str(root / 'second-gate.sh')], capture_output=True, text=True)
-    (root / 'second-gate-result').write_text(str(second.returncode) + '\\n' + second.stderr)
+    # Start the next gate only after the first launcher releases observation.
+    with (pathlib.Path.home() / '.claude/state/proxy-claude-spawn.lock').open('r+') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+    for cap in (1, 2):
+        second = subprocess.run(['/bin/bash', str(root / 'second-gate.sh'), str(cap), str(root / f'started-{cap}')],
+                                capture_output=True, text=True)
+        (root / f'gate-result-{cap}').write_text(str(second.returncode) + '\\n' + second.stderr)
 print(json.dumps(dict(type='system', subtype='init')))
 if case == 'opus_provider_75':
     print(json.dumps(dict(type='result', is_error=True, result='provider failure')))
@@ -182,9 +186,19 @@ pathlib.Path(sys.argv[1]).write_text(json.loads(raw.splitlines()[-1])['result'] 
         assert "PROXY_AGENT_OPUS_CAP_FALLBACK" not in log
     if case.startswith("visibility_"):
         assert "PROXY_AGENT_VISIBILITY_PENDING" in log
-        assert "75\n" in (tmp_path / "second-gate-result").read_text()
-        assert "reason=claude_visibility_pending" in (tmp_path / "second-gate-result").read_text()
-        assert not (tmp_path / "overbooked").exists()
+        full = (tmp_path / "gate-result-1").read_text()
+        spare = (tmp_path / "gate-result-2").read_text()
+        assert full.startswith("75\n")
+        assert not (tmp_path / "started-1").exists()
+        if case == "visibility_stuck":
+            assert "reason=claude_pool_cap" in full
+            assert spare == "0\n"
+            assert (tmp_path / "started-2").exists()
+        else:
+            for result in (full, spare):
+                assert result.startswith("75\n")
+                assert "reason=claude_spawn_unavailable" in result
+            assert not (tmp_path / "started-2").exists()
         assert not (state / "proxy-claude-spawn.lock").read_text().strip()
     if not attempts:
         assert f"PROXY_AGENT_CAPACITY_STOP rc=75 model={model} reason=claude_pool_cap" in log
@@ -205,7 +219,7 @@ pathlib.Path(sys.argv[1]).write_text(json.loads(raw.splitlines()[-1])['result'] 
     assert (model in json.loads(path.read_text())["exhausted_until"] if path.exists() else False) == cooldown
 
 
-@pytest.mark.parametrize("case", ["alive", "headroom", "gone", "unreadable", "expired"])
+@pytest.mark.parametrize("case", ["alive", "headroom", "gone", "pid_reused", "unreadable", "expired"])
 def test_dead_owner_fence_reconciles_without_a_provider(tmp_path, case):
     home = tmp_path / "home"
     state = home / ".claude/state"
@@ -213,46 +227,74 @@ def test_dead_owner_fence_reconciles_without_a_provider(tmp_path, case):
     child = subprocess.Popen(["/bin/sleep", "30"])
     owner = subprocess.Popen(["/usr/bin/true"])
     owner.wait()
+
+    def process_start(pid):
+        return subprocess.check_output(["/bin/ps", "-p", str(pid), "-o", "lstart="], text=True).strip()
+
     try:
-        start = subprocess.check_output(["/bin/ps", "-p", str(child.pid), "-o", "lstart="], text=True).strip()
+        entry = {"owner": owner.pid, "model": "claude-sonnet-5-5", "child": child.pid,
+                 "child_start": process_start(child.pid)}
+        if case in ("gone", "pid_reused"):
+            entry.update(owner=os.getpid(), owner_start=process_start(os.getpid()))
         if case == "gone":
             child.terminate()
             child.wait()
-        entry = {"owner": owner.pid, "model": "claude-sonnet-5-5", "child": child.pid, "child_start": start}
-        if case == "expired":
-            entry["unknown_since"] = 1
+        if case == "pid_reused":
+            entry["child_start"] = "Wed Jan  1 00:00:00 2020"
         fence = state / "proxy-claude-spawn.lock"
         fence.write_text(json.dumps([entry]))
         table = tmp_path / "process-table"
-        table.write_text("#!/bin/sh\n" + ("exit 1\n" if case in ("unreadable", "expired") else "exit 0\n"))
+        table.write_text('''#!/bin/sh
+case "$1" in
+    -axww) [ "$FIXTURE_PS_OUTAGE" != bulk ]; exit $?;;
+    -p) if [ "$FIXTURE_PS_OUTAGE" = child ] && [ "$2" = "$FIXTURE_CHILD" ]; then exit 1; fi;;
+esac
+exec /bin/ps "$@"
+''')
         table.chmod(0o700)
         source = LAUNCHER.read_text()
-        source = source.replace('["/bin/ps", "-axww", "-o", "pid=,command="]',
-                                f'[{json.dumps(str(table))}, "-axww", "-o", "pid=,command="]')
         begin = source.index("\nproxy_agent_process_policy() {") + 1
         end = source.index("\n}\n", begin) + 2
+        policy = source[begin:end].replace('"/bin/ps"', json.dumps(str(table))).replace(
+            'now = time.time()', 'now = float(os.environ["FIXTURE_TIME"])')
         gate = tmp_path / "gate.sh"
-        cap = 2 if case == "headroom" else 1
-        gate.write_text(source[begin:end] + f'\nproxy_agent_process_policy spawn claude-sonnet-5-5 {cap} /usr/bin/touch "$HOME/started"\n')
-        result = subprocess.run(["/bin/bash", str(gate)], env={"HOME": str(home), "PATH": os.defpath},
-                                capture_output=True, text=True, timeout=15)
-        if case in ("gone", "headroom"):
-            assert result.returncode == 0
-            assert (home / "started").exists()
-            if case == "gone":
-                assert not fence.read_text().strip()
-            else:
-                assert json.loads(fence.read_text()) == [entry]
+        gate.write_text(policy + '\nproxy_agent_process_policy spawn claude-sonnet-5-5 "$1" /usr/bin/touch "$HOME/started"\n')
+
+        def spawn(cap=1, now=1000, outage="", reason=None):
+            result = subprocess.run(["/bin/bash", str(gate), str(cap)],
+                                    env={"HOME": str(home), "PATH": os.defpath, "FIXTURE_TIME": str(now),
+                                         "FIXTURE_PS_OUTAGE": outage, "FIXTURE_CHILD": str(child.pid)},
+                                    capture_output=True, text=True, timeout=15)
+            assert result.returncode == (75 if reason else 0), result.stderr
+            if reason:
+                assert f"reason={reason}" in result.stderr
+            assert (home / "started").exists() == (reason is None)
+            return result.stderr
+
+        def fences():
+            return json.loads(fence.read_text() or "[]")
+
+        if case == "unreadable":
+            for now in (1000, 1601):
+                spawn(now=now, outage="bulk", reason="claude_spawn_unavailable")
+                assert fences() == [entry]  # Readable child identity never enters the expiry window.
+            spawn(now=1602, reason="claude_pool_cap")  # Bulk scan is back but still misses the child.
+            assert fences() == [entry]
+        elif case == "expired":
+            for now in (1000, 1599):
+                spawn(now=now, outage="child", reason="claude_pool_cap")
+                assert fences() == [dict(entry, unknown_since=1000)]
+            assert "PROXY_AGENT_VISIBILITY_EXPIRED" in spawn(now=1600, outage="child")
+            assert fences() == []
+        elif case == "alive":
+            spawn(reason="claude_pool_cap")
+            assert fences() == [entry]
+        elif case == "headroom":
+            spawn(cap=2)
+            assert fences() == [entry]
         else:
-            assert result.returncode == 75
-            assert not (home / "started").exists()
-            if case == "expired":
-                assert "PROXY_AGENT_VISIBILITY_EXPIRED" in result.stderr
-                assert not fence.read_text().strip()
-            else:
-                assert json.loads(fence.read_text())
-                if case == "alive":
-                    assert "reason=claude_pool_cap" in result.stderr
+            spawn()
+            assert fences() == []
     finally:
         if child.poll() is None:
             child.terminate()

@@ -2358,8 +2358,8 @@ def read_fences(lock):
             return entries
     except (ValueError, TypeError):
         pass
-    # A legacy reservation has no child identity; it cannot be cleared until
-    # its owner has died and its bounded uncertainty period has elapsed.
+    # A legacy reservation has no child identity; keep it for the bounded
+    # uncertainty period rather than assuming the child is gone.
     match = re.fullmatch(r"pending owner=(\d+) model=(\S+)", raw)
     if not match:
         raise OSError("unrecognized Claude spawn fence")
@@ -2375,38 +2375,25 @@ def write_fences(lock, entries):
 
 def reconcile(entries, visible):
     remaining = []
-    blocked = False
     now = time.time()
     for entry in entries:
-        owner_state, owner_start = process_start(entry["owner"])
-        if owner_state == "alive" and entry.get("owner_start") == owner_start:
-            # The owner still owns its observation window; do not race its update.
-            remaining.append(entry)
-            blocked = True
-            continue
-        if owner_state == "alive" and not entry.get("owner_start"):
-            owner_state = "unknown"  # An unverified PID may have been reused.
-        if not entry.get("child"):
-            state, start = "unknown", None
-        else:
-            state, start = process_start(entry["child"])
-            if state == "alive" and entry.get("child_start") and start != entry["child_start"]:
-                state = "gone"  # PID was reused.
-        if state == "gone":
-            continue
-        if owner_state == "unknown" or visible is None or not entry.get("child_start"):
-            state = "unknown"
-        if state == "unknown":
+        # The caller holds the spawn lock, so the old owner is no longer
+        # observing this reservation. Check the child even if its owner lives.
+        state, start = process_start(entry["child"]) if entry.get("child") else ("unknown", None)
+        expected_start = entry.get("child_start")
+        if state == "gone" or (state == "alive" and expected_start and start != expected_start):
+            continue  # Child exited or its PID was reused.
+        if state == "unknown" or not expected_start:
             since = entry.setdefault("unknown_since", now)
             if now - since >= 600:
                 print("PROXY_AGENT_VISIBILITY_EXPIRED model={} seconds=600".format(entry["model"]), file=sys.stderr)
                 continue
         else:
             entry.pop("unknown_since", None)
-            if entry["child"] in visible:
+            if visible is not None and entry["child"] in visible:
                 continue  # The process scan now counts the exact child.
         remaining.append(entry)
-    return remaining, blocked
+    return remaining
 
 def spawn(model, cap, command):
     with (Path.home() / ".claude/state/proxy-claude-spawn.lock").open("a+") as lock:
@@ -2422,13 +2409,10 @@ def spawn(model, cap, command):
         try:
             visible = processes()
         except (OSError, subprocess.SubprocessError):
-            entries, blocked = reconcile(read_fences(lock), None)
-            write_fences(lock, entries)
-            return 75, "claude_visibility_pending" if blocked else "claude_spawn_unavailable"
-        entries, blocked = reconcile(read_fences(lock), visible)
+            write_fences(lock, reconcile(read_fences(lock), None))
+            return 75, "claude_spawn_unavailable"
+        entries = reconcile(read_fences(lock), visible)
         write_fences(lock, entries)
-        if blocked:
-            return 75, "claude_visibility_pending"
         # Recovered, unobserved children occupy capacity just like visible ones.
         live = list(visible.values()) + [entry["model"] for entry in entries]
         if pool(model) == "claude" and sum(pool(m) == "claude" for m in live) >= int(cap):
