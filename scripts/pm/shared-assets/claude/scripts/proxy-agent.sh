@@ -2080,8 +2080,13 @@ proxy_agent_pick_tier() {
     for _m in $models; do proxy_agent_is_opencode_id "$_m" || proxy_agent_is_sarvam_id "$_m" || [[ "$_m" == ultra/* ]] || _kept="${_kept:+$_kept }$_m"; done
     models="$_kept"
   fi
-  # Review and proof prefer Sonnet or Codex; retain the existing fallbacks in this tier.
-  local preferred="claude-sonnet-5-5 ultra/claude-sonnet-5-5 gpt-6.2-sol gpt-6.1-terra claude-fable-5-2 sarvam-kimi-k3 grok-4.7"
+  # Only proof and admission get the new preference; other judgment roles keep
+  # their existing relative order, minus the reserved Opus route.
+  local preferred="claude-fable-5-2 claude-sonnet-5-5 ultra/claude-sonnet-5-5 gpt-6.1-terra gpt-6.2-sol sarvam-kimi-k3 grok-4.7"
+  case "${TYPE:-}" in
+    hd-proof-qa|pm-admission-reviewer)
+      preferred="claude-sonnet-5-5 ultra/claude-sonnet-5-5 gpt-6.2-sol gpt-6.1-terra claude-fable-5-2 sarvam-kimi-k3 grok-4.7";;
+  esac
   if proxy_agent_is_judgment_lane || [[ "${TYPE:-}" == hd-proof-qa ]]; then
     _kept=""
     for _pref in $preferred; do

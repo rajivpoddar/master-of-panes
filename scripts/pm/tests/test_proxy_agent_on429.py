@@ -29,6 +29,7 @@ LAUNCHER = Path(__file__).resolve().parents[1] / "shared-assets/claude/scripts/p
         ("other_pool", "gpt-6.2-sol", 7, 1, 0, True),
         ("success_mentions_429", "claude-sonnet-5-5", 0, 1, 0, False),
         ("unrelated_failure", "claude-sonnet-5-5", 7, 1, 0, False),
+        ("pool_saturated_at_spawn", "claude-sonnet-5-5", 75, 0, 0, False),
     ],
 )
 def test_terminal_quota_replay(tmp_path, case, model, rc, attempts, switches, cooldown):
@@ -59,6 +60,19 @@ if cmd == 'new-session':
     subprocess.run(shlex.split(sys.argv[-1]), stdout=subprocess.DEVNULL)
     print('@fixture')''')
     executable(bin_dir / "curl", "raise SystemExit('network is disabled in this fixture')")
+    # Preflight uses PROXY_AGENT_STUB_POOL_LIVE below. Drive the real spawn gate
+    # against a private process table too; don't inherit the developer's live lanes
+    # or add a bypass to production admission.
+    ps = bin_dir / "fixture-process-table"
+    executable(ps, '''import os
+if os.environ['PROXY_AGENT_FIXTURE_CASE'] == 'pool_saturated_at_spawn':
+    for pid in range(1, 5):
+        print(f'{pid} /fixture/claude -p --name other-{pid} --model claude-sonnet-5-5')''')
+    source = LAUNCHER.read_text()
+    ps_call = '["/bin/ps", "-axww", "-o", "pid=,command="]'
+    assert source.count(ps_call) == 1
+    launcher = tmp_path / LAUNCHER.name
+    launcher.write_text(source.replace(ps_call, f'[{json.dumps(str(ps))}, "-axww", "-o", "pid=,command="]'))
     executable(bin_dir / "claude", '''import json, os, pathlib, sys
 root = pathlib.Path(os.environ['TMPDIR'])
 calls = root / 'calls'
@@ -106,7 +120,7 @@ else:
     executable(scripts / "proxy-agent-stream.py", '''import json, pathlib, sys
 raw = sys.stdin.read()
 pathlib.Path(sys.argv[2]).write_text(raw)
-pathlib.Path(sys.argv[1]).write_text(json.loads(raw.splitlines()[-1])['result'])''')
+pathlib.Path(sys.argv[1]).write_text(json.loads(raw.splitlines()[-1])['result'] if raw else '')''')
     executable(scripts / "proxy-agent-stop.sh", 'printf "%s\\n" "$2" >> "$TMPDIR/stops"', "/bin/bash")
     for helper in ("proxy-run-state", "proxy-assignment-notice"):
         (scripts / f"{helper}.py").write_text("raise SystemExit(0)\n")
@@ -117,17 +131,24 @@ pathlib.Path(sys.argv[1]).write_text(json.loads(raw.splitlines()[-1])['result'])
            "PROXY_AGENT_NO_SUBSCRIPTION": "1", "PROXY_AGENT_STUB_POOL_LIVE": "0",
            "PROXY_AGENT_STATE_DIR": str(tmp_path / "quota"), "PROXY_AGENT_OUT_DIR": str(tmp_path),
            "PROXY_BURN_GATE": "shadow"}
-    run = subprocess.run(["bash", str(LAUNCHER), role, str(brief), "--cwd", str(checkout),
-                          "--model", model, "--max-turns", "17", "--out", str(out)],
+    # Keep $0 rooted in the real asset directory so the normal helper paths work.
+    run = subprocess.run(["bash", "-c", 'source "$1" "${@:2}"', str(LAUNCHER), str(launcher),
+                          role, str(brief), "--cwd", str(checkout), "--model", model,
+                          "--max-turns", "17", "--out", str(out)],
                          env=env, capture_output=True, text=True, timeout=30)
-    assert run.returncode == rc, run.stderr
-    calls = [json.loads(line) for line in (tmp_path / "calls").read_text().splitlines()]
-    assert calls == [calls[0]] * attempts  # matching every CLI arg and the actual stdin brief
+    log = out.with_suffix(".log").read_text()
+    assert run.returncode == rc, run.stderr + log
+    calls_path = tmp_path / "calls"
+    calls = [json.loads(line) for line in calls_path.read_text().splitlines()] if calls_path.exists() else []
+    assert len(calls) == attempts
+    if calls:
+        assert calls == [calls[0]] * attempts  # byte-identical replay of every CLI arg and the actual stdin brief
+    if not attempts:
+        assert "PROXY_AGENT_CAPACITY_STOP rc=75 model=claude-sonnet-5-5 reason=claude_pool_cap" in log
     assert (tmp_path / "stops").read_text().splitlines() == [str(rc)]
     switch_log = tmp_path / "switches"
     assert (len(switch_log.read_text().splitlines()) if switch_log.exists() else 0) == switches
-    log = out.with_suffix(".log").read_text()
-    assert log.count("PROXY_AGENT_429_RELAUNCH ") == attempts - 1
+    assert log.count("PROXY_AGENT_429_RELAUNCH ") == max(0, attempts - 1)
     assert (tmp_path / "readbacks").exists() == (attempts == 2 or case == "changed_pin_failed_restart")
     reasons = {"old_switcher": "on_429_flag_unavailable", "second_429": "retry_already_used",
                "after_tool": "prework_not_proven", "invalid_stream": "prework_not_proven",

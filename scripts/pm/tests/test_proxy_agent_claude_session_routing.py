@@ -93,6 +93,10 @@ class SessionRouting(unittest.TestCase):
                 self.assertEqual(self.select(role, "", rung=rung)[0][1], "claude-sonnet-5-5")
                 self.assertEqual(self.select(role, "", rung=rung, cap=2, claude_live=2)[0][1], codex)
 
+    def test_planner_keeps_fable_first_without_opus(self):
+        got, _ = self.select("hd-planner", "")
+        self.assertEqual(got[:2], ["0", "claude-fable-5-2"])
+
     def test_hourly_hold_wins_over_stale_environment_for_explicit_sonnet(self):
         for role in ("hd-builder", "pm-admission-reviewer"):
             got, err = self.select(role, "", model="claude-sonnet-5-5", cap=0)

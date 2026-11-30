@@ -63,22 +63,23 @@ def test_glm_keeps_the_livesynced_tier_positions():
             assert "glm-5.3" not in models, tier
 
 
+def _judgment_picker():
+    start = SRC.index('proxy_agent_pick_tier() {')
+    return SRC[start:SRC.index('# Opus is never exported', start)]
+
+
 def test_judgment_lanes_exclude_the_local_model():
-    guard = SRC[SRC.index("if proxy_agent_is_judgment_lane; then"):SRC.index('for id in $models; do', SRC.index("if proxy_agent_is_judgment_lane; then"))]
+    guard = _judgment_picker().split('if proxy_agent_is_judgment_lane', 1)[1]
     assert all(model in guard for model in (ORNITH, QWEN, INKLING, "gpt-6-luna"))
 
 
-def test_judgment_lanes_lead_with_the_tiers_claude_then_the_codex_ladder():
-    # Rajiv C0ALZJHGE49 thread 1795311834.216809, ts 1795315628.438539 ("move claude before codex. prefer claude or judgement lane"):
-    # judgment lanes reorder to the tier's Claude ids (opus -> sonnet), then terra -> sol, then the rest — without adding a model the
-    # tier does not list, and without the local id, inkling or luna.
-    guard = SRC[SRC.index("if proxy_agent_is_judgment_lane; then"):SRC.index('for id in $models; do', SRC.index("if proxy_agent_is_judgment_lane; then"))]
-    for pref in ("claude-opus-5-5", "claude-sonnet-5-5", "gpt-6.1-terra", "gpt-6.2-sol"):
-        assert pref in guard, pref
-    # Preference order is opus -> sonnet -> terra -> sol, and membership is preserved (the same loop walks the tier's own list).
-    order = re.findall(r"for _pref in ([^;]+); do", guard)
-    assert order and order[0].split() == ["claude-opus-5-5", "claude-sonnet-5-5", "gpt-6.1-terra", "gpt-6.2-sol"]
-    assert "for _m in $models" in guard  # never emits an id that is not in the tier list
+def test_judgment_lanes_reorder_the_existing_tier_without_inserting_opus():
+    picker = _judgment_picker()
+    regular, proof = [order.split() for order in re.findall(r'preferred="([^"]+)"', picker)]
+    assert regular.index("claude-sonnet-5-5") < regular.index("gpt-6.1-terra") < regular.index("gpt-6.2-sol")
+    assert proof.index("claude-sonnet-5-5") < proof.index("gpt-6.2-sol") < proof.index("claude-fable-5-2")
+    assert "claude-opus-5-5" not in regular + proof
+    assert 'for _m in $models; do [[ "$_m" == "$_pref" ]]' in picker
 
 
 def test_health_gate_covers_both_spark_aliases_with_three_second_budget():

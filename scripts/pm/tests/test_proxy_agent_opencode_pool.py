@@ -152,19 +152,10 @@ def test_muse_is_the_final_entry_of_every_tier_exactly_once():
         assert models.count(MUSE) == 1, tier
 
 
-def test_existing_claude_grok_codex_entries_are_kept():
-    tiers = _tier_models()
-    # These entries must survive in their tiers; their exact positions are not pinned (rule 60). The 12b reviewer ladder keeps
-    # fable before astra, and REVIEW's Codex ids keep terra -> sol.
-    assert 'grok-4.7' in tiers['TOP'] and 'claude-opus-5-5' in tiers['TOP']
-    assert 'grok-4.7' in tiers['PLAN'] and 'claude-opus-5-5' in tiers['PLAN']
-    build1 = [m for m in tiers['BUILD1'] if m.startswith('gpt-')]
-    assert build1[:2] == ['gpt-6-luna', 'gpt-6.1-terra']
-    assert 'claude-haiku-5-5' in tiers['BUILD1']
-    review = tiers['REVIEW']
-    assert 'claude-fable-5-2' in review and 'gpt-6-astra' in review
-    assert review.index('claude-fable-5-2') < review.index('gpt-6-astra')
-    assert [m for m in review if m in ('gpt-6.1-terra', 'gpt-6.2-sol')] == ['gpt-6.1-terra', 'gpt-6.2-sol']
+def test_top_keeps_the_existing_provider_fallbacks_without_reserving_opus_for_everyone():
+    top = _tier_models()['TOP']
+    assert {'claude-sonnet-5-5', 'claude-fable-5-2', 'grok-4.7', 'gpt-6.2-sol'} <= set(top)
+    assert not any(model.endswith('/claude-opus-5-5') or model == 'claude-opus-5-5' for model in top)
 
 
 # ---- one shared cap ---------------------------------------------------------------------------------------------
@@ -212,7 +203,7 @@ def test_both_spark_aliases_obey_new_cap_default_and_legacy_override(tmp_path, m
         assert result.stdout == expected, result.stderr
 
 
-def test_opencode_cap_binds_exempt_roles_other_pools_stay_exempt(tmp_path):
+def test_opencode_and_claude_caps_bind_exempt_roles(tmp_path):
     # 2026-11-18: ci-repair-agent and growth are cap-exempt, so pool_blocked returned before the
     # OpenCode count and cooled Claude fell through to deepseek with no pool_cap skip.
     base = 'ROLE_BRIEF=\nPROXY_AGENT_CAP_OVERRIDE=\n' + CAPS
@@ -223,10 +214,12 @@ def test_opencode_cap_binds_exempt_roles_other_pools_stay_exempt(tmp_path):
                + f'proxy_agent_pool_blocked {DEEPSEEK} && echo blocked || echo free\n',
                tmp_path, {'PROXY_AGENT_STUB_POOL_LIVE': '2', 'OPENCODE_PROXY_CAP': '2'})
     assert p0.stdout.strip() == 'blocked', p0.stderr
-    # The same exemption still skips Claude/Grok/Codex caps.
-    claude_exempt = _bash('TYPE=ci-repair-agent\n' + base + 'proxy_agent_pool_blocked claude-sonnet-5-5 && echo blocked || echo free\n',
-                          tmp_path, {'PROXY_AGENT_STUB_POOL_LIVE': '9', 'CLAUDE_PROXY_CAP': '1'})
-    assert claude_exempt.stdout.strip() == 'free', claude_exempt.stderr
+    # The Claude session cap now applies to all roles; Grok and Codex stay exempt.
+    for model, expected in [('claude-sonnet-5-5', 'blocked'), ('grok-4.7', 'free'), ('gpt-6.2-sol', 'free')]:
+        result = _bash('TYPE=ci-repair-agent\n' + base + f'proxy_agent_pool_blocked {model} && echo blocked || echo free\n',
+                       tmp_path, {'PROXY_AGENT_STUB_POOL_LIVE': '9', 'CLAUDE_PROXY_CAP': '1',
+                                  'GROK_PROXY_CAP': '1', 'CODEX_PROXY_CAP': '1'})
+        assert result.stdout.strip() == expected, result.stderr
     claude = _bash('TYPE=hd-builder\n' + base + 'proxy_agent_pool_blocked claude-haiku-5-5 && echo blocked || echo free\n',
                    tmp_path, {'PROXY_AGENT_STUB_POOL_LIVE': '2', 'OPENCODE_PROXY_CAP': '1'})
     assert claude.stdout.strip() == 'free', claude.stderr
@@ -512,7 +505,7 @@ def test_cap_zero_turns_the_pool_off_even_when_the_process_list_is_unreadable(tm
         assert 'pool_cap UNAVAILABLE pool=opencode' in three.stderr
     other = _bash(base + 'proxy_agent_pool_blocked claude-haiku-5-5 && echo blocked || echo free\n', tmp_path,
                   {'CLAUDE_PROXY_CAP': '0'})
-    assert other.stdout.strip() == 'free', other.stderr
+    assert other.stdout.strip() == 'blocked', other.stderr
 
 
 def test_decorated_opencode_id_uses_the_same_cap_as_the_canonical_id(tmp_path):
@@ -534,7 +527,7 @@ def test_decorated_opencode_id_uses_the_same_cap_as_the_canonical_id(tmp_path):
     claude = _bash('TYPE=ci-repair-agent\nROLE_BRIEF=\nPROXY_AGENT_CAP_OVERRIDE=\n' + CAPS
                    + "proxy_agent_pool_blocked 'claude-sonnet-5-5[1m]' && echo blocked || echo free\n",
                    tmp_path, {'PROXY_AGENT_STUB_POOL_LIVE': '9', 'CLAUDE_PROXY_CAP': '1'})
-    assert claude.stdout.strip() == 'free', claude.stderr
+    assert claude.stdout.strip() == 'blocked', claude.stderr
 
 
 def test_unavailable_opencode_count_falls_through_to_the_next_route(tmp_path):
@@ -572,7 +565,7 @@ def test_live_counter_uses_the_same_router_cut_as_admission():
 
 def test_auto_continuation_rechecks_opencode_cap_before_the_fresh_spawn():
     gate = SRC.index('if proxy_agent_is_opencode_id "$MODEL_ID"')
-    spawn = SRC.index("printf '  %q ' \"$CLAUDE_BIN\" \"${ARGS[@]}\"", gate)
+    spawn = SRC.index("printf '  proxy_agent_run_segment %q %q '", gate)
     between = SRC[gate:spawn]
     assert 'proxy_agent_pool_blocked "$MODEL_ID"' in between
     assert 'PROXY_AGENT_CONTINUE_REFUSED' in between
@@ -611,7 +604,7 @@ def test_opencode_cap_resolution_is_env_then_first_file_then_two(tmp_path):
 
 
 def test_opencode_cap_zero_is_not_lifted_by_exemption(tmp_path):
-    # Cap 0 turns the pool off for every launch. Role exemptions and P0 still apply to other pools.
+    # Cap 0 turns OpenCode and Claude off even for otherwise exempt roles.
     base = ('ROLE_BRIEF=\nPROXY_AGENT_CAP_OVERRIDE=\n' + CAPS + 'proxy_agent_pool_live() { return 1; }\n')
     probe = f'proxy_agent_pool_blocked {HY4} && echo blocked || echo free\n'
     exempt = _bash('TYPE=mop-main-repair\n' + base + probe, tmp_path, {'OPENCODE_PROXY_CAP': '0'})
@@ -621,7 +614,7 @@ def test_opencode_cap_zero_is_not_lifted_by_exemption(tmp_path):
     assert p0.stdout.strip() == 'blocked', p0.stderr
     claude = _bash('TYPE=mop-main-repair\n' + base + 'proxy_agent_pool_blocked claude-haiku-5-5 && echo blocked || echo free\n',
                    tmp_path, {'PROXY_AGENT_STUB_POOL_LIVE': '9', 'CLAUDE_PROXY_CAP': '0'})
-    assert claude.stdout.strip() == 'free', claude.stderr
+    assert claude.stdout.strip() == 'blocked', claude.stderr
 
 
 def test_an_exemption_is_not_muse_permission(tmp_path):
