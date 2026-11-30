@@ -7,6 +7,7 @@ SCRIPT_DIR_VERDICT="$(dirname "$SCRIPT")/pm-admit-verdict.py"
 SHA=0123456789abcdef0123456789abcdef01234567
 export STUB_BASE_SHA=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 export STUB_MAIN_SHA=cccccccccccccccccccccccccccccccccccccccc
+export STUB_OLD_SHA=abcdef0111111111111111111111111111111111      # the head a 12b PASS reviewed (REVIEW_SHA=abcdef0); the PR head is a clean main merge of it in GATE_MODE=merge
 export STUB_MERGED_SHA=dddddddddddddddddddddddddddddddddddddddd
 export STUB_FRESH_SHA=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
 export STUB_MOVED_SHA=9999999999999999999999999999999999999999   # main after it moved on GitHub
@@ -42,7 +43,10 @@ case "$*" in
   *'fetch -q --no-tags origin +refs/heads/main:'*) [ -z "${FETCH_FAIL:-}" ] ;;   # FETCH_FAIL=1: the inherited-override fetch fails (no inheritance)
   *'fetch -q --no-tags origin refs/pull/'*) [ -f "$STUB_DIR/updated" ] ;;
   *'rev-parse --verify origin/main^{commit}') printf '%s\n' "$STUB_MAIN_SHA" ;;   # the main that passes the overlap check; the stale-ref guard binds to it
-  *'rev-parse --verify '*'^{commit}') v="${*##*--verify }"; printf '%s\n' "${v%\^\{commit\}}" ;;   # pm-admit-12b.py resolve_commit: every sha the fixtures use resolves to itself
+  *'rev-parse --verify '*'^{commit}')   # pm-admit-12b.py resolve_commit/main_merges_only: a full sha resolves to itself; the seven-hex 12b markers expand like real git (0123456 = the PR head, abcdef0 = the reviewed pre-merge head)
+    v="${*: -1}"; v="${v%\^\{commit\}}"   # the last argument (${*##*--verify } strips per positional parameter, so it never extracted the sha)
+    case "$v" in 0123456) v=$STUB_SHA ;; abcdef0) v=$STUB_OLD_SHA ;; esac
+    printf '%s\n' "$v" ;;
   *'merge-base --is-ancestor '*)
     # Lagging-ref guard: "is the test merge's main parent an ancestor of the overlap-checked main?" (the call ends with STUB_MAIN_SHA). Default = NOT an ancestor.
     if [[ "$*" = *" $STUB_MAIN_SHA" ]]; then [ "${LAG_ANCESTOR:-no}" = yes ]; exit $?; fi
@@ -63,11 +67,15 @@ case "$*" in
     fi
     [ -n "${S166_CASE:-}" ] || exit 0
     if [[ "$*" = *" $STUB_SHA --" ]] || [ "$S166_CASE" = overlap ]; then printf 'lib/pr.ts\n'; else printf 'lib/main.ts\n'; fi ;;
+  *'diff --binary --no-ext-diff '*)   # pm-admit-12b.py main_merges_only patch(left, right): the PR's own patch before the merge (base..previous) and after it (main..merged head); GATE_MODE=changed = the merge altered it
+    if [ "${GATE_MODE:-}" = changed ] && [[ "$*" = *" $STUB_SHA" ]]; then printf 'diff: the merge altered the PR patch\n'; else printf 'diff: the PR own change\n'; fi ;;
   *'diff --no-ext-diff '*)   # authored-hunks input (MERGED_MAIN check): the PR's own change; PID_CASE=changed makes the diff against the merged head differ from the pre-merge one
     if [ "${PID_CASE:-same}" = changed ] && [[ "$*" = *" $STUB_MERGED_SHA --" ]]; then printf 'diff: the merge altered the PR diff\n'; else printf 'diff: the PR own change\n'; fi ;;
+  *'rev-list --first-parent --reverse '*) printf '%s\n' "$STUB_SHA" ;;   # main_merges_only: the first-parent chain from the reviewed head to the PR head is the one merge commit
+  *'show -s --format=%P '*) printf '%s %s\n' "$STUB_OLD_SHA" "$STUB_MAIN_SHA" ;;   # ...whose parents are the reviewed head, then main
   *'rev-list --parents -n 1 '*) all="$*"; printf '%s %s %s\n' "${all##* }" "$STUB_SHA" "$STUB_MAIN_SHA" ;;   # the merged head: parents = the pinned pre-merge head, then main
-  *'merge-tree --write-tree '*) [ -n "${S166_CASE:-}" ] && printf '%s\n' "$STUB_TREE_SHA" ;;   # the probe discards this; the carry compares it with the merged head's tree below
-  *'rev-parse --verify '*'^{tree}') if [ "${TREE_CASE:-same}" = differs ]; then printf '%s\n' 3333333333333333333333333333333333333333; else printf '%s\n' "$STUB_TREE_SHA"; fi ;;
+  *'merge-tree --write-tree '*) { [ -n "${S166_CASE:-}" ] || [ "${GATE_MODE:-}" = merge ] || [ "${GATE_MODE:-}" = changed ]; } && printf '%s\n' "$STUB_TREE_SHA" ;;   # the probe discards this; the carry compares it with the merged head's tree below
+  *'rev-parse '*'^{tree}') if [ "${TREE_CASE:-same}" = differs ]; then printf '%s\n' 3333333333333333333333333333333333333333; else printf '%s\n' "$STUB_TREE_SHA"; fi ;;
   *) exit 1 ;;
 esac
 EOF
@@ -140,6 +148,8 @@ case "$args" in
     [ "${STALE_MODE:-}" = unreadable_parents ] && { echo "HTTP 502" >&2; exit 1; }
     [ "${STALE_MODE:-}" = hung_parents ] && exec sleep 30
     sha=${args#*commits/}; sha=${sha%% *}
+    # pm-admit-12b.py reads the main tip as JSON (no --jq): {"sha": ...}. The 12b carry checks the merge's main parent against it (compare below answers "ahead").
+    if [ "$sha" = main ] && [[ "$args" != *--jq* ]]; then printf '{"sha":"%s"}\n' "$STUB_MAIN_SHA"; exit 0; fi
     # Lagging-ref modes: GitHub built the test merge on STUB_LAG_SHA, an older main. lagging = {head, lag}; the others break one condition.
     if [ "$sha" = "$STUB_FRESH_SHA" ] && [ "${STALE_MODE:-}" = lagging ]; then printf '%s %s\n' "$STUB_SHA" "$STUB_LAG_SHA"
     elif [ "$sha" = "$STUB_FRESH_SHA" ] && [ "${STALE_MODE:-}" = lagging_head_mismatch ]; then printf '%s %s\n' "$STUB_LAG_SHA" ffffffffffffffffffffffffffffffffffffffff   # neither parent is the reviewed head
@@ -482,16 +492,22 @@ check 'override: missing reason rejected' '[ "$RC" = 64 ] && [ ! -s "$STUB_LOG" 
 : > "$STUB_LOG"
 OUT=$(PATH="$T/bin:$PATH" HOME="$T/home" bash "$SCRIPT" --check-12b-only 11173 2>&1); RC=$?
 check 'check-only: refuses missing review' '[ "$RC" = 3 ]'
-check 'check-only: no git or audit or GitHub writes' '! grep -qE "^git |pm-ops |pr edit|label create|update-branch" "$STUB_LOG"'
+# The 12b helper resolves the review's sha against the local checkout, so read-only git (rev-parse, merge-base, rev-list, show, diff, merge-tree) is expected; anything else is a write.
+CHECK_ONLY_GIT_WRITE='^git (.* )?(fetch|push|commit|checkout|reset|branch|update-ref|worktree|remote|init|apply|stash|tag|config)( |$)'
+check 'check-only: no git or audit or GitHub writes' '! grep -qE "$CHECK_ONLY_GIT_WRITE|pm-ops |pr edit|label create|update-branch" "$STUB_LOG"'
 GATE_MODE=same VERDICT=PASS REVIEW_SHA=${SHA:0:7}; export GATE_MODE VERDICT REVIEW_SHA
 : > "$STUB_LOG"
 OUT=$(PATH="$T/bin:$PATH" HOME="$T/home" bash "$SCRIPT" --check-12b-only 11173 2>&1); RC=$?
 check 'check-only: accepts seven-hex PASS' '[ "$RC" = 0 ]'
-check 'check-only PASS: no effects' '! grep -qE "^git |pm-ops |pr edit|label create|update-branch" "$STUB_LOG"'
+check 'check-only PASS: no effects' '! grep -qE "$CHECK_ONLY_GIT_WRITE|pm-ops |pr edit|label create|update-branch" "$STUB_LOG"'
 
 # ---- Admission round breaker (ADMISSION_ROUND_BREAKER) -----------------------------------------------------
 # Rajiv C0ALZJHGE49 thread 1795669948.123989, ts 1795676115.108879. Exercise the real Bash gate and Python helper with stub GitHub history.
 CAP_FIX="$T/capfix"; mkdir -p "$CAP_FIX"; export CAP_FIX
+# The cap, override, verdict and race cases below test the round breaker and the override claim in isolation. They all stage an EARLIER red round on the PR, which the
+# one-paid-round gate (ca171d55, 2026-11-28; decision logic covered by test_pm_admit_paid_round.py) correctly turns into BOX_ROUND_REQUIRED before any label write, so
+# none of them could reach ADMITTED. Stub the paid-round helper to its "no activation in the way" answer for this section; the paid_* cases at the end set PAID_STUB inline.
+PAID_STUB=none; export PAID_STUB
 CH1=1111111111111111111111111111111111111111; CH2=2222222222222222222222222222222222222222
 OVR=cto:1795324706.834969
 cap_events() { # <head>... -> one exact ci-head label event per head, oldest first
