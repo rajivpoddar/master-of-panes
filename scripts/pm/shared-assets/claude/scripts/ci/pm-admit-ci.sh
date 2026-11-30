@@ -494,6 +494,10 @@ OVERLAP_TIMEOUT="${PM_ADMIT_OVERLAP_TIMEOUT:-25}"
 case "$OVERLAP_TIMEOUT" in ''|*[!0-9]*) OVERLAP_TIMEOUT=25 ;; esac
 # An environment override may shorten, never unbound, the advisory wait.
 if [ "${#OVERLAP_TIMEOUT}" -gt 2 ] || [ "$OVERLAP_TIMEOUT" -gt 25 ] || [ "$OVERLAP_TIMEOUT" -lt 1 ]; then OVERLAP_TIMEOUT=25; fi
+# Deadline for the ONE batched blob hydration fetch of a partial-clone probe repo (main_merge_probe). Shorten only, never unbound; default 20 s.
+HYDRATE_TIMEOUT="${PM_ADMIT_HYDRATE_TIMEOUT:-20}"
+case "$HYDRATE_TIMEOUT" in ''|*[!0-9]*) HYDRATE_TIMEOUT=20 ;; esac
+if [ "${#HYDRATE_TIMEOUT}" -gt 2 ] || [ "$HYDRATE_TIMEOUT" -gt 20 ] || [ "$HYDRATE_TIMEOUT" -lt 1 ]; then HYDRATE_TIMEOUT=20; fi
 OVERLAP_OUT="" OVERLAP_PID="" MERGE_PROBE_REPO=""
 overlap_cleanup() { [ -z "$OVERLAP_OUT" ] || rm -f "$OVERLAP_OUT" "$OVERLAP_OUT.rc" 2>/dev/null || true; }
 probe_cleanup() {
@@ -575,26 +579,35 @@ main_merge_probe() {
   # same top-level symbol. Indeterminate ownership or an unreadable diff cannot authorize a write or a skip.
   if [ "$count" -gt 0 ]; then
     shared=$(printf '%s\n' "$overlap" | tr ' \t,' '___' | paste -sd, -)
-    # The helper below runs with GIT_NO_LAZY_FETCH=1, so in a partial-clone (promisor) probe repo it would read missing blobs as an unreadable diff.
-    # Hydrate the shared files' blobs at base/head/main with ONE explicit fetch first. Best effort: whatever stays missing makes the helper report
-    # unknown (fail closed), exactly as before.
+    # Partial-clone (promisor) probe repo: the helper below reads blobs, and a missing blob would be lazy-fetched ONE OBJECT AT A TIME with no
+    # deadline of its own (Apple git 2.39 also ignores GIT_NO_LAZY_FETCH, which only exists since git 2.44, and cat-file/rev-parse --verify on a
+    # missing blob lazy-fetches it too). So: (1) COLLECT the shared files' blob ids at base/head/main with tree-only reads (`rev-parse REV:PATH`
+    # resolves through trees and never reads or fetches the blob; a blob:none fetch already brought every tree), with NO per-object presence check,
+    # (2) fetch them ALL in ONE batched `git fetch origin <oids>` under the HYDRATE_TIMEOUT deadline (fetch never lazy-recurses, and objects already
+    # present are not re-sent). A fetch that fails or times out skips the helper: the decision is unknown (overlap_unverified, REFUSE), never "no overlap".
+    local hyd_fail=0
     if [ "$(git -C "$MAIN_REPO" config --get remote.origin.promisor 2>/dev/null || true)" = true ]; then
       local pf_oids="" pf_path pf_rev pf_oid
       while IFS= read -r pf_path; do
         [ -n "$pf_path" ] || continue
         for pf_rev in "$base" "$head" "$main"; do
-          pf_oid=$(git -C "$MAIN_REPO" rev-parse -q --verify "$pf_rev:$pf_path" 2>/dev/null) || continue
-          git -C "$MAIN_REPO" cat-file -e "$pf_oid" 2>/dev/null || pf_oids="$pf_oids $pf_oid"
+          # A path absent at one revision is fine (added or deleted file).
+          pf_oid=$(GIT_NO_LAZY_FETCH=1 git -C "$MAIN_REPO" rev-parse -q --verify "$pf_rev:$pf_path" 2>/dev/null) || continue
+          pf_oids="$pf_oids $pf_oid"
         done
       done <<<"$overlap"
       # shellcheck disable=SC2086
-      [ -z "$pf_oids" ] || timeout --kill-after=5 20 git -C "$MAIN_REPO" fetch -q --no-tags --no-write-fetch-head origin $pf_oids >/dev/null 2>&1 || true
+      [ -z "$pf_oids" ] || timeout --kill-after=5 "$HYDRATE_TIMEOUT" git -C "$MAIN_REPO" fetch -q --no-tags --no-write-fetch-head origin $pf_oids >/dev/null 2>&1 || hyd_fail=1
     fi
-    hres=$(timeout --kill-after=5 "$OVERLAP_TIMEOUT" python3 -I "$SCRIPT_DIR/pm-admit-hunk-overlap.py" --repo "$MAIN_REPO" --base "$base" --pr "$head" --main "$main" --window 20 2>/dev/null) || hrc=$?
-    if { [ "$hrc" = 0 ] && [[ "$hres" =~ ^(overlap\ [1-9][0-9]*\ (hunk|symbol)|no_overlap\ 0\ none)\ [^[:space:]]+$ ]]; } ||
-       { [ "$hrc" = 3 ] && [[ "$hres" =~ ^unknown\ 0\ (ownership|none)\ [^[:space:]]+$ ]]; }; then
-      read -r hdec hn basis nearest <<<"$hres"
-    else hdec=unknown; fi
+    if [ "$hyd_fail" = 1 ]; then
+      hdec=unknown
+    else
+      hres=$(timeout --kill-after=5 "$OVERLAP_TIMEOUT" python3 -I "$SCRIPT_DIR/pm-admit-hunk-overlap.py" --repo "$MAIN_REPO" --base "$base" --pr "$head" --main "$main" --window 20 2>/dev/null) || hrc=$?
+      if { [ "$hrc" = 0 ] && [[ "$hres" =~ ^(overlap\ [1-9][0-9]*\ (hunk|symbol)|no_overlap\ 0\ none)\ [^[:space:]]+$ ]]; } ||
+         { [ "$hrc" = 3 ] && [[ "$hres" =~ ^unknown\ 0\ (ownership|none)\ [^[:space:]]+$ ]]; }; then
+        read -r hdec hn basis nearest <<<"$hres"
+      else hdec=unknown; fi
+    fi
   fi
   if [ "$mergeable" = CONFLICTING ]; then
     rc=1

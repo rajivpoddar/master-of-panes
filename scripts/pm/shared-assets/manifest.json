@@ -495,7 +495,7 @@
       "dependency_status": "closed",
       "mode": 493,
       "ownership_class": "shared-ci-admission",
-      "sha256": "48b2a51c1f050594b91eae2510f6a8fc0b64dfb37d399ac1fc82979bdd980674",
+      "sha256": "d65f7d772a6de2c0af5e441c03f91b6bb9e6c3d2874c2d634bd33156afb47350",
       "source_path": "claude/scripts/ci/pm-admit-ci.sh"
     },
     {
