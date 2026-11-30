@@ -2824,7 +2824,7 @@ proxy_agent_resolve_type
 REVIEW_CAP_HELPER="$(dirname "$0")/proxy-review-cap.py"
 proxy_agent_review_cap() {
   case "$TYPE" in
-    pm-admission-reviewer|hd-proof-qa|hd-builder|codex-code-reviewer)  # hd-builder / codex-code-reviewer: stage code (2-round Codex code-review cap, Rajiv 2026-11-30 retro #15261)
+    pm-admission-reviewer|hd-proof-qa)
       local rc=0
       if [[ -r "$REVIEW_CAP_HELPER" ]]; then
         PROXY_REVIEW_CAP_CALLER=proxy-agent python3 -I "$REVIEW_CAP_HELPER" "$1" "$TYPE" "$ROLE_BRIEF" || rc=$?
