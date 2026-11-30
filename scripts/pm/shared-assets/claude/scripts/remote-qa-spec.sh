@@ -606,7 +606,8 @@ qa_net() {
 # the PRIOR run's llm-onmiss.txt, out/llm-ledger.json and llm-join.txt (artifacts are preserved, never deleted, and the box fetch does not
 # replace files that already exist), so file presence proves nothing. Bound by a per-invocation run id: cleanup() writes this run's report
 # under names that carry its run_id (llm-ledger.<run_id>.json, llm-onmiss.<run_id>.txt, llm-join.<run_id>.txt; the ledger is read from the
-# box only after capture-report succeeded this run). A run id is unique per invocation, so those names cannot pre-exist from an earlier run.
+# box from this run's own run-specific path whenever capture-report wrote it, including after a typed nonzero terminal; see onmiss_report_handoff).
+# A run id is unique per invocation, so those names cannot pre-exist from an earlier run.
 # onmiss_label OUT RC [RUN_ID] -> sets ONMISS_{LABEL,VERDICT,REASON,RC,CAPTURES,PUBLISHED,BOUND,JOIN,MATCH}. RUN_ID defaults to $run_id.
 #  (1) No box acquired is authoritative and reads NOTHING: ON_MISS_NOT_RUN / QA_ONMISS_BOX_NOT_ACQUIRED, no counts, whatever the dir holds.
 #  (2) Acquired box with a run id: only that run's own files are read; absent -> QA_ONMISS_REPORT_MISSING (fail closed). A malformed run
@@ -745,6 +746,38 @@ qa_spec_fetch() {
   return 0
 }
 # QA_SPEC_FETCH_END
+# CTO REVISE on 3e6f79b6 (C0ALZJHGE49 thread 1796002300.139049, ts 1796006235.518589): capture_report writes the ledger and THEN exits nonzero for
+# a typed terminal (QA_ONMISS_NO_RESEND, cap, uncertain spend), so gating the copy on that exit dropped the current-run capture + spend evidence
+# (the charged upper bound needed to reconcile a no-resend result). The remote report now goes to a FRESH run-specific box path (named by this
+# run's unique id and cleared first, so nothing can pre-exist there) and that exact path is retrieved whenever it was written, whatever the exit
+# code. The terminal failure is kept (rc=1 stays and the typed terminal wins in onmiss_label); a path that was not written (capture-report died
+# before writing, or a pooled box still holding an earlier lease's ledger under another name) copies nothing and fails closed REPORT_MISSING.
+# Runs in cleanup()'s scope: rc is cleanup's own. (ONMISS_HANDOFF_BEGIN/END delimit it for the stub proof.)
+# ONMISS_HANDOFF_BEGIN
+onmiss_report_handoff() {
+  local report_remote="/root/qa/out/llm-ledger.$run_id.json" part="$out/llm-ledger.$run_id.json.part"
+  qa_rsh "rm -f '$report_remote'" >/dev/null 2>&1
+  if [ -n "$exact_manifest" ]; then
+    # Report container: ONLY a freshly minted prefix-scoped five-minute session, piped to a mode-600 box file that the
+    # controller deletes on read (no shared secret mount, no fallback). Minted now, after the leg, never at launcher startup.
+    python3 -I "$modal_helper" mint-session --kind report --box "$box" --head "$head" --spend-box "$exact_spend_box" --run-id "$run_id" --ids "$out/onmiss-ids.json" --exact-manifest "$exact_manifest" \
+      | qa_rsh "umask 077; cat > /root/qa/scoped-report-session.json" >"$out/llm-report-session.log" 2>&1 || { rc=1; echo 'QA_SCOPED_REPORT_SESSION_FAILED' >>"$out/llm-report-session.log"; }
+    qa_rsh "set -e; source /root/qa/modal.env; export REMOTE_BOX=1; python3 -I /root/qa/modal-lane.py capture-report --box '$box' --root '$remote' --output '$report_remote' --run-id '$run_id' $llm_onmiss$exact_args --session-file /root/qa/scoped-report-session.json" >"$out/llm-report.log" 2>&1 || rc=1
+    qa_rsh "rm -f /root/qa/scoped-report-session.json" >/dev/null 2>&1
+  else
+    qa_rsh "set -e; source /root/qa/modal.env; export REMOTE_BOX=1; python3 -I /root/qa/modal-lane.py capture-report --box '$box' --root '$remote' --output '$report_remote' --run-id '$run_id' $llm_onmiss" >"$out/llm-report.log" 2>&1 || rc=1
+  fi
+  grep -E '^QA_ONMISS_(REPORT|TERMINAL)' "$out/llm-report.log" >"$out/llm-onmiss.txt" || true
+  # Current-run evidence (see onmiss_label): this run's terminal lines and this run's ledger from its own run-specific box path. Names carry the
+  # run_id; prior artifacts are never touched. Retrieved even after a nonzero capture-report exit (a typed terminal writes first, then fails).
+  cp "$out/llm-onmiss.txt" "$out/llm-onmiss.$run_id.txt" 2>/dev/null || true
+  if qa_rsh "cat '$report_remote'" >"$part" 2>/dev/null && [ -s "$part" ]; then
+    mv "$part" "$out/llm-ledger.$run_id.json"
+  else
+    rm -f "$part"
+  fi
+}
+# ONMISS_HANDOFF_END
 cleanup() {
   local rc=$? down_rc=0
   [ -z "$cleanup_running" ] || return
@@ -755,24 +788,7 @@ cleanup() {
       "$rtb" run-file "$box" "$runtime" "$slot" "$head" "$spec" cleanup "$legs" "$test_line" "$project" "$with_deps" "$prod_build" "$trace" '' '' '' strict "$run_id" >"$out/final-cleanup.log" 2>&1 || { rc=1; echo 'CONFIG_RESTORE_FAILED: manual dev-config reconciliation required (see final-cleanup.log)' >&2; }
       if [ -n "$llm_onmiss" ] && [ "$modal_registered" = 1 ]; then
         # SAME controller report as the capture lane: lease-scoped view of the durable spend ledgers; on-miss never publishes.
-        local report_ok=1
-        if [ -n "$exact_manifest" ]; then
-          # Report container: ONLY a freshly minted prefix-scoped five-minute session, piped to a mode-600 box file that the
-          # controller deletes on read (no shared secret mount, no fallback). Minted now, after the leg, never at launcher startup.
-          python3 -I "$modal_helper" mint-session --kind report --box "$box" --head "$head" --spend-box "$exact_spend_box" --run-id "$run_id" --ids "$out/onmiss-ids.json" --exact-manifest "$exact_manifest" \
-            | qa_rsh "umask 077; cat > /root/qa/scoped-report-session.json" >"$out/llm-report-session.log" 2>&1 || { rc=1; echo 'QA_SCOPED_REPORT_SESSION_FAILED' >>"$out/llm-report-session.log"; }
-          qa_rsh "set -e; source /root/qa/modal.env; export REMOTE_BOX=1; python3 -I /root/qa/modal-lane.py capture-report --box '$box' --root '$remote' --output /root/qa/out/llm-ledger.json --run-id '$run_id' $llm_onmiss$exact_args --session-file /root/qa/scoped-report-session.json" >"$out/llm-report.log" 2>&1 || { rc=1; report_ok=0; }
-          qa_rsh "rm -f /root/qa/scoped-report-session.json" >/dev/null 2>&1
-        else
-        qa_rsh "set -e; source /root/qa/modal.env; export REMOTE_BOX=1; python3 -I /root/qa/modal-lane.py capture-report --box '$box' --root '$remote' --output /root/qa/out/llm-ledger.json --run-id '$run_id' $llm_onmiss" >"$out/llm-report.log" 2>&1 || { rc=1; report_ok=0; }
-        fi
-        grep -E '^QA_ONMISS_(REPORT|TERMINAL)' "$out/llm-report.log" >"$out/llm-onmiss.txt" || true
-        # Current-run evidence (see onmiss_label): this run's terminal lines and, only if capture-report succeeded NOW (a pooled box may still
-        # hold an earlier lease's ledger), this run's ledger copied from the box. Names carry the run_id; prior artifacts are never touched.
-        cp "$out/llm-onmiss.txt" "$out/llm-onmiss.$run_id.txt" 2>/dev/null || true
-        if [ "$report_ok" = 1 ] && qa_rsh "cat /root/qa/out/llm-ledger.json" >"$out/llm-ledger.$run_id.json.part" 2>/dev/null && [ -s "$out/llm-ledger.$run_id.json.part" ]; then
-          mv "$out/llm-ledger.$run_id.json.part" "$out/llm-ledger.$run_id.json"
-        fi
+        onmiss_report_handoff
       fi
       local fetch_rc=0
       qa_spec_fetch >>"$out/fetch.log" 2>&1 || fetch_rc=$?

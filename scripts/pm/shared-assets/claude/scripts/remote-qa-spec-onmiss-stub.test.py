@@ -165,7 +165,7 @@ check('llm_onmiss starts empty; set by the --on-miss/--on-miss-exact flags or th
       and 'if [ -z "$llm_onmiss$strict_manifest$exact_manifest" ]' in SPEC_SH
       and '"${CI:-0}" != 1' in SPEC_SH)
 si = {name: SPEC_SH.find(name) for name in ('QA_ONMISS_EXACT_BOUND', 'scoped_arm_loop & arm_pid=$!', 'mint-session --kind report', 'qa_spec_fetch >>"$out/fetch.log"')}
-cs, ce = SPEC_SH.index('cleanup() {'), SPEC_SH.index('trap cleanup EXIT')
+cs, ce = SPEC_SH.index('# ONMISS_HANDOFF_BEGIN'), SPEC_SH.index('trap cleanup EXIT')  # the report handoff + cleanup(), both run after the leg
 check('exact wiring: sessions armed only after prepare bound the manifest digest, report session minted in cleanup (after the leg), no shared secret anywhere',
       all(v > 0 for v in si.values()) and si['QA_ONMISS_EXACT_BOUND'] < si['scoped_arm_loop & arm_pid=$!'] and cs < si['mint-session --kind report'] < ce
       and 'heydonna-r2-credentials' not in SPEC_SH and 'LLM_FIXTURE_R2' not in SPEC_SH and 'R2_SECRET' not in SPEC_SH, str(si))
@@ -192,7 +192,7 @@ check('exact wiring: the manifest and canary receipt are validated before any le
 for cmd in ('register --box "$box" --ttl "$ttl_seconds" $llm_onmiss',
             "modal-lane.py overlay --root '$remote' --box '$box' --run-id '$run_id' $llm_onmiss",
             "modal-lane.py prepare --box '$box' --root '$remote' --config /root/qa/config.json --run-id '$run_id' $llm_onmiss",
-            "modal-lane.py capture-report --box '$box' --root '$remote' --output /root/qa/out/llm-ledger.json --run-id '$run_id' $llm_onmiss"):
+            "modal-lane.py capture-report --box '$box' --root '$remote' --output '$report_remote' --run-id '$run_id' $llm_onmiss"):
     check('spec passes the flag to the shared controller: ' + cmd.split(' --')[0].split()[-1], cmd in SPEC_SH)
 check('capture lane uses the same controller commands (register/overlay/prepare/capture-report + $llm_onmiss)',
       all(s in CAPTURE_SH for s in ('modal-lane.py overlay', 'modal-lane.py prepare', 'modal-lane.py capture-report', '$llm_onmiss')))
@@ -385,9 +385,84 @@ check('REVISE (typed terminal in this run\'s evidence): lane-fail reason carried
 o, _ = label_rid(RID_NEW, files={'llm-ledger.%s.json' % RID_NEW: json.dumps(dict(clean, attempts={}))}, prior=True)
 o2, _ = label_rid(RID_NEW, files={'llm-ledger.%s.json' % RID_NEW: json.dumps(dict(clean, attempts={}))}, prior=False)
 check('REVISE: prior artifacts in the dir do not change the verdict for the same run evidence', o == o2, '%s vs %s' % (o, o2))
-check('cleanup binds evidence to this invocation: writes run-named ledger/terminal/join, gates the ledger on a successful capture-report, passes "$run_id"',
+check('cleanup binds evidence to this invocation: writes run-named ledger/terminal/join, takes the ledger from a run-specific box path (not gated on the report exit code), passes "$run_id"',
       'onmiss_label "$out" "$rc" "$run_id"' in SPEC_SH and 'llm-ledger.$run_id.json' in SPEC_SH and 'llm-onmiss.$run_id.txt' in SPEC_SH
-      and 'llm-join.$run_id.txt' in SPEC_SH and 'report_ok=0' in SPEC_SH and '--report "$out/llm-ledger.$run_id.json"' in SPEC_SH)
+      and 'llm-join.$run_id.txt' in SPEC_SH and 'report_ok' not in SPEC_SH and '--output /root/qa/out/llm-ledger.json' not in SPEC_SH
+      and 'report_remote="/root/qa/out/llm-ledger.$run_id.json"' in SPEC_SH and '--report "$out/llm-ledger.$run_id.json"' in SPEC_SH)
+# 2026-11-30 (CTO REVISE on 3e6f79b6, C0ALZJHGE49 thread 1796002300.139049, ts 1796006235.518589): capture_report writes the current ledger and THEN exits
+# nonzero for a typed terminal (QA_ONMISS_NO_RESEND). The cleanup handoff must still retrieve that ledger (charged upper bound, captures), keep the
+# terminal failure, and refuse missing or stale evidence. Executes the DEPLOYED onmiss_report_handoff + onmiss_label against a fake box whose
+# capture-report mimics the real order (write --output, print the typed lines, exit nonzero). No live box.
+_cr = Path(SCRIPTS / 'remote-qa-modal.py').read_text()
+_cr = _cr[_cr.index('def capture_report('):_cr.index('def emit_report(')]
+check('reality pin: the deployed capture_report writes its --output BEFORE emit_report raises the typed terminal (the fake box below mirrors that order)',
+      0 < _cr.index('output.write_text(') < _cr.index('emit_report(report, run_id)'))
+HANDOFF_FN = SPEC_SH[SPEC_SH.index('# ONMISS_HANDOFF_BEGIN'):SPEC_SH.index('# ONMISS_HANDOFF_END')]
+FAKEBOX = Path(tempfile.mkdtemp()) / 'fakebox.py'
+FAKEBOX.write_text(r'''
+import json, os, re, sys
+cmd = sys.argv[1]; root = os.environ['FAKE_BOXDIR']; mode = os.environ['FAKE_MODE']
+mp = lambda p: root + p
+def quoted_path(after):
+    m = re.search(after + r"\s+'?(/root/qa/[^\s']+)'?", cmd); return m.group(1)
+if cmd.startswith('rm -f '):
+    p = mp(re.search(r"rm -f '?(/root/qa/[^\s']+)'?", cmd).group(1))
+    if os.path.exists(p): os.remove(p)
+    sys.exit(0)
+if cmd.startswith('cat '):
+    p = mp(quoted_path('cat'))
+    if not os.path.exists(p): sys.stderr.write('cat: no such file\n'); sys.exit(1)
+    sys.stdout.write(open(p).read()); sys.exit(0)
+if 'capture-report' in cmd:
+    out = mp(quoted_path('--output'))
+    rep = {'mode': 'capture-on-miss', 'attempts': {'a1': {}}, 'fixtures_written': [], 'charged_upper_bound_usd': 0.42,
+           'estimated_cost_usd': 0.4, 'canonical_fixture_keys': [], 'onmiss': {'live_calls': 1}}
+    if mode == 'died':
+        sys.stderr.write('Traceback: R2 unreachable before the report was written\n'); sys.exit(1)
+    if mode == 'terminal': rep['terminal_reason'] = 'QA_ONMISS_NO_RESEND'
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    open(out, 'w').write(json.dumps(rep, indent=2) + '\n')
+    print('QA_CAPTURE_REPORT run_id=remote-qa-x estimated_cost_usd=0.4 charged_upper_bound_usd=0.42')
+    print('QA_ONMISS_REPORT ' + json.dumps(rep['onmiss'], sort_keys=True))
+    if mode == 'terminal':
+        print('QA_ONMISS_TERMINAL reason=QA_ONMISS_NO_RESEND'); sys.exit(1)
+    sys.exit(0)
+sys.exit(0)
+''')
+def handoff(mode, seed_stale=False, rid=RID_NEW):
+    """Run the deployed cleanup handoff for one fake box; returns (labeler line, out dir, box dir)."""
+    box = Path(tempfile.mkdtemp()); out = Path(tempfile.mkdtemp()); (out / 'out').mkdir()
+    if seed_stale:  # an earlier lease's ledger on a pooled box (legacy name, other run id, and a leftover at THIS run's path), plus a stale local one
+        stale = json.dumps({'mode': 'capture-on-miss', 'attempts': {'o1': {}, 'o2': {}}, 'charged_upper_bound_usd': 9.99})
+        for name in ('llm-ledger.json', 'llm-ledger.%s.json' % RID_OLD, 'llm-ledger.%s.json' % rid):
+            (box / 'root/qa/out').mkdir(parents=True, exist_ok=True); (box / 'root/qa/out' / name).write_text(stale)
+        (out / 'out/llm-ledger.json').write_text(stale); (out / ('llm-ledger.%s.json' % RID_OLD)).write_text(stale)
+    script = ('set +e\nqa_rsh() { python3 -I "$FAKEBOX" "$1"; }\nrun_id="$1"; out="$2"; box=b; remote=/root/x; llm_onmiss=--on-miss; exact_manifest=""; rc=0\n'
+              + HANDOFF_FN + fn + '\nonmiss_report_handoff\nonmiss_label "$out" "$rc" "$run_id"\n'
+              'echo "$ONMISS_VERDICT|$ONMISS_LABEL|$ONMISS_RC|$ONMISS_REASON|$ONMISS_CAPTURES|$ONMISS_BOUND|handoff_rc=$rc"')
+    o = subprocess.run(['bash', '-c', script, '_', rid, str(out)], capture_output=True, text=True,
+                       env=dict(os.environ, FAKEBOX=str(FAKEBOX), FAKE_BOXDIR=str(box), FAKE_MODE=mode)).stdout.strip().splitlines()
+    return (o[-1] if o else ''), out, box
+o, d_out, _ = handoff('terminal')
+got = d_out / ('llm-ledger.%s.json' % RID_NEW)
+check('CTO REVISE 3e6f79b6: a typed terminal (nonzero charge, QA_ONMISS_NO_RESEND, capture-report exits nonzero) keeps the SAME failed verdict AND carries the charge',
+      o == 'lane-fail|ON_MISS_TERMINAL|1|QA_ONMISS_NO_RESEND|1|0.42|handoff_rc=1', o)
+check('the terminal run\'s current ledger (capture count + charged upper bound) is retrieved from the run-specific path and its terminal line recorded',
+      got.exists() and json.loads(got.read_text())['charged_upper_bound_usd'] == 0.42 and 'QA_ONMISS_TERMINAL reason=QA_ONMISS_NO_RESEND' in (d_out / ('llm-onmiss.%s.txt' % RID_NEW)).read_text(), str(got.exists()))
+o, d_out, _ = handoff('terminal', seed_stale=True)
+check('terminal + stale ledgers on the box and in the reused --out: still this run\'s 0.42/1 capture, never the stale 9.99/2',
+      o == 'lane-fail|ON_MISS_TERMINAL|1|QA_ONMISS_NO_RESEND|1|0.42|handoff_rc=1' and json.loads((d_out / ('llm-ledger.%s.json' % RID_NEW)).read_text())['charged_upper_bound_usd'] == 0.42, o)
+o, _, _ = handoff('clean')
+check('control: a clean zero-exit report is still retrieved and labelled ON_MISS_CAPTURED with the charge', o == 'ON_MISS_CAPTURED|ON_MISS_CAPTURED|0||1|0.42|handoff_rc=0', o)
+o, d_out, _ = handoff('died', seed_stale=True)
+check('stale-ledger control: capture-report died before writing; stale legacy/other-run/leftover ledgers are NOT adopted -> fail closed QA_ONMISS_REPORT_MISSING, no charge',
+      o == 'lane-fail|ON_MISS_UNVERIFIED|1|QA_ONMISS_REPORT_MISSING|unknown|unknown|handoff_rc=1' and not (d_out / ('llm-ledger.%s.json' % RID_NEW)).exists(), o)
+o, d_out, _ = handoff('died')
+check('missing-evidence control: report never written -> REPORT_MISSING (nothing copied, no .part left behind)',
+      o.startswith('lane-fail|ON_MISS_UNVERIFIED|1|QA_ONMISS_REPORT_MISSING') and not list(d_out.glob('llm-ledger.%s.json*' % RID_NEW)), o)
+# no-box control is unchanged: cleanup never reaches the handoff without a box, and the labeler reads nothing (covered by label_rid(nobox=True) above)
+o, _ = label_rid(RID_NEW, nobox=True, files={'llm-ledger.%s.json' % RID_NEW: json.dumps(dict(clean, charged_upper_bound_usd=0.42))})
+check('no-box control kept: ON_MISS_NOT_RUN / QA_ONMISS_BOX_NOT_ACQUIRED even when a ledger with a charge is present in the dir', o == 'lane-fail|ON_MISS_NOT_RUN|1|QA_ONMISS_BOX_NOT_ACQUIRED|unknown', o)
 o = label(dict(clean, canonical_fixture_keys=['fixtures/x'], fixtures_written=['fixtures/x']))
 check('S161: a report with guarded canonical publication is still ON_MISS_CAPTURED (the pre-S161 zero-canonical-write pin is retired)',
       o.startswith('ON_MISS_CAPTURED|ON_MISS_CAPTURED|0|'), o)
