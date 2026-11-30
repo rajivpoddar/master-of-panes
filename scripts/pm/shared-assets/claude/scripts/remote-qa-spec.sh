@@ -602,23 +602,49 @@ qa_net() {
   [ ! -s "$out/ssh-retry.err" ] || cat "$out/ssh-retry.err" >&2
   return "$rc"
 }
-# onmiss_label OUT RC -> sets ONMISS_{LABEL,VERDICT,REASON,RC,CAPTURES,BOUND}. Pure over <out>/llm-onmiss.txt + <out>/out/llm-ledger.json
-# (the controller's capture-report). A run with any live capture is ON_MISS_CAPTURED, never a strict-replay pass; a typed
-# QA_ONMISS_* terminal or a missing/unreadable report fails closed. (ONMISS_LABEL_BEGIN/END delimit it for the stub proof.)
+# Current-run evidence (CTO REVISE on 41fed297, C0ALZJHGE49 thread 1796002300.139049, ts 1796004932.690299): a reused --out dir still holds
+# the PRIOR run's llm-onmiss.txt, out/llm-ledger.json and llm-join.txt (artifacts are preserved, never deleted, and the fetch publishes
+# without replacing), so file presence proves nothing. Every invocation mints a fresh run_id; the cleanup writes ONE receipt whose NAME
+# carries that run_id (llm-run-receipt.<run_id>.txt) and whose lines bind the evidence by sha256: the ledger as the box wrote it
+# (hashed on the box before teardown), the terminal file and the join file as this run wrote them. The labeler accepts an artifact
+# only when its bytes match that receipt, so a stale file can never stand in for a missing report.
+# onmiss_bind_receipt OUT RUN_ID LEDGER_REMOTE_SHA256 (empty = no ledger on the box); onmiss_bind_join OUT RUN_ID (after verify-join).
+# onmiss_label OUT RC [RUN_ID] -> sets ONMISS_{LABEL,VERDICT,REASON,RC,CAPTURES,PUBLISHED,BOUND,JOIN,MATCH}. Order: (1) no box acquired is
+# authoritative and reads NOTHING; (2) acquired box: only receipt-bound evidence is read; a missing or mismatched report fails closed
+# (QA_ONMISS_REPORT_MISSING); a typed QA_ONMISS_* terminal or an unproven exact capture also fails closed. A run with any live capture
+# is ON_MISS_CAPTURED, never a strict-replay pass. (ONMISS_LABEL_BEGIN/END delimit it for the stub proof.)
 # ONMISS_LABEL_BEGIN
+onmiss_sha() { shasum -a 256 "$1" 2>/dev/null | cut -d' ' -f1; }
+onmiss_bind_receipt() {
+  local out="$1" rid="$2" lsha="${3:-}"
+  printf 'run_id=%s\nledger_remote_sha256=%s\nonmiss_sha256=%s\n' "$rid" "$lsha" "$(onmiss_sha "$out/llm-onmiss.txt")" >"$out/llm-run-receipt.$rid.txt"
+}
+onmiss_bind_join() {
+  printf 'join_sha256=%s\n' "$(onmiss_sha "$1/llm-join.txt")" >>"$1/llm-run-receipt.$2.txt"
+}
 onmiss_label() {
-  local out="$1"
-  ONMISS_RC="$2"; ONMISS_REASON=$(sed -n 's/^QA_ONMISS_TERMINAL reason=//p' "$out/llm-onmiss.txt" 2>/dev/null | head -1)
-  ONMISS_CAPTURES=$(python3 -I -c 'import json,sys; r=json.load(open(sys.argv[1])); assert r.get("mode")=="capture-on-miss"; print(len(r.get("attempts") or {}))' "$out/out/llm-ledger.json" 2>/dev/null || echo unknown)
+  local out="$1" rid="${3:-${run_id:-}}" rcpt want ledger="$1/llm-ledger.unbound" terminal="$1/llm-onmiss.unbound" join="$1/llm-join.unbound"
+  ONMISS_RC="$2"; ONMISS_REASON=''; ONMISS_CAPTURES=unknown; ONMISS_PUBLISHED=unknown; ONMISS_BOUND=unknown; ONMISS_JOIN=''; ONMISS_MATCH=0
+  # No box was ever acquired (rtb up failed, e.g. RTB_POOL_BUSY): no spec or proxy ran, so there is no current-run report to read, and any
+  # report left in a reused --out belongs to an earlier run. Say that, before reading anything (2026-11-30: 6 runs on #15026/#15085/#15194
+  # read as a passing spec with a lost report; 41fed297 still let a reused clean --out dir surface the old ON_MISS_REPLAY_ONLY).
+  if [ "${qa_no_box:-}" = 1 ]; then
+    ONMISS_LABEL=ON_MISS_NOT_RUN; ONMISS_REASON=QA_ONMISS_BOX_NOT_ACQUIRED; ONMISS_RC=1; ONMISS_VERDICT=lane-fail; return 0
+  fi
+  rcpt="$out/llm-run-receipt.$rid.txt"
+  if [[ "$rid" =~ ^qa-spec-[0-9]{8}T[0-9]{6}Z-[0-9]+$ ]] && [ -f "$rcpt" ] && [ "$(sed -n 's/^run_id=//p' "$rcpt" | head -1)" = "$rid" ]; then
+    want=$(sed -n 's/^onmiss_sha256=//p' "$rcpt" | head -1); [ -z "$want" ] || [ "$(onmiss_sha "$out/llm-onmiss.txt")" != "$want" ] || terminal="$out/llm-onmiss.txt"
+    want=$(sed -n 's/^ledger_remote_sha256=//p' "$rcpt" | head -1); [ -z "$want" ] || [ "$(onmiss_sha "$out/out/llm-ledger.json")" != "$want" ] || ledger="$out/out/llm-ledger.json"
+    want=$(sed -n 's/^join_sha256=//p' "$rcpt" | head -1); [ -z "$want" ] || [ "$(onmiss_sha "$out/llm-join.txt")" != "$want" ] || join="$out/llm-join.txt"
+  fi
+  ONMISS_REASON=$(sed -n 's/^QA_ONMISS_TERMINAL reason=//p' "$terminal" 2>/dev/null | head -1)
+  ONMISS_CAPTURES=$(python3 -I -c 'import json,sys; r=json.load(open(sys.argv[1])); assert r.get("mode")=="capture-on-miss"; print(len(r.get("attempts") or {}))' "$ledger" 2>/dev/null || echo unknown)
   # S161: valid on-miss replies are published canonical PUT-if-absent; report how many keys were written.
-  ONMISS_PUBLISHED=$(python3 -I -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("fixtures_written") or []))' "$out/out/llm-ledger.json" 2>/dev/null || echo unknown)
-  ONMISS_BOUND=$(python3 -I -c 'import json,sys; print(round(json.load(open(sys.argv[1])).get("charged_upper_bound_usd",0),6))' "$out/out/llm-ledger.json" 2>/dev/null || echo unknown)
-  ONMISS_JOIN=$(sed -n 's/^QA_ONMISS_JOIN_RESULT status=\([A-Z_]*\).*/\1/p' "$out/llm-join.txt" 2>/dev/null | head -1)
-  ONMISS_MATCH=$(python3 -I -c 'import json,sys; print(int((json.load(open(sys.argv[1])).get("exact") or {}).get("readback_match", 0)))' "$out/out/llm-ledger.json" 2>/dev/null || echo 0)
+  ONMISS_PUBLISHED=$(python3 -I -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("fixtures_written") or []))' "$ledger" 2>/dev/null || echo unknown)
+  ONMISS_BOUND=$(python3 -I -c 'import json,sys; print(round(json.load(open(sys.argv[1])).get("charged_upper_bound_usd",0),6))' "$ledger" 2>/dev/null || echo unknown)
+  ONMISS_JOIN=$(sed -n 's/^QA_ONMISS_JOIN_RESULT status=\([A-Z_]*\).*/\1/p' "$join" 2>/dev/null | head -1)
+  ONMISS_MATCH=$(python3 -I -c 'import json,sys; print(int((json.load(open(sys.argv[1])).get("exact") or {}).get("readback_match", 0)))' "$ledger" 2>/dev/null || echo 0)
   if [ -n "$ONMISS_REASON" ]; then ONMISS_LABEL=ON_MISS_TERMINAL; ONMISS_RC=1
-  # No box was ever acquired (rtb up failed, e.g. RTB_POOL_BUSY): no spec or proxy ran, so there is no ledger to read. Say that, not
-  # "report missing" next to a legs=GREEN plan line (2026-11-30: 6 runs on #15026/#15085/#15194 read as a passing spec with a lost report).
-  elif [ "$ONMISS_CAPTURES" = unknown ] && [ "${qa_no_box:-}" = 1 ]; then ONMISS_LABEL=ON_MISS_NOT_RUN; ONMISS_REASON=QA_ONMISS_BOX_NOT_ACQUIRED; ONMISS_RC=1
   elif [ "$ONMISS_CAPTURES" = unknown ]; then ONMISS_LABEL=ON_MISS_UNVERIFIED; ONMISS_REASON=QA_ONMISS_REPORT_MISSING; ONMISS_RC=1
   elif [ "$ONMISS_CAPTURES" -gt 0 ]; then ONMISS_LABEL=ON_MISS_CAPTURED
   else ONMISS_LABEL=ON_MISS_REPLAY_ONLY; fi
@@ -751,6 +777,8 @@ cleanup() {
         qa_rsh "set -e; source /root/qa/modal.env; export REMOTE_BOX=1; python3 -I /root/qa/modal-lane.py capture-report --box '$box' --root '$remote' --output /root/qa/out/llm-ledger.json --run-id '$run_id' $llm_onmiss" >"$out/llm-report.log" 2>&1 || rc=1
         fi
         grep -E '^QA_ONMISS_(REPORT|TERMINAL)' "$out/llm-report.log" >"$out/llm-onmiss.txt" || true
+        # Bind this run's report to its run_id: hash the ledger on the box (before teardown) and the terminal file as written now.
+        onmiss_bind_receipt "$out" "$run_id" "$(qa_rsh "sha256sum /root/qa/out/llm-ledger.json 2>/dev/null | cut -d' ' -f1" 2>/dev/null | tr -d '[:space:]' | grep -E '^[0-9a-f]{64}$' || true)"
       fi
       local fetch_rc=0
       qa_spec_fetch >>"$out/fetch.log" 2>&1 || fetch_rc=$?
@@ -761,6 +789,7 @@ cleanup() {
         # the approval pinned. Anything missing or different is a named status, never a pass.
         python3 -I "$modal_helper" verify-join --report "$out/out/llm-ledger.json" --trace "$out/out/langsmith-trace.json" --run-id "$run_id" --exact-manifest "$exact_manifest" --output "$out/out/llm-join.json" >"$out/llm-join.txt" 2>&1
         cat "$out/llm-join.txt"
+        onmiss_bind_join "$out" "$run_id"
         if [ "$exact_profile" != m15-langsmith ]; then
           # Fixture capture is SEPARATE from the spec's own PASS: this verdict certifies the one approved capture only.
           echo "EXACT_PROFILE name=$exact_profile fixture_capture=$(sed -n 's/^QA_ONMISS_JOIN_RESULT status=\([A-Z_]*\).*/\1/p' "$out/llm-join.txt" | head -1) spec_ac_pass=NOT_ASSESSED (the spec's AC1 needs its own full strict replay on the private template; a fixture capture is never an AC1 PASS)" | tee -a "$out/lane.txt"
@@ -822,7 +851,7 @@ cleanup() {
       qa_no_box=1
       echo "QA_BOX_NOT_ACQUIRED playwright_ran=no detail=$(tail -n 1 "$out/up.log" 2>/dev/null | cut -c1-200)" | tee -a "$out/lane.txt" >&2
     fi
-    onmiss_label "$out" "$rc"; rc=$ONMISS_RC; verdict=$ONMISS_VERDICT; reason=$ONMISS_REASON
+    onmiss_label "$out" "$rc" "$run_id"; rc=$ONMISS_RC; verdict=$ONMISS_VERDICT; reason=$ONMISS_REASON
     echo "LLM_MODE=$(llm_label) label=$ONMISS_LABEL live_captures=$ONMISS_CAPTURES charged_upper_bound_usd=$ONMISS_BOUND${exact_manifest:+ exact_manifest_sha256=$exact_digest readback_match=$ONMISS_MATCH join=$ONMISS_JOIN}${reason:+ reason=$reason} payloads=staged+canonical-put-if-absent canonical_writes=$ONMISS_PUBLISHED" | tee -a "$out/lane.txt"
   fi
   if [ "$media_status" = PARTIAL ]; then
