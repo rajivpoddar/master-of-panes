@@ -675,7 +675,7 @@
       "dependency_status": "closed",
       "mode": 493,
       "ownership_class": "shared-claude-issue-contract-ledger",
-      "sha256": "7759c4b259c8a7f89ba775ca7eb60b53553d28528636873fa464bd2e16b67e7f",
+      "sha256": "f1d47670a27ee16faef737a7f2f44de28a638fa5eeab29b81139e40f6ea4f397",
       "source_path": "claude/scripts/issue-contract-ledger-hook.py"
     },
     {
