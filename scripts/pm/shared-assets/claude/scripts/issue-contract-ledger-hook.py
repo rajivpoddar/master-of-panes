@@ -624,12 +624,16 @@ def body_arg(parts: list[str]) -> str | None:
 
 
 def header_span(body: str) -> tuple[int, int] | None:
-    """Find one unambiguous, standalone Ready Pool comment (not a fenced example)."""
+    """Find one unambiguous, standalone Ready Pool comment (not a fenced example).
+
+    The close is either a standalone ``-->`` line or an inline ``-->`` ending the
+    last field line (``work_type: bug-->``), matching ready_pool_select.py.
+    """
     openings = list(re.finditer(r"<!--\s*ready-pool\b(?!-repair\b)", body, re.I))
     if not openings:
         return None
     opening = openings[0].start()
-    block = re.compile(r"^<!--[ \t]*ready-pool:[ \t]*\r?\n(.*?)^-->(?=\r?$)", re.I | re.M | re.S)
+    block = re.compile(r"^<!--[ \t]*ready-pool:[ \t]*\r?\n(.*?)-->(?=\r?$)", re.I | re.M | re.S)
     header = block.match(body, opening)
     prefix = body[:opening]
     if (len(openings) != 1 or not header or "<!--" in header[1] or "-->" in header[1]

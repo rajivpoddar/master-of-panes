@@ -8,11 +8,13 @@ GitHub call, or issue mutation occurs.
 """
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import shlex
 import stat
 import subprocess
+import sys
 from unittest.mock import Mock
 from pathlib import Path
 
@@ -336,6 +338,78 @@ def test_label_transition_distinguishes_repair_audit(tmp_path, wrapper, variant,
     assert (writer.call_count == 1) is expected, result
     if not expected:
         assert "ready_pool_header_unparseable" in result["message"]
+
+
+# Legacy Ready Pool header of heydonna-app#13156 as read from the live body on 2026-12-01
+# (gh issue view 13156 --json body): the close is INLINE on the last field line.
+LIVE_13156_HEAD = (
+    "<!-- qa-proof-schema: 1 -->\n"
+    "<!-- audit-bypass: internal-followup -->\n"
+    "<!-- ready-pool:\n"
+    "disposition: READY\n"
+    "priority: P1\n"
+    "lane: sync\n"
+    "branch_slug: storage-full-recovery\n"
+    "ac_summary: Preserve and recover retained edits when browser storage is full\n"
+    "claimable_slot_type: dev\n"
+    "blockers: #15105 (PR #15111 must merge first: it removes the legacy automatic-download callers; "
+    "PM 28 Nov per CTO re-plan ts 1795799856.282769)\n"
+    "blocked-by: none\n"
+    "holds: none\n"
+    "work_type: bug-->\n"
+)
+LIVE_13156_BODY = LIVE_13156_HEAD + "\n## Problem\nStorage-full recovery is unproven.\n\n" + LEDGER
+
+
+def load_hook(monkeypatch):
+    monkeypatch.syspath_prepend(str(PARSER.parent))
+    spec = importlib.util.spec_from_file_location("issue_contract_ledger_hook_under_test", PARSER)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.parametrize("eol", ["\n", "\r\n"])
+def test_header_span_accepts_inline_closed_legacy_header(monkeypatch, eol):
+    body = LIVE_13156_BODY.replace("\n", eol)
+    start, end = load_hook(monkeypatch).header_span(body)
+    assert body[start:end].startswith("<!-- ready-pool:") and body[start:end].endswith("work_type: bug-->")
+    assert body[end:].startswith(eol + eol + "## Problem")
+
+
+def test_label_writer_accepts_header_only_edit_on_inline_closed_header(tmp_path):
+    gh, val = shims(tmp_path, validator_ok=True, live_body=LIVE_13156_BODY)
+    path = tmp_path / "ready-pool-edit.md"
+    path.write_bytes(LIVE_13156_BODY.replace("holds: none", "holds: #15105 (PR #15111 must merge)").encode("utf-8"))
+    command = QUOTED_TEMPLATE.format(body=path) + " --add-label status:blocked"
+    for wrapper in (HOME_WRAPPER, APP_WRAPPER):
+        assert not blocked(run(wrapper, PARSER, val, gh, tmp_path, command))
+
+
+@pytest.mark.parametrize("live,new,reason", [
+    # No close at all: still a genuinely unclosed header.
+    (LIVE_13156_BODY.replace("work_type: bug-->", "work_type: bug"), LIVE_13156_BODY,
+     "ready_pool_header_unparseable"),
+    (LIVE_13156_BODY, LIVE_13156_BODY.replace("work_type: bug-->", "work_type: bug"),
+     "ready_pool_header_unparseable"),
+    # Unclosed header must not borrow the close of a later, separate comment.
+    (LIVE_13156_BODY.replace("work_type: bug-->", "work_type: bug") + "<!-- later note -->\n", LIVE_13156_BODY,
+     "ready_pool_header_unparseable"),
+    # A stray close inside the block is still ambiguous.
+    (LIVE_13156_BODY.replace("holds: none", "holds: none --> x"), LIVE_13156_BODY,
+     "ready_pool_header_unparseable"),
+    # An inline close does not widen the edit to issue text.
+    (LIVE_13156_BODY, LIVE_13156_BODY.replace("## Problem", "## Problems"),
+     "ready_pool_edit_changes_existing_issue_text"),
+])
+def test_label_writer_still_refuses_unclosed_or_ambiguous_inline_header(tmp_path, live, new, reason):
+    gh, val = shims(tmp_path, validator_ok=True, live_body=live)
+    path = tmp_path / "candidate.md"
+    path.write_bytes(new.encode("utf-8"))
+    command = QUOTED_TEMPLATE.format(body=path) + " --add-label status:blocked"
+    for wrapper in (HOME_WRAPPER, APP_WRAPPER):
+        out = run(wrapper, PARSER, val, gh, tmp_path, command)
+        assert blocked(out) and reason in out["message"] and "SKIP #7925" in out["message"], out
 
 
 if __name__ == "__main__":
