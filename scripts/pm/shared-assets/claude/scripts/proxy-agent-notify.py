@@ -293,6 +293,12 @@ def notify(args: argparse.Namespace) -> None:
         return
     if args.cmd == "launch":
         body = launch_message(role, issue, pr, head_for_launch(brief, pr), args.model, args.name)
+    elif args.rc == "75" and os.environ.get("PROXY_AGENT_STOP_REASON") == "capacity-stop":
+        # PM, not the conveyor lane, sends to the resolved Slack thread. Return a routing
+        # packet for PROXY_STOP without opening the previous segment's output or posting here.
+        print(json.dumps({"channel": target[0], "thread_ts": target[1], "body":
+                          f"{role} CAPACITY on #{issue}: Spark capacity admission refused; lane is resumable."}))
+        return
     else:
         body = stop_message(role, issue, args.jsonl, args.out)
         if body is None:

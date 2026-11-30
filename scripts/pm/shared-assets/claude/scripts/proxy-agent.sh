@@ -3707,20 +3707,22 @@ REVIEW_ROUND_TOKEN="$(proxy_agent_review_cap reserve)" || exit $?
   printf 'OWN_WINDOW_ID="$(tmux display-message -p -t "$TMUX_PANE" "#{window_id}" 2>/dev/null || true)"\n'
   printf 'tmux set-option -w -t "$TMUX_PANE" remain-on-exit off || true\n'
   printf 'PA_ACTUAL_MODEL=%q; export PA_ACTUAL_MODEL_FILE=%q PA_CAPACITY_STOP_FILE=%q\n' "$MODEL_ID" "$JOB_DIR/actual-model" "$JOB_DIR/capacity-stop"
-  printf 'complete() { rc=$?; trap - EXIT; if [[ -s "$PA_ACTUAL_MODEL_FILE" ]]; then IFS= read -r PA_ACTUAL_MODEL < "$PA_ACTUAL_MODEL_FILE"; fi\n'
-  # A raced Spark refusal can follow a prior segment with a terminal-looking output.
-  # Finish it explicitly as a capacity stop before the stop relay inspects that output.
-  printf 'pa_stop_token="$PROXY_AGENT_RUN_TOKEN"; if [[ "$rc" == 75 && -s "$PA_CAPACITY_STOP_FILE" && -n "$pa_stop_token" ]]; then if python3 -I %q finish --name "$PROXY_AGENT_RUN_NAME" --token "$pa_stop_token" --model "$PA_ACTUAL_MODEL" --rc 75 --reason capacity-stop --result "Spark capacity admission refused"; then pa_stop_token=""; fi; fi\n' "$STATE_HELPER"
-  # PROXY_STOP (stop script) must return before kill-window. Out/log/jsonl are
-  # already on disk; this only closes the tmux window.
-  printf 'PROXY_AGENT_RUN_TOKEN="$pa_stop_token" PROXY_AGENT_STOP_MODEL="$PA_ACTUAL_MODEL" PROXY_AGENT_STOP_LOG=%q PROXY_AGENT_STOP_JSONL=%q PROXY_AGENT_STOP_TYPE=%q PROXY_AGENT_STOP_BRIEF=%q bash %q %q "$rc" %q %q\n' "$LOG" "$JSONL" "$TYPE" "${PROXY_RESUME_ORIGINAL:-$PROMPT_FILE}" "$HOME/.claude/scripts/proxy-agent-stop.sh" "$NAME" "$OUT" "$DELIVERY"
-  # Issue-thread result line (Rajiv DM D0AMF0XE6TS ts 1794720957.200479). Runs synchronously but is
-  # budget-bounded and fail-open (always exits 0); it must finish before kill-window, like the stop relay.
+  printf 'notify_issue_stop() {\n'
   case "$TYPE" in
     hd-planner|hd-builder|hd-proof-qa|hd-investigator)
-      printf 'PROXY_AGENT_NAME=%q python3 -I %q stop --type %q --brief %q --name %q --model "$PA_ACTUAL_MODEL" --out %q --jsonl %q --rc "$rc" </dev/null >/dev/null 2>>%q || true\n' \
-        "$NAME" "$HOME/.claude/scripts/proxy-agent-notify.py" "$TYPE" "$PROMPT_FILE" "$NAME" "$OUT" "$JSONL" "$LOG";;
+      printf 'PROXY_AGENT_NAME=%q PROXY_AGENT_STOP_REASON="$pa_stop_reason" python3 -I %q stop --type %q --brief %q --name %q --model "$PA_ACTUAL_MODEL" --out %q --jsonl %q --rc "$rc" </dev/null 2>>%q || true\n' \
+        "$NAME" "$HOME/.claude/scripts/proxy-agent-notify.py" "$TYPE" "${PROXY_RESUME_ORIGINAL:-$PROMPT_FILE}" "$NAME" "$OUT" "$JSONL" "$LOG";;
+    *) printf ':\n';;
   esac
+  printf '}\n'
+  printf 'complete() { rc=$?; trap - EXIT; if [[ -s "$PA_ACTUAL_MODEL_FILE" ]]; then IFS= read -r PA_ACTUAL_MODEL < "$PA_ACTUAL_MODEL_FILE"; fi\n'
+  # The current runner's marker (not the last segment's output) owns a raced Spark refusal.
+  printf 'pa_stop_reason=""; pa_stop_token="$PROXY_AGENT_RUN_TOKEN"; pa_issue_notice=""\n'
+  printf 'if [[ "$rc" == 75 && -s "$PA_CAPACITY_STOP_FILE" ]]; then pa_stop_reason=capacity-stop; if [[ -n "$pa_stop_token" ]] && python3 -I %q finish --name "$PROXY_AGENT_RUN_NAME" --token "$pa_stop_token" --model "$PA_ACTUAL_MODEL" --rc 75 --reason capacity-stop --result "CAPACITY: Spark capacity admission refused"; then pa_stop_token=""; fi; pa_issue_notice="$(notify_issue_stop)"; fi\n' "$STATE_HELPER"
+  # PROXY_STOP must return before kill-window. Out/log/jsonl stay on disk for diagnosis.
+  printf 'PROXY_AGENT_RUN_TOKEN="$pa_stop_token" PROXY_AGENT_STOP_REASON="$pa_stop_reason" PROXY_AGENT_STOP_ISSUE_NOTICE="$pa_issue_notice" PROXY_AGENT_STOP_MODEL="$PA_ACTUAL_MODEL" PROXY_AGENT_STOP_LOG=%q PROXY_AGENT_STOP_JSONL=%q PROXY_AGENT_STOP_TYPE=%q PROXY_AGENT_STOP_BRIEF=%q bash %q %q "$rc" %q %q\n' "$LOG" "$JSONL" "$TYPE" "${PROXY_RESUME_ORIGINAL:-$PROMPT_FILE}" "$HOME/.claude/scripts/proxy-agent-stop.sh" "$NAME" "$OUT" "$DELIVERY"
+  # Issue-thread result line (non-capacity stops keep their existing ordering and delivery policy).
+  printf '[[ -n "$pa_stop_reason" ]] || notify_issue_stop >/dev/null\n'
   printf 'printf "%%s\\n" "$rc" > %q\n' "$JOB_DIR/rc"
   printf 'printf "PROXY_AGENT_DONE rc=%%s\\n" "$rc"\n'
   printf 'tmux wait-for -S %q\n' "$CHANNEL"

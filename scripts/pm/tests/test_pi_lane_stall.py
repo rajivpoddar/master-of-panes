@@ -62,10 +62,12 @@ def test_reasoning_hash_and_distinct_episode():
     assert detector.observe(thought_event("Private thought"), 8) is None
 
 
-def test_rpc_steers_once_then_emits_trusted_blocked_stop(tmp_path):
+def run_loop_rpc(tmp_path, scenario="accepted"):
     mock = tmp_path / "pi-fake"
     mock.write_text(f"#!{sys.executable}\n" + r'''
-import json, sys
+import json, os, sys
+
+scenario = os.environ["STEER_SCENARIO"]
 
 def emit(**event):
     print(json.dumps(event), flush=True)
@@ -80,24 +82,56 @@ def loop(offset):
 
 for line in sys.stdin:
     cmd = json.loads(line)
-    emit(type="response", id=cmd["id"], success=True)
     if cmd["type"] == "prompt":
+        emit(type="response", id=cmd["id"], success=True)
         emit(type="agent_start")
         loop(0)
     elif cmd["type"] == "steer":
+        if scenario != "delayed":
+            emit(type="response", id=cmd["id"], success=scenario != "rejected")
+        if scenario == "accepted":
+            emit(type="message_start", message={"role": "user", "content": [{"type": "text", "text": cmd["message"]}]})
         loop(4)
+        if scenario != "accepted":
+            if scenario == "delayed":
+                emit(type="response", id=cmd["id"], success=True)
+            emit(type="message_end", message={"role": "assistant", "stopReason": "stop",
+                 "content": [{"type": "text", "text": "Continued without abort"}]})
+            emit(type="agent_end")
     elif cmd["type"] == "abort":
+        emit(type="response", id=cmd["id"], success=True)
         emit(type="agent_end")
         continue  # the shim must close stdin
 ''')
     mock.chmod(0o700)
+    pm = tmp_path / "message-pm"
+    pm.write_text(f"#!{sys.executable}\n" + "from pathlib import Path\nimport os, sys\n"
+                  "Path(os.environ['PM_RECEIPT']).write_text(Path(sys.argv[2]).read_text())\n")
+    pm.chmod(0o700)
     env = dict(os.environ, HOME=str(tmp_path), PROXY_PI_BIN=str(mock), PROXY_PI_STATE_DIR=str(tmp_path / "state"),
-               PROXY_PI_MESSAGE_PM_SCRIPT="/usr/bin/true", PROXY_PI_LOOP_DETECT="1", PROXY_NOTIFY_OBSERVE="/nonexistent")
+               PROXY_PI_MESSAGE_PM_SCRIPT=str(pm), PM_RECEIPT=str(tmp_path / "pm-receipt"), STEER_SCENARIO=scenario,
+               PROXY_PI_LOOP_DETECT="1", PROXY_NOTIFY_OBSERVE="/nonexistent")
     proc = subprocess.run([sys.executable, "-I", str(PI / "claude"), "-p", "--name", "proxy-test-loop",
                            "--model", "pi/inkling-2-mini"], input="do the task", capture_output=True,
                           text=True, env=env, timeout=20)
     assert proc.returncode == 0, proc.stderr
-    events = [json.loads(line) for line in proc.stdout.splitlines()]
+    return proc, env, [json.loads(line) for line in proc.stdout.splitlines()]
+
+
+@pytest.mark.parametrize("scenario, expected", [("rejected", "Pi rejected"), ("delayed", "not confirmed"),
+                                                ("queued-only", "not confirmed")])
+def test_unconfirmed_steer_routes_recurrence_to_pm_without_aborting(tmp_path, scenario, expected):
+    _, _, events = run_loop_rpc(tmp_path, scenario)
+    hits = [e for e in events if e["type"] == "loop_detected"]
+    assert len(hits) == 2 and [e["injected"] for e in hits] == [True, False]
+    assert events[-1]["result"] == "Continued without abort"
+    assert "stop_reason" not in events[-1]
+    pm = (tmp_path / "pm-receipt").read_text()
+    assert expected in pm and "the lane was not aborted" in pm and "PM: please review" in pm
+
+
+def test_rpc_steers_once_then_emits_trusted_blocked_stop(tmp_path):
+    proc, env, events = run_loop_rpc(tmp_path)
     hits = [e for e in events if e["type"] == "loop_detected"]
     assert [(e["occurrence"], e["injected"], e["period"]) for e in hits] == [(1, True, 2), (2, False, 2)]
     stop = events[-1]

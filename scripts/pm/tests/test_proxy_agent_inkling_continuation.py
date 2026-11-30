@@ -8,7 +8,9 @@ pi/inkling-2-mini share SPARK_PROXY_CAP with ornith/qwen, and the refusal reason
 
 MoP changes carry no local proof requirement; these are repo tests, not run by the repair agent.
 """
+import json
 import os
+import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -256,3 +258,58 @@ def test_capacity_stop_is_finished_before_output_inspection():
     assert '--reason capacity-stop' in complete
     assert complete.index('--reason capacity-stop') < complete.index('proxy-agent-stop.sh')
     assert 'PROXY_AGENT_RUN_TOKEN="$pa_stop_token"' in complete
+
+
+def test_raced_capacity_stop_overrides_stale_done_for_state_pm_and_issue_thread(tmp_path):
+    name = 'px-capacity-test'
+    state = tmp_path / 'state' / name
+    active = state / 'active'
+    active.mkdir(parents=True)
+    (active / 'token').write_text('test-token')
+    manifest = state / 'manifest.json'
+    manifest.write_text(json.dumps({'token': 'test-token', 'type': 'hd-builder', 'state': 'running'}))
+    job = tmp_path / 'job'
+    job.mkdir()
+    # This is the marker + exit code produced by the raced spawn test above.
+    (job / 'capacity-stop').write_text('spark_pool_cap\n')
+    out, jsonl = tmp_path / 'out', tmp_path / 'stream.jsonl'
+    out.write_text('DONE: prior segment\n')
+    jsonl.write_text(json.dumps({'type': 'result', 'result': 'DONE: prior segment'}) + '\n')
+    brief = tmp_path / 'brief'
+    brief.write_text('ISSUE: #12345\n')
+    scripts = tmp_path / '.claude/scripts'
+    scripts.mkdir(parents=True)
+    for script in ('proxy-agent-stop.sh', 'proxy-agent-notify.py', 'proxy-run-state.py'):
+        shutil.copy2(SCRIPT.with_name(script), scripts / script)
+    pm_stub = scripts / 'message-pm.sh'
+    pm_stub.write_text('#!/bin/bash\nprintf "%s\\n" "$2"\n')
+    pm_stub.chmod(0o700)
+    thread_stub = tmp_path / 'thread.py'
+    thread_stub.write_text('print("C0ALZJHGE49\\t1796046299.209449\\tissue-body")\n')
+    ledger_stub = tmp_path / 'ledger.py'
+    ledger_stub.write_text('# no external writes\n')
+    env = dict(os.environ, HOME=str(tmp_path), PROXY_AGENT_RUN_NAME=name, PROXY_AGENT_RUN_TOKEN='test-token',
+               PROXY_AGENT_RUN_STATE_DIR=str(state.parent), PROXY_AGENT_PM_OPS_CLI=str(ledger_stub),
+               PROXY_NOTIFY_PM_OPS=str(thread_stub), PROXY_QUEUE_DRAIN='0',
+               PROXY_AGENT_COMBINED_LOG=str(job / 'combined.log'))
+    env.update(NAME=name, MODEL_ID=INKLING, TYPE='hd-builder', PROMPT_FILE=str(brief), JOB_DIR=str(job),
+               OUT=str(out), JSONL=str(jsonl), LOG=str(job / 'log'), DELIVERY=str(job / 'delivery'),
+               STATE_HELPER=str(scripts / 'proxy-run-state.py'), CHANNEL='test-channel')
+    env.pop('PROXY_RESUME_ORIGINAL', None)
+    emitter = _slice("  printf 'PA_ACTUAL_MODEL=", '  printf "trap complete EXIT')
+    shell = subprocess.run(['bash', '-c', emitter], env=env, text=True, capture_output=True, check=True).stdout
+    stop = subprocess.run(['bash', '-c', 'tmux() { :; }\n' + shell + '\ntrap complete EXIT\nexit 75'],
+                          env=env, text=True, capture_output=True, timeout=20)
+    assert stop.returncode == 75, stop.stderr
+    row = json.loads(manifest.read_text())
+    assert (row['state'], row['reason'], row['rc'], row['result']) == (
+        'refused', 'capacity-stop', '75', 'CAPACITY: Spark capacity admission refused')
+    assert 'result_block' not in row
+    pm = (job / 'delivery').read_text()
+    assert 'CAPACITY: Spark capacity admission refused' in pm and 'reason=capacity-stop' in pm
+    assert 'DONE' not in pm and 'RESULT_JSON' not in pm
+    assert json.loads(pm.split('ISSUE_THREAD_FOR_PM ', 1)[1]) == {
+        'channel': 'C0ALZJHGE49', 'thread_ts': '1796046299.209449',
+        'body': 'hd-builder CAPACITY on #12345: Spark capacity admission refused; lane is resumable.',
+    }
+    assert out.read_text() == 'DONE: prior segment\n'

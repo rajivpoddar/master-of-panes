@@ -4721,7 +4721,8 @@ def parallel_collect(jobs, wall_cap=COMPOSE_COLLECTOR_BUDGET, cache_dir=HOURLY_C
         observed[name] = at
     for name in jobs:
         value, error = results.get(name, (None, "timed out"))
-        path = cache_dir / (name + ".json")
+        # Do not fall back to a rendered PR list derived from the retired, contaminated raw cache.
+        path = cache_dir / ("prs-v2.json" if name == "prs" else name + ".json")
         if name in {'mac-box', 'proxies', 'ci-selection', 'reminders'}:
             # Proxy observations must never fall back to legacy MoP/log caches.
             # Individual mac-box sources own their own caches. A CI selection line is rendered live or as

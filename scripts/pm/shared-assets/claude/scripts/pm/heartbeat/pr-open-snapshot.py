@@ -1208,7 +1208,9 @@ def format_line(row: dict) -> str:
 
 def fetch_open_prs(with_threads: bool = True) -> list[dict]:
     """Open PRs. Fresh shared cache for 300s; below the GraphQL floor, the last cache with a stale marker."""
-    key = "pr-open-snapshot" if with_threads else "pr-open-snapshot-no-threads"
+    # v2 leaves behind legacy entries that could be populated by mocked tests
+    # using the operator's real cache (including stale fallback below the GraphQL floor).
+    key = "pr-open-snapshot-v2" if with_threads else "pr-open-snapshot-no-threads-v2"
     try:
         prs, _live = gh_budget.serve(key, SNAPSHOT_TTL, lambda: _fetch_open_prs_live(with_threads))
     except LookupError as exc:

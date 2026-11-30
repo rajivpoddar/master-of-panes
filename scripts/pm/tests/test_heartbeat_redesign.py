@@ -4,6 +4,7 @@ import importlib.util
 import json
 import sqlite3
 import sys
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -27,6 +28,32 @@ prsnap = _load("pr-open-snapshot")
 compose = _load("heartbeat-compose")
 
 NOW = datetime(2026, 9, 29, 5, 30, tzinfo=timezone.utc)  # 11:00 IST
+
+
+@pytest.mark.parametrize("with_threads", [True, False])
+def test_hourly_never_renders_legacy_pr_fixture_cache(tmp_path, monkeypatch, with_threads):
+    # The incident contaminated both the raw budget cache and the composer's
+    # independent last-good fallback. A low quota on cutover must not serve either.
+    cache = tmp_path / "collector"
+    cache.mkdir()
+    number, sha = 7, "a" * 40
+    legacy = "pr-open-snapshot" if with_threads else "pr-open-snapshot-no-threads"
+    prsnap.gh_budget.store(legacy, [{"number": number, "headRefOid": sha}])
+    (cache / "prs.json").write_text(json.dumps({"at": time.time(), "value": [
+        {"number": number, "head": sha[:7], "state": "unknown: PR details unavailable", "owner": "", "next": ""},
+    ]}))
+    live = [{"number": 123, "head": "bcdef01", "state": "CI+E2E green", "owner": "PM", "next": "review"}]
+    monkeypatch.setattr(prsnap, "_fetch_open_prs_live", lambda _with_threads: live)
+
+    def collect():
+        return compose.parallel_collect({"prs": lambda: prsnap.fetch_open_prs(with_threads)}, cache_dir=cache)[0]["prs"]
+
+    monkeypatch.setenv("GH_BUDGET_REMAINING", "1")
+    assert compose.pr_block(collect())[0] == ["*Open PRs:* unavailable"]
+    monkeypatch.setenv("GH_BUDGET_REMAINING", "1000")
+    lines = compose.pr_block(collect())[0]
+    assert any("#123 bcdef01" in line for line in lines)
+    assert not any("#7 aaaaaaa" in line for line in lines)
 
 
 # --- axiom ---------------------------------------------------------------

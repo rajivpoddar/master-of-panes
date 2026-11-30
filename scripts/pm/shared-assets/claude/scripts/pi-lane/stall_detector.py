@@ -152,10 +152,6 @@ def inject_text(hit):
             "or report BLOCKED with the exact missing evidence. A second loop stops this lane.")
 
 
-def notify_text(lane, hit):
-    return f"Loop detected in pi lane {lane}: {describe(hit)}. The lane was told to stop retrying and change approach."
-
-
 def replay(path):
     detector = LoopDetector()
     clock = 0

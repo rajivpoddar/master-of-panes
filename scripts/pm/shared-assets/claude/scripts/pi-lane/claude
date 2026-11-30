@@ -213,13 +213,13 @@ def load_loop_detector():
         return None
 
 
-def notify_pm_loop(module, lane, det):
+def notify_pm_loop(module, lane, det, steer_status):
     """Run message-pm.sh --file <tmp> in a daemon thread (never blocks the stream); emits one loop_notify event when done."""
     def run():
         status, rc = "failed", None
         try:
             with tempfile.NamedTemporaryFile("w", prefix="pi-loop-", suffix=".txt", delete=False) as fh:
-                fh.write(module.notify_text(lane, det))
+                fh.write(f"Loop detected in pi lane {lane}: {module.describe(det)}. {steer_status}")
                 path = fh.name
             try:
                 rc = subprocess.run([MESSAGE_PM, "--file", path], capture_output=True, text=True, timeout=30).returncode
@@ -513,7 +513,13 @@ def main(argv):
     usage = {"input_tokens": 0, "output_tokens": 0}
     loop = load_loop_detector()
     first_hit, loop_notice, loop_blocked, abort_timer = None, None, None, None
+    steer_hit, steer_text, steer_ack, steer_delivered = None, "", None, False
     lane_name = opts.get("--name") or "pi-lane"
+
+    def report_loop(status):
+        nonlocal loop_notice
+        if loop_notice is None:
+            loop_notice = notify_pm_loop(loop[0], lane_name, steer_hit, status)
 
     def force_abort():
         if proc.poll() is None:
@@ -566,9 +572,12 @@ def main(argv):
                                   "message": CONTINUE_PROMPT.format(pct=int(pct))}):
                     last_error = "pi stdin closed after compaction"
                     break
-            elif isinstance(rid, str) and rid.startswith("loopdet-"):
-                emit({"type": "loop_inject_response", "id": rid, "success": bool(ev.get("success")),
+            elif rid == "loopdet-1" and steer_hit and steer_ack is None:
+                steer_ack = ev.get("success") is True
+                emit({"type": "loop_inject_response", "id": rid, "success": steer_ack,
                       "error": str(ev.get("error") or "")[:300]})
+                if not steer_ack:
+                    report_loop("Pi rejected the corrective steer; the lane was not aborted. PM: please review.")
             elif isinstance(rid, str) and rid.startswith("continue-") and not ev.get("success"):
                 last_error = str(ev.get("error") or "pi rejected the continue prompt")
                 break
@@ -634,13 +643,31 @@ def main(argv):
             ended = True
             break
         if loop and not awaiting_restart:
+            if steer_hit and not first_hit and ty == "message_start":
+                msg = ev.get("message") or {}
+                if msg.get("role") == "user" and text_of(msg) == steer_text:
+                    steer_delivered = True
+                elif msg.get("role") == "assistant" and steer_ack and steer_delivered:
+                    # RPC success means queued. Only count recurrence after Pi consumes this
+                    # exact steer and begins an assistant turn; discard pre-delivery samples.
+                    first_hit = steer_hit
+                    loop[1].reset_for_steer()
+                    report_loop("Pi received the corrective steer and started another assistant turn.")
             try:
                 det = loop[1].observe(ev)
             except Exception:  # the detector never owns lane execution
                 det = None
             if det:
                 loop[1].reset_for_steer()
-                injected = not first_hit and link.send({"id": "loopdet-1", "type": "steer", "message": loop[0].inject_text(det)})
+                injected = False
+                if steer_hit is None:
+                    steer_hit, steer_text = det, loop[0].inject_text(det)
+                    injected = link.send({"id": "loopdet-1", "type": "steer", "message": steer_text})
+                    if not injected:
+                        steer_ack = False
+                        report_loop("Could not send the corrective steer; the lane was not aborted. PM: please review.")
+                elif not first_hit:
+                    report_loop("Corrective steer delivery was not confirmed before recurrence; the lane was not aborted. PM: please review.")
                 emit({"type": "loop_detected", "lane": lane_name, **det,
                       "occurrence": 2 if first_hit else 1, "injected": injected,
                       "detected_at": time.strftime("%Y-%m-%dT%H:%M:%S%z")})
@@ -653,9 +680,8 @@ def main(argv):
                     abort_timer.start()
                     if not link.send({"id": "loop-abort", "type": "abort"}):
                         break
-                else:
-                    first_hit = det
-                    loop_notice = notify_pm_loop(loop[0], lane_name, det)
+    if steer_hit and not first_hit:
+        report_loop("The lane ended before corrective steer delivery was confirmed. PM: please review.")
     link.stop.set()
     if watching:
         watcher.join(timeout=5)  # no concurrent inbox reads while finish() drains
