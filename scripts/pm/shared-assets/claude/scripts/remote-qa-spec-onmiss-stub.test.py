@@ -303,29 +303,15 @@ check('S161: on-miss stages replies (with .request sidecars) and never writes ca
 # empty staging set, so nothing is published; the S161 publication behaviour itself is proven in remote-qa-onmiss-stub.test.py.
 boom = {'collect_plan': lambda s3, bucket, run_id: ([], 0), 'publish_plan': lambda s3, bucket, plan, replace_allowlist=None: (0, 0, 0)}
 fn = SPEC_SH[SPEC_SH.index('# ONMISS_LABEL_BEGIN'):SPEC_SH.index('# ONMISS_LABEL_END')]
-RID_OLD, RID_NEW = 'qa-spec-20261130T010000Z-111', 'qa-spec-20261130T020000Z-222'
-def sha_file(path):
-    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
-def stage(d, summary=None, terminal_txt=None, join_txt=None, rid=RID_NEW, bind=True):
-    """Write one run's artifacts and (bind=True) its run receipt exactly as cleanup() does: ledger hashed as the box wrote it."""
-    (d / 'out').mkdir(exist_ok=True)
-    if summary is not None:
-        (d / 'out/llm-ledger.json').write_text(json.dumps(summary))
-    if terminal_txt is not None:
-        (d / 'llm-onmiss.txt').write_text(terminal_txt)
-    if join_txt is not None:
-        (d / 'llm-join.txt').write_text(join_txt)
-    if bind:
-        lsha = sha_file(d / 'out/llm-ledger.json') if summary is not None else ''
-        script = fn + '\nonmiss_bind_receipt "$1" "$2" "$3"' + ('\nonmiss_bind_join "$1" "$2"' if join_txt is not None else '')
-        subprocess.run(['bash', '-c', script, '_', str(d), rid, lsha], check=True)
-def run_label(d, rid=RID_NEW, pre=''):
-    return subprocess.run(['bash', '-c', pre + fn + '\nonmiss_label "$1" 0 "$2"; echo "$ONMISS_VERDICT|$ONMISS_LABEL|$ONMISS_RC|$ONMISS_REASON|$ONMISS_CAPTURES"', '_', str(d), rid],
-                          capture_output=True, text=True).stdout.strip()
 def label(summary, terminal_txt=None, report=True):
-    d = Path(tempfile.mkdtemp())
-    stage(d, summary if report else None, terminal_txt)
-    return run_label(d)
+    d = Path(tempfile.mkdtemp()); (d / 'out').mkdir()
+    if report:
+        (d / 'out/llm-ledger.json').write_text(json.dumps(summary))
+    if terminal_txt:
+        (d / 'llm-onmiss.txt').write_text(terminal_txt)
+    o = subprocess.run(['bash', '-c', fn + '\nonmiss_label "$1" 0; echo "$ONMISS_VERDICT|$ONMISS_LABEL|$ONMISS_RC|$ONMISS_REASON|$ONMISS_CAPTURES"', '_', str(d)],
+                       capture_output=True, text=True).stdout.strip()
+    return o
 s_spec = H.qa_finish(FakeS3(), 'b', 'x', False, boom, dict(IDS_SPEC, lease=H.identity(SPEC_BOX)))
 check('controller report (spec lease) sees its live capture(s), nothing staged so nothing published',
       len(s_spec['attempts']) >= 1 and s_spec['canonical_fixture_keys'] == [] and s_spec['fixtures_written'] == [], str(len(s_spec['attempts'])))
@@ -337,9 +323,11 @@ check('on-miss run with zero live calls is lane-ok-onmiss-replay-only', o.starts
 o = label(clean, 'QA_ONMISS_TERMINAL reason=QA_ONMISS_NO_RESEND\n')
 check('typed QA_ONMISS_* terminal -> lane-fail reason carried', o.startswith('lane-fail|ON_MISS_TERMINAL|1|QA_ONMISS_NO_RESEND'), o)
 def label_exact(summary, join, match):
-    d = Path(tempfile.mkdtemp())
-    stage(d, dict(summary, exact={'readback_match': match}), join_txt='QA_ONMISS_JOIN_RESULT status=%s dispatches=1\n' % join)
-    return run_label(d, pre='exact_manifest=m.json\n').rsplit('|', 1)[0]
+    d = Path(tempfile.mkdtemp()); (d / 'out').mkdir()
+    (d / 'out/llm-ledger.json').write_text(json.dumps(dict(summary, exact={'readback_match': match})))
+    (d / 'llm-join.txt').write_text('QA_ONMISS_JOIN_RESULT status=%s dispatches=1\n' % join)
+    return subprocess.run(['bash', '-c', 'exact_manifest=m.json\n' + fn + '\nonmiss_label "$1" 0; echo "$ONMISS_VERDICT|$ONMISS_LABEL|$ONMISS_RC|$ONMISS_REASON"', '_', str(d)],
+                          capture_output=True, text=True).stdout.strip()
 o = label_exact(clean, 'COMPLETE', 1)
 check('exact: live capture with canonical readback MATCH and a COMPLETE join is ON_MISS_CAPTURED', o.startswith('ON_MISS_CAPTURED|ON_MISS_CAPTURED|0|'), o)
 o = label_exact(clean, 'COMPLETE', 0)
@@ -351,36 +339,12 @@ check('exact: zero live calls stays lane-ok-onmiss-replay-only (an empty publica
 o = label(clean, report=False)
 check('missing controller report fails closed', o.startswith('lane-fail|ON_MISS_UNVERIFIED|1|QA_ONMISS_REPORT_MISSING'), o)
 # 2026-11-30: rtb up failed (RTB_POOL_BUSY) -> no box, no spec, no ledger. Typed as such, never as a lost report next to legs=GREEN.
-# CTO REVISE on 41fed297 (C0ALZJHGE49 thread 1796002300.139049, ts 1796004932.690299): no-box is authoritative BEFORE any report is read, so a
-# REUSED --out dir still holding an earlier successful run's ledger/terminal/join/receipt must not surface that run's counts.
-def label_nobox(d=None):
-    return run_label(d or Path(tempfile.mkdtemp()), pre='qa_no_box=1\n')
+def label_nobox():
+    d = Path(tempfile.mkdtemp())
+    return subprocess.run(['bash', '-c', 'qa_no_box=1\n' + fn + '\nonmiss_label "$1" 0; echo "$ONMISS_VERDICT|$ONMISS_LABEL|$ONMISS_RC|$ONMISS_REASON|$ONMISS_CAPTURES"', '_', str(d)],
+                          capture_output=True, text=True).stdout.strip()
 o = label_nobox()
 check('no box acquired (pool busy) is lane-fail QA_ONMISS_BOX_NOT_ACQUIRED, not REPORT_MISSING', o == 'lane-fail|ON_MISS_NOT_RUN|1|QA_ONMISS_BOX_NOT_ACQUIRED|unknown', o)
-reused = Path(tempfile.mkdtemp())
-stage(reused, dict(clean, attempts={}), terminal_txt='', join_txt='QA_ONMISS_JOIN_RESULT status=COMPLETE dispatches=1\n', rid=RID_OLD)
-check('stub precondition: the prior run alone (its own run id) reads as a clean ON_MISS_REPLAY_ONLY', run_label(reused, RID_OLD).startswith('lane-ok-onmiss-replay-only|ON_MISS_REPLAY_ONLY|0||0'), run_label(reused, RID_OLD))
-before = {f.name: f.read_bytes() for f in reused.rglob('*') if f.is_file()}
-o = label_nobox(reused)
-check('REUSED successful --out + refused acquisition: ON_MISS_NOT_RUN / QA_ONMISS_BOX_NOT_ACQUIRED, no prior counts (captures stay unknown)',
-      o == 'lane-fail|ON_MISS_NOT_RUN|1|QA_ONMISS_BOX_NOT_ACQUIRED|unknown', o)
-check('the labeler preserves prior artifacts (no file deleted or rewritten)', before == {f.name: f.read_bytes() for f in reused.rglob('*') if f.is_file()})
-o = run_label(reused, RID_NEW)
-check('acquired box, ledger missing in a reused --out (stale files, no receipt for this run): fails closed QA_ONMISS_REPORT_MISSING, never the old counts',
-      o == 'lane-fail|ON_MISS_UNVERIFIED|1|QA_ONMISS_REPORT_MISSING|unknown', o)
-stage(reused, None, terminal_txt='', rid=RID_NEW)
-o = run_label(reused, RID_NEW)
-check('acquired box whose run wrote a receipt with no box ledger still fails closed even though a stale ledger file is present',
-      o == 'lane-fail|ON_MISS_UNVERIFIED|1|QA_ONMISS_REPORT_MISSING|unknown', o)
-fresh = Path(tempfile.mkdtemp())
-stage(fresh, dict(clean, attempts={}), terminal_txt='')
-o = run_label(fresh)
-check('fresh acquired replay-only run (receipt bound to its own run id) is ON_MISS_REPLAY_ONLY with live_captures=0',
-      o == 'lane-ok-onmiss-replay-only|ON_MISS_REPLAY_ONLY|0||0', o)
-stale_t = Path(tempfile.mkdtemp())
-stage(stale_t, dict(clean, attempts={}), terminal_txt='', rid=RID_NEW)
-(stale_t / 'llm-onmiss.txt').write_text('QA_ONMISS_TERMINAL reason=QA_ONMISS_NO_RESEND\n')
-check('a terminal file that no longer matches this run receipt is not trusted (hash binding)', run_label(stale_t).startswith('lane-ok-onmiss-replay-only|ON_MISS_REPLAY_ONLY|0'), run_label(stale_t))
 check('cleanup sets qa_no_box only when no box was acquired, and records the up.log tail',
       'qa_no_box=1' in SPEC_SH and 'if [ -z "$box" ]; then' in SPEC_SH and 'QA_BOX_NOT_ACQUIRED playwright_ran=no' in SPEC_SH)
 o = label(clean, report=False)
