@@ -513,6 +513,16 @@ start_main_probe() {
   git init --quiet --bare "$MERGE_PROBE_REPO" || return 1
   printf '%s\n' "$objects" > "$MERGE_PROBE_REPO/objects/info/alternates" || return 1
   git -C "$MERGE_PROBE_REPO" remote add origin "$origin" || return 1
+  # A blob:none partial-clone donor (remote.origin.promisor=true) leaves blobs missing from the alternate. A probe repo without the same promisor
+  # config cannot resolve the thin-pack deltas the server sends against them: "fatal: unresolved deltas left after unpacking" (#15390 admission,
+  # 30 Nov 2026). Mirror the donor's promisor settings so the probe fetch and later reads lazily fetch missing blobs from origin.
+  local prom filt
+  prom=$(git -C "$repo" config --get remote.origin.promisor 2>/dev/null || true)
+  filt=$(git -C "$repo" config --get remote.origin.partialclonefilter 2>/dev/null || true)
+  if [ "$prom" = true ]; then
+    git -C "$MERGE_PROBE_REPO" config remote.origin.promisor true || return 1
+    git -C "$MERGE_PROBE_REPO" config remote.origin.partialclonefilter "${filt:-blob:none}" || return 1
+  fi
 }
 overlap_start() {
   OVERLAP_OUT=$(mktemp /tmp/admit-overlap.XXXXXX 2>/dev/null) || { OVERLAP_OUT=""; return 0; }
@@ -565,6 +575,21 @@ main_merge_probe() {
   # same top-level symbol. Indeterminate ownership or an unreadable diff cannot authorize a write or a skip.
   if [ "$count" -gt 0 ]; then
     shared=$(printf '%s\n' "$overlap" | tr ' \t,' '___' | paste -sd, -)
+    # The helper below runs with GIT_NO_LAZY_FETCH=1, so in a partial-clone (promisor) probe repo it would read missing blobs as an unreadable diff.
+    # Hydrate the shared files' blobs at base/head/main with ONE explicit fetch first. Best effort: whatever stays missing makes the helper report
+    # unknown (fail closed), exactly as before.
+    if [ "$(git -C "$MAIN_REPO" config --get remote.origin.promisor 2>/dev/null || true)" = true ]; then
+      local pf_oids="" pf_path pf_rev pf_oid
+      while IFS= read -r pf_path; do
+        [ -n "$pf_path" ] || continue
+        for pf_rev in "$base" "$head" "$main"; do
+          pf_oid=$(git -C "$MAIN_REPO" rev-parse -q --verify "$pf_rev:$pf_path" 2>/dev/null) || continue
+          git -C "$MAIN_REPO" cat-file -e "$pf_oid" 2>/dev/null || pf_oids="$pf_oids $pf_oid"
+        done
+      done <<<"$overlap"
+      # shellcheck disable=SC2086
+      [ -z "$pf_oids" ] || timeout --kill-after=5 20 git -C "$MAIN_REPO" fetch -q --no-tags --no-write-fetch-head origin $pf_oids >/dev/null 2>&1 || true
+    fi
     hres=$(timeout --kill-after=5 "$OVERLAP_TIMEOUT" python3 -I "$SCRIPT_DIR/pm-admit-hunk-overlap.py" --repo "$MAIN_REPO" --base "$base" --pr "$head" --main "$main" --window 20 2>/dev/null) || hrc=$?
     if { [ "$hrc" = 0 ] && [[ "$hres" =~ ^(overlap\ [1-9][0-9]*\ (hunk|symbol)|no_overlap\ 0\ none)\ [^[:space:]]+$ ]]; } ||
        { [ "$hrc" = 3 ] && [[ "$hres" =~ ^unknown\ 0\ (ownership|none)\ [^[:space:]]+$ ]]; }; then
