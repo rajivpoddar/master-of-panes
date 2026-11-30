@@ -349,6 +349,45 @@ check('cleanup sets qa_no_box only when no box was acquired, and records the up.
       'qa_no_box=1' in SPEC_SH and 'if [ -z "$box" ]; then' in SPEC_SH and 'QA_BOX_NOT_ACQUIRED playwright_ran=no' in SPEC_SH)
 o = label(clean, report=False)
 check('a box that ran but wrote no ledger still fails closed REPORT_MISSING (qa_no_box unset)', o.startswith('lane-fail|ON_MISS_UNVERIFIED|1|QA_ONMISS_REPORT_MISSING'), o)
+# 2026-11-30 (CTO REVISE on 41fed297): no-box is authoritative BEFORE any report is read, and acquired-box runs accept only THIS invocation's
+# run-id-named evidence. A reused --out dir keeps its prior artifacts (never deleted) but they can never stand in for this run.
+RID_OLD, RID_NEW = 'qa-spec-20261129T010101Z-111', 'qa-spec-20261130T020202Z-222'
+def label_rid(rid, nobox=False, files=None, prior=True):
+    d = Path(tempfile.mkdtemp()); (d / 'out').mkdir()
+    if prior:  # a previous SUCCESSFUL run left both the legacy names and its own run-named evidence in the reused dir
+        (d / 'out/llm-ledger.json').write_text(json.dumps(dict(clean, attempts={'old': {}, 'old2': {}})))
+        (d / ('llm-ledger.%s.json' % RID_OLD)).write_text(json.dumps(dict(clean, attempts={'old': {}, 'old2': {}})))
+        (d / 'llm-onmiss.txt').write_text('')
+    for name, body in (files or {}).items():
+        (d / name).write_text(body)
+    pre = 'qa_no_box=1\n' if nobox else ''
+    o = subprocess.run(['bash', '-c', pre + fn + '\nonmiss_label "$1" 0 "$2"; echo "$ONMISS_VERDICT|$ONMISS_LABEL|$ONMISS_RC|$ONMISS_REASON|$ONMISS_CAPTURES"', '_', str(d), rid],
+                       capture_output=True, text=True).stdout.strip()
+    kept = (d / 'out/llm-ledger.json').exists() and (d / ('llm-ledger.%s.json' % RID_OLD)).exists() if prior else True
+    return o, kept
+o, kept = label_rid(RID_NEW, nobox=True)
+check('REVISE (reused clean --out + refused acquisition): ON_MISS_NOT_RUN / QA_ONMISS_BOX_NOT_ACQUIRED with NO prior counts, prior artifacts preserved',
+      o == 'lane-fail|ON_MISS_NOT_RUN|1|QA_ONMISS_BOX_NOT_ACQUIRED|unknown' and kept, o)
+o, _ = label_rid('', nobox=True)
+check('REVISE: no-box wins even with no run id supplied (legacy call shape)', o == 'lane-fail|ON_MISS_NOT_RUN|1|QA_ONMISS_BOX_NOT_ACQUIRED|unknown', o)
+o, kept = label_rid(RID_NEW)
+check('REVISE (acquired box, this run wrote no ledger, reused dir holds stale legacy + other-run ledgers): fails closed QA_ONMISS_REPORT_MISSING, never the stale count',
+      o == 'lane-fail|ON_MISS_UNVERIFIED|1|QA_ONMISS_REPORT_MISSING|unknown' and kept, o)
+o, _ = label_rid('not-a-run-id', files={'llm-ledger.not-a-run-id.json': json.dumps(dict(clean, attempts={}))})
+check('REVISE: a malformed run id is never turned into a path (fails closed REPORT_MISSING)', o.startswith('lane-fail|ON_MISS_UNVERIFIED|1|QA_ONMISS_REPORT_MISSING'), o)
+o, _ = label_rid(RID_NEW, files={'llm-ledger.%s.json' % RID_NEW: json.dumps(dict(clean, attempts={}))})
+check('REVISE (fresh acquired replay-only, reused dir): THIS run\'s ledger wins -> ON_MISS_REPLAY_ONLY live_captures=0 (not the prior run\'s 2)',
+      o == 'lane-ok-onmiss-replay-only|ON_MISS_REPLAY_ONLY|0||0', o)
+o, _ = label_rid(RID_NEW, files={'llm-ledger.%s.json' % RID_NEW: json.dumps(dict(clean, attempts={'a': {}}))})
+check('REVISE (fresh acquired live capture): ON_MISS_CAPTURED from this run\'s ledger', o.startswith('ON_MISS_CAPTURED|ON_MISS_CAPTURED|0||1'), o)
+o, _ = label_rid(RID_NEW, files={'llm-ledger.%s.json' % RID_NEW: json.dumps(clean), 'llm-onmiss.%s.txt' % RID_NEW: 'QA_ONMISS_TERMINAL reason=QA_ONMISS_NO_RESEND\n'})
+check('REVISE (typed terminal in this run\'s evidence): lane-fail reason carried', o.startswith('lane-fail|ON_MISS_TERMINAL|1|QA_ONMISS_NO_RESEND'), o)
+o, _ = label_rid(RID_NEW, files={'llm-ledger.%s.json' % RID_NEW: json.dumps(dict(clean, attempts={}))}, prior=True)
+o2, _ = label_rid(RID_NEW, files={'llm-ledger.%s.json' % RID_NEW: json.dumps(dict(clean, attempts={}))}, prior=False)
+check('REVISE: prior artifacts in the dir do not change the verdict for the same run evidence', o == o2, '%s vs %s' % (o, o2))
+check('cleanup binds evidence to this invocation: writes run-named ledger/terminal/join, gates the ledger on a successful capture-report, passes "$run_id"',
+      'onmiss_label "$out" "$rc" "$run_id"' in SPEC_SH and 'llm-ledger.$run_id.json' in SPEC_SH and 'llm-onmiss.$run_id.txt' in SPEC_SH
+      and 'llm-join.$run_id.txt' in SPEC_SH and 'report_ok=0' in SPEC_SH and '--report "$out/llm-ledger.$run_id.json"' in SPEC_SH)
 o = label(dict(clean, canonical_fixture_keys=['fixtures/x'], fixtures_written=['fixtures/x']))
 check('S161: a report with guarded canonical publication is still ON_MISS_CAPTURED (the pre-S161 zero-canonical-write pin is retired)',
       o.startswith('ON_MISS_CAPTURED|ON_MISS_CAPTURED|0|'), o)
