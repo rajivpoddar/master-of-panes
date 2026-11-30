@@ -2313,8 +2313,8 @@ proxy_agent_pool_live() {
   proxy_agent_process_policy count "$1"
 }
 
-# Use one counter at selection and at the actual spawn. Keep the Claude spawn lock
-# until the process is visible or exits so two simultaneous starts cannot take the same slot.
+# Share the process scan with selection; the locked spawn gate also counts durable
+# reservations so two starts cannot take the same slot even if the scan misses a child.
 proxy_agent_process_policy() {
   python3 -I -c '
 import errno, fcntl, json, os, re, subprocess, sys, time
@@ -2390,8 +2390,10 @@ def reconcile(entries, visible):
                 continue
         else:
             entry.pop("unknown_since", None)
-            if visible is not None and entry["child"] in visible:
-                continue  # The process scan now counts the exact child.
+            # Count the verified child from its reservation, not both sources.
+            # A later bulk scan can omit it without the child having exited.
+            if visible is not None:
+                visible.pop(entry["child"], None)
         remaining.append(entry)
     return remaining
 
@@ -2413,7 +2415,7 @@ def spawn(model, cap, command):
             return 75, "claude_spawn_unavailable"
         entries = reconcile(read_fences(lock), visible)
         write_fences(lock, entries)
-        # Recovered, unobserved children occupy capacity just like visible ones.
+        # Reconcile excluded scan entries already covered by a verified reservation.
         live = list(visible.values()) + [entry["model"] for entry in entries]
         if pool(model) == "claude" and sum(pool(m) == "claude" for m in live) >= int(cap):
             return 75, "claude_pool_cap"
@@ -2474,14 +2476,14 @@ def spawn(model, cap, command):
             except (OSError, subprocess.SubprocessError):
                 pass
             time.sleep(0.05)
-        pending = not visible and child.poll() is None
-        if not pending:
+        retained = child.poll() is None
+        if not retained:
             entries.remove(entry)
             write_fences(lock, entries)
-        else:
+        elif not visible:
             print(f"PROXY_AGENT_VISIBILITY_PENDING pid={child.pid} model={model}", file=sys.stderr)
     rc = child.wait()
-    if pending:
+    if retained:
         # The child has exited; remove only our own reservation, preserving other
         # recovered children that are still counted against their model caps.
         with (Path.home() / ".claude/state/proxy-claude-spawn.lock").open("r+") as lock:

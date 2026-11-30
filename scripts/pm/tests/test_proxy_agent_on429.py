@@ -35,6 +35,7 @@ LAUNCHER = Path(__file__).resolve().parents[1] / "shared-assets/claude/scripts/p
         ("opus_provider_75", "claude-opus-5-5", 75, 1, 0, False),
         ("visibility_stuck", "claude-sonnet-5-5", 0, 1, 0, False),
         ("visibility_unreadable", "claude-sonnet-5-5", 0, 1, 0, False),
+        ("visibility_lifetime", "claude-sonnet-5-5", 0, 1, 0, False),
     ],
 )
 def test_terminal_quota_replay(tmp_path, case, model, rc, attempts, switches, cooldown):
@@ -71,7 +72,11 @@ if cmd == 'new-session':
     ps = bin_dir / "fixture-process-table"
     executable(ps, '''import os, pathlib, sys
 case = os.environ['PROXY_AGENT_FIXTURE_CASE']
-seen = pathlib.Path(os.environ['TMPDIR']) / 'ps-seen'
+root = pathlib.Path(os.environ['TMPDIR'])
+seen = root / 'ps-seen'
+if case == 'visibility_lifetime' and (root / 'visible-child').exists():
+    pid = (root / 'visible-child').read_text()
+    print(f'{pid} /fixture/claude -p --name incumbent --model claude-sonnet-5-5')
 if case == 'visibility_unreadable':
     if seen.exists():
         sys.exit(1)
@@ -103,10 +108,14 @@ with calls.open('a') as f:
     print(json.dumps([sys.argv[1:], sys.stdin.read()]), file=f)
 case = os.environ['PROXY_AGENT_FIXTURE_CASE']
 if case.startswith('visibility_'):
+    if case == 'visibility_lifetime':
+        (root / 'visible-child').write_text(str(os.getpid()))
     # Start the next gate only after the first launcher releases observation.
     with (pathlib.Path.home() / '.claude/state/proxy-claude-spawn.lock').open('r+') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-    for cap in (1, 2):
+    for cap in ((2, 1) if case == 'visibility_lifetime' else (1, 2)):
+        if case == 'visibility_lifetime' and cap == 1:
+            (root / 'visible-child').unlink()  # Omit this still-running provider from the bulk scan.
         second = subprocess.run(['/bin/bash', str(root / 'second-gate.sh'), str(cap), str(root / f'started-{cap}')],
                                 capture_output=True, text=True)
         (root / f'gate-result-{cap}').write_text(str(second.returncode) + '\\n' + second.stderr)
@@ -114,7 +123,7 @@ print(json.dumps(dict(type='system', subtype='init')))
 if case == 'opus_provider_75':
     print(json.dumps(dict(type='result', is_error=True, result='provider failure')))
     sys.exit(75)
-if case in ('success_mentions_429', 'opus_last_slot', 'visibility_stuck', 'visibility_unreadable') or not first and case != 'second_429':
+if case in ('success_mentions_429', 'opus_last_slot') or case.startswith('visibility_') or not first and case != 'second_429':
     print(json.dumps(dict(type='result', subtype='success', result='DONE: 429 fixture verified')))
     sys.exit(0)
 if case in ('changed_pin_failed_restart', 'already_verified'):
@@ -185,12 +194,12 @@ pathlib.Path(sys.argv[1]).write_text(json.loads(raw.splitlines()[-1])['result'] 
         assert calls[0][0][calls[0][0].index("--model") + 1] == model
         assert "PROXY_AGENT_OPUS_CAP_FALLBACK" not in log
     if case.startswith("visibility_"):
-        assert "PROXY_AGENT_VISIBILITY_PENDING" in log
+        assert ("PROXY_AGENT_VISIBILITY_PENDING" in log) == (case != "visibility_lifetime")
         full = (tmp_path / "gate-result-1").read_text()
         spare = (tmp_path / "gate-result-2").read_text()
-        assert full.startswith("75\n")
+        assert full.startswith("75\n"), full
         assert not (tmp_path / "started-1").exists()
-        if case == "visibility_stuck":
+        if case != "visibility_unreadable":
             assert "reason=claude_pool_cap" in full
             assert spare == "0\n"
             assert (tmp_path / "started-2").exists()
@@ -200,6 +209,13 @@ pathlib.Path(sys.argv[1]).write_text(json.loads(raw.splitlines()[-1])['result'] 
                 assert "reason=claude_spawn_unavailable" in result
             assert not (tmp_path / "started-2").exists()
         assert not (state / "proxy-claude-spawn.lock").read_text().strip()
+        if case == "visibility_lifetime":
+            # The same cap that refused while the omitted child lived now admits.
+            after_exit = tmp_path / "started-after-exit"
+            run_after_exit = subprocess.run(["/bin/bash", str(gate), "1", str(after_exit)],
+                                            env=env, capture_output=True, text=True, timeout=15)
+            assert run_after_exit.returncode == 0, run_after_exit.stderr
+            assert after_exit.exists()
     if not attempts:
         assert f"PROXY_AGENT_CAPACITY_STOP rc=75 model={model} reason=claude_pool_cap" in log
     assert (tmp_path / "stops").read_text().splitlines() == [str(rc)]
