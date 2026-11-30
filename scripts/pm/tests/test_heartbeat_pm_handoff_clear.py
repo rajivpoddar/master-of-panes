@@ -25,6 +25,7 @@ import types
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 SCRIPT = Path(__file__).parents[1] / "shared-assets" / "claude" / "scripts" / "heartbeat-session-age-clear.py"
 NOW = datetime(2026, 11, 17, 14, 0, tzinfo=timezone.utc)
@@ -244,8 +245,9 @@ class HeartbeatPmSelfClearAlertTest(unittest.TestCase):
             seen.update(args=args, stdin=kwargs["input"], env=kwargs["env"])
             return types.SimpleNamespace(returncode=0, stdout="OK ts=1794924000.100000 channel=C0ALZJHGE49\n")
 
-        module.subprocess.run = fake_run
-        self.assertTrue(module._post_alert("hello"))
+        # subprocess is shared with every test module; restore run on exit.
+        with patch.object(module.subprocess, "run", fake_run):
+            self.assertTrue(module._post_alert("hello"))
         self.assertEqual(seen["args"][-3:], ["-c", "C0ALZJHGE49", "-f"])
         self.assertEqual(seen["stdin"], "hello")
         self.assertEqual(seen["env"]["SLACK_SEND_AS"], "alerts")
