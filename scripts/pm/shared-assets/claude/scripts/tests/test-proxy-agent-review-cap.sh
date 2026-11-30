@@ -12,7 +12,7 @@ export FIXTURE="$work/comments.json" STARTS="$work/starts"
 mkdir -p "$work/bin" "$HOME/.claude"/{scripts,agents,state} "$HOME/.config/cliproxyapi" "$work/checkout"
 printf 'CLIPROXY_API_KEY=fixture\n' > "$HOME/.config/cliproxyapi/client.env"
 printf 'PROXY_AGENT_TOTAL_CAP=8\n' > "$HOME/.claude/state/proxy-caps.env"
-for type in pm-admission-reviewer hd-proof-qa; do
+for type in pm-admission-reviewer hd-proof-qa hd-builder codex-code-reviewer; do
   printf 'fixture agent\n' > "$HOME/.claude/agents/$type.md"
 done
 for helper in proxy-run-state proxy-assignment-notice proxy-agent-notify; do
@@ -238,3 +238,54 @@ grep -Fq 'REVIEW_CAP_OK stage=qa pr=321 revise_rounds=1 receipts=1 reservations=
 printf 'PASS concurrent qa (rc=0,0):\n'
 grep -hE 'REVIEW_CAP_(OK|2) ' "$work/qa-1.err" "$work/qa-2.err" | sed -E 's/ receipt=[0-9a-f]{32}$/ receipt=[reserved]/'
 [[ $(wc -l < "$STARTS") -eq 14 ]]
+
+# Code stage (Rajiv 2026-11-30 retro of #15261): the 2-round Codex code-review cap for hd-builder REWORK / codex-code-reviewer.
+# Markers are the companion's retained files; the cap counts those that sent the PR back, across heads.
+export PROXY_REVIEW_CAP_CODE_MARKERS="$work/code-markers"
+mkdir -p "$PROXY_REVIEW_CAP_CODE_MARKERS"
+marker() {  # marker <pr> <head12> <verdict> [pr-in-body]
+  printf 'CANONICAL_MARKER: x\nVERDICT: %s\nCOMPANION_VERDICT: %s\nTYPE: code-review\nTIMESTAMP: 1\nISSUE: #1\nPR: #%s\nHEAD_SHA: %s\n--- Blockers (1) ---\nVERDICT: APPROVE\n' \
+    "$3" "$3" "${4:-$1}" "$2" > "$PROXY_REVIEW_CAP_CODE_MARKERS/code-pr-$1-$2-1.md"
+}
+builder=hd-builder; reviewer=codex-code-reviewer
+export FIXTURE_NO_RECEIPT=1  # the code stage holds no reservation: no receipt line may reach the agent
+printf 'PR: 401\nGOAL: rework\n' > "$work/brief"
+run code-0 "$builder" 0 'REVIEW_CAP_OK stage=code pr=401 revise_rounds=0 round=1'
+marker 401 aaaaaaaaaaaa REQUEST_CHANGES
+run code-1 "$builder" 0 'REVIEW_CAP_OK stage=code pr=401 revise_rounds=1 round=2'
+marker 401 bbbbbbbbbbbb NEEDS_REVISION
+run code-cap "$builder" 76 'REVIEW_CAP_2 stage=code pr=401 revise_rounds=2'
+run code-cap-reviewer "$reviewer" 76 'REVIEW_CAP_2 stage=code pr=401 revise_rounds=2'
+printf 'MODE: REWORK\nsee the PR #401 thread\n' > "$work/brief"
+run code-cap-mode-rework "$builder" 76 'REVIEW_CAP_2 stage=code pr=401 revise_rounds=2'
+[[ $(wc -l < "$STARTS") -eq 16 ]]
+# A build launch (no PR yet) and another PR are never gated; the dry-run preview applies the same cap.
+printf 'ISSUE: 14679\nPR: UNKNOWN\nGOAL: build\n' > "$work/brief"
+run code-build "$builder" 0 'REVIEW_CAP_CODE_SKIP stage=code reason=not_rework'
+printf 'PR: 402\n' > "$work/brief"
+run code-other-pr "$builder" 0 'REVIEW_CAP_OK stage=code pr=402 revise_rounds=0 round=1'
+printf 'PR: 401\n' > "$work/brief"
+PROXY_AGENT_DRY_RUN=1 run code-dry-capped "$builder" 76 'REVIEW_CAP_2 stage=code pr=401 revise_rounds=2'
+# An APPROVE takes no round; markers of another PR, another type, or a quoted PR/VERDICT line deeper in the file do not count.
+marker 403 aaaaaaaaaaaa REQUEST_CHANGES
+marker 403 bbbbbbbbbbbb APPROVE
+marker 403 cccccccccccc REQUEST_CHANGES 999
+printf 'PR: 403\n' > "$work/brief"
+run code-approve-free "$builder" 0 'REVIEW_CAP_OK stage=code pr=403 revise_rounds=1 round=2'
+printf 'PR: 401\n' > "$work/brief"
+sed -i.bak 's/TYPE: code-review/TYPE: qa-review/' "$PROXY_REVIEW_CAP_CODE_MARKERS/code-pr-401-aaaaaaaaaaaa-1.md"
+run code-type-filter "$builder" 0 'REVIEW_CAP_OK stage=code pr=401 revise_rounds=1 round=2'
+# Ambiguous PR on a rework is UNKNOWN (fail closed); an unreadable marker directory is UNKNOWN too.
+printf 'PR: 401\nPR: 402\n' > "$work/brief"
+run code-ambiguous "$builder" 76 'REVIEW_CAP_UNKNOWN stage=code reason=missing_or_ambiguous_pr'
+printf 'PR: 401\n' > "$work/brief"
+chmod 000 "$PROXY_REVIEW_CAP_CODE_MARKERS"
+if [[ -r "$PROXY_REVIEW_CAP_CODE_MARKERS" ]]; then chmod 700 "$PROXY_REVIEW_CAP_CODE_MARKERS"; else
+  run code-unreadable "$builder" 76 'REVIEW_CAP_UNKNOWN stage=code pr=401 reason=marker_history_unavailable'
+  chmod 700 "$PROXY_REVIEW_CAP_CODE_MARKERS"
+fi
+unset FIXTURE_NO_RECEIPT
+# The 12b and QA stages are untouched by the code stage: a PR-401 12b launch still reads GitHub history, not markers.
+printf 'PR: 321\n' > "$work/brief"
+printf '%s\n' '[[]]' > "$FIXTURE"
+run pm-after-code "$pm" 76 'REVIEW_CAP_2 stage=12b pr=321'

@@ -741,6 +741,19 @@ def review_summary(pr: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+CODEX_CONNECTOR_LOGIN = "chatgpt-codex-connector"
+BODY_EXCERPT_MAX = 400
+
+
+def is_codex_connector_login(login: Any) -> bool:
+    return isinstance(login, str) and login.lower().removesuffix("[bot]") == CODEX_CONNECTOR_LOGIN
+
+
+def body_excerpt(body: str, limit: int = BODY_EXCERPT_MAX) -> str:
+    """Whitespace-collapsed body prefix, at most `limit` characters."""
+    return re.sub(r"\s+", " ", body or "").strip()[:limit]
+
+
 def safe_json(text: str) -> Any:
     cleaned = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", text)
     return json.loads(cleaned)
@@ -945,7 +958,14 @@ def companion_review_summary(pr: dict[str, Any], issue: str | None) -> tuple[dic
             # codes, issue numbers, or summarized round ranges.
             github_by_type[review_type] += 1
             if len(github_mentions) < 25:
+                author_login = ((item.get("author") or {}).get("login") if isinstance(item.get("author"), dict) else None)
+                mention_extra: dict[str, Any] = {}
+                if is_codex_connector_login(author_login):
+                    # Persist a bounded excerpt so the retro can derive a
+                    # lesson offline from what the Codex bot actually said.
+                    mention_extra["body_excerpt"] = body_excerpt(body)
                 github_mentions.append({
+                    **mention_extra,
                     "source": source_name,
                     "index": index,
                     "review_type": review_type,

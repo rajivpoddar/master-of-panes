@@ -17,6 +17,12 @@ format, but ONLY for the latest verdict of the stage, when it is trusted (author
 all-`other`, bound to the FULL 40-hex head sha (a prefix is rejected) that is the PR's live head, and has none yet.
 An older verdict, an older head, or a verdict superseded by any newer one (blocker, PASS, another REVISE) renders
 nothing; unreadable GitHub state renders nothing. PM publishes the candidate through the existing review path.
+Stage code (Rajiv 2026-11-30 retro of #15261: 6 Codex code REQUEST_CHANGES rounds then APPROVE, no cap ever applied): a
+launch that starts another code-review round (`hd-builder` REWORK, i.e. a `PR: <n>` line or first line `MODE: REWORK`, or a
+`codex-code-reviewer`) is refused with exit 76 `REVIEW_CAP_2 stage=code` once the PR already has 2 completed Codex code
+reviews that sent it back (REQUEST_CHANGES / NEEDS_REVISION / REJECT / REVISE / BLOCK), counted across heads from the
+companion's retained markers (`code-pr-<pr>-*.md`). An APPROVE marker takes no round, so a later CI or conflict rework
+of an approved PR is not locked out. A build launch (no PR yet) is never gated. It holds no reservation and issues no token.
 """
 import json
 import os
@@ -27,7 +33,10 @@ import subprocess
 import sys
 import uuid
 
-STAGES = {"pm-admission-reviewer": "12b", "hd-proof-qa": "qa"}
+STAGES = {"pm-admission-reviewer": "12b", "hd-proof-qa": "qa", "hd-builder": "code", "codex-code-reviewer": "code"}
+CODE_MARKER_DIR = "/tmp/codex-review-companion"  # the companion's retained markers; PROXY_REVIEW_CAP_CODE_MARKERS overrides (tests)
+CODE_BLOCKING = {"REQUEST_CHANGES", "NEEDS_REVISION", "REJECT", "REVISE", "BLOCK"}
+CODE_CAP = 2
 SHA = r"[0-9a-fA-F]{7,40}"
 FULL_SHA = r"[0-9a-fA-F]{40}"  # a disposition binds the full head sha, never a prefix
 PM = re.compile(rf"^#{{0,6}} ?PM 12b( delta)?: (PASS|REVISE|BLOCK|FAIL) at {SHA}(?=$|[\s.,;)])")
@@ -271,6 +280,56 @@ def check(conn, stage, pr, reserve, debug=False):
     return rc, note, token
 
 
+def pr_candidates(brief):
+    candidates = re.findall(r"^[ \t]*PR:[ \t]*#?([1-9][0-9]*)\b", brief, re.M)
+    return candidates or re.findall(r"\bPR(?:[ \t]+#|:[ \t]*#?)([1-9][0-9]*)\b", brief)
+
+
+def is_rework_brief(brief):
+    """hd-builder REWORK: first non-empty line `MODE: REWORK`, or a `PR: <number>` line (hd-builder.md: PR present selects Rework)."""
+    for line in brief.splitlines():
+        if line.strip():
+            if re.match(r"MODE:[ \t]*REWORK\b", line.strip()):
+                return True
+            break
+    return bool(re.search(r"^[ \t]*PR:[ \t]*#?[1-9][0-9]*\b", brief, re.M))
+
+
+def code_review_rounds(pr, marker_dir):
+    """Completed Codex code reviews of this PR that sent it back, across heads. Raises OSError when the dir is unreadable."""
+    root = Path(marker_dir)
+    if not root.is_dir():
+        return 0  # nothing retained (cleaned or never reviewed): no rounds to count
+    rounds = 0
+    for name in sorted(os.listdir(root)):  # listdir raises on an unreadable dir; glob would swallow it as "no markers"
+        if not (name.startswith(f"code-pr-{pr}-") and name.endswith(".md")):
+            continue
+        text = (root / name).read_text(encoding="utf-8", errors="replace")
+        head = {}
+        for key, value in re.findall(r"^(TYPE|PR|VERDICT):[ \t]*(\S+)", text[:4000], re.M):
+            head.setdefault(key, value)  # the header's first occurrence, never a later quoted line
+        if head.get("TYPE") == "code-review" and head.get("PR") == f"#{pr}" and head.get("VERDICT") in CODE_BLOCKING:
+            rounds += 1
+    return rounds
+
+
+def code_stage(agent_type, brief):
+    """(rc, note) for the code stage; read-only, no reservation."""
+    if agent_type != "codex-code-reviewer" and not is_rework_brief(brief):
+        return 0, "REVIEW_CAP_CODE_SKIP stage=code reason=not_rework"
+    candidates = pr_candidates(brief)
+    if len(set(candidates)) != 1:
+        return 76, "REVIEW_CAP_UNKNOWN stage=code reason=missing_or_ambiguous_pr"
+    pr = int(candidates[0])
+    try:
+        rounds = code_review_rounds(pr, os.environ.get("PROXY_REVIEW_CAP_CODE_MARKERS") or CODE_MARKER_DIR)
+    except OSError:
+        return 76, f"REVIEW_CAP_UNKNOWN stage=code pr={pr} reason=marker_history_unavailable"
+    if rounds >= CODE_CAP:
+        return 76, f"REVIEW_CAP_2 stage=code pr={pr} revise_rounds={rounds}"
+    return 0, f"REVIEW_CAP_OK stage=code pr={pr} revise_rounds={rounds} round={rounds + 1}"
+
+
 def reserve_allowed(environ):
     """A reservation is made only by a launch path: proxy-agent.sh's own launch, or the in-process 12b path.
 
@@ -331,8 +390,14 @@ def main(mode, agent_type, brief_path, *flags):
     conn = None
     try:
         brief = Path(brief_path).read_text(encoding="utf-8")
-        candidates = re.findall(r"^[ \t]*PR:[ \t]*#?([1-9][0-9]*)\b", brief, re.M)
-        candidates = candidates or re.findall(r"\bPR(?:[ \t]+#|:[ \t]*#?)([1-9][0-9]*)\b", brief)
+        if stage == "code":
+            if mode == "disposition":
+                print("proxy-agent: DISPOSITION_NOT_APPLICABLE stage=code", file=sys.stderr)
+                return 76
+            rc, note = code_stage(agent_type, brief)
+            print(f"proxy-agent: {note}", file=sys.stderr)
+            return rc
+        candidates = pr_candidates(brief)
         if len(set(candidates)) != 1:
             print(f"proxy-agent: REVIEW_CAP_UNKNOWN stage={stage} reason=missing_or_ambiguous_pr", file=sys.stderr)
             return 76
