@@ -313,6 +313,10 @@ function reviewBudgetCommandArgs(args, { publish = false } = {}) {
 }
 
 const PLAN_REVIEW_CAP = 3;
+// Code review: at most 2 COMPLETED rounds per PR, counted across every head
+// (APPROVE rounds count). Enforced at the real dispatch (runReviewBudget), not
+// at a launcher. CTO C0ALZJHGE49 thread 1796017482.003389, ts 1796017585.455999.
+const CODE_REVIEW_CAP = 2;
 const PLAN_HISTORY_DEFAULT_DIR = path.join(
   HOME,
   ".claude",
@@ -340,12 +344,25 @@ function stableRepositoryIdentity(args, runner = sh) {
   return identity.replace(/\.git$/, "");
 }
 
-function planHistoryKey(args, runner = sh) {
+// "plan" (keyed by issue) or "code" (keyed by PR; without a PR there is no
+// durable key, so code review without a PR stays uncapped, as before).
+function reviewHistoryKind(args) {
+  if (args.reviewType === "plan") return "plan";
+  if (args.reviewType === "code" && args.pr) return "code";
+  return null;
+}
+
+function reviewHistoryKey(args, runner = sh, kind = reviewHistoryKind(args)) {
   const identity = stableRepositoryIdentity(args, runner);
+  const scope = kind === "code" ? `pr-${args.pr}` : args.issue;
   return crypto
     .createHash("sha256")
-    .update(`${identity}\0${args.issue}\0plan`)
+    .update(`${identity}\0${scope}\0${kind}`)
     .digest("hex");
+}
+
+function planHistoryKey(args, runner = sh) {
+  return reviewHistoryKey(args, runner, "plan");
 }
 
 function fsyncDirectory(directory) {
@@ -382,7 +399,48 @@ function withPlanHistoryLock(callback) {
   let descriptor;
   let acquired = false;
   try {
-    descriptor = fs.openSync(lockPath, "wx", 0o600);
+    // Brief contention between concurrent reviews is normal now that code
+    // reviews share the lock: retry for ~3s and reclaim a lock whose holder
+    // died. Still fail-closed when the lock stays held.
+    const deadline = Date.now() + 3000;
+    for (;;) {
+      try {
+        descriptor = fs.openSync(lockPath, "wx", 0o600);
+        break;
+      } catch (error) {
+        if (error.code !== "EEXIST") throw error;
+        let stale = false;
+        try {
+          const [pidText, startedText] = fs
+            .readFileSync(lockPath, "utf8")
+            .split("\n");
+          const pid = Number.parseInt(pidText, 10);
+          const started = Number.parseInt(startedText, 10);
+          let alive = Number.isInteger(pid) && pid > 0;
+          if (alive) {
+            try {
+              process.kill(pid, 0);
+            } catch {
+              alive = false;
+            }
+          }
+          stale =
+            !alive && Number.isFinite(started) && Date.now() - started > 10000;
+        } catch {
+          // unreadable lock: treat as held
+        }
+        if (stale) {
+          try {
+            fs.unlinkSync(lockPath);
+          } catch {
+            // lost the race; retry
+          }
+          continue;
+        }
+        if (Date.now() >= deadline) throw error;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+      }
+    }
     acquired = true;
     fs.writeFileSync(descriptor, `${process.pid}\n${Date.now()}\n`, "utf8");
     fs.fsyncSync(descriptor);
@@ -410,6 +468,18 @@ function validPlanMarker(text, issue) {
     markerFieldFromText(text, "MARKER_PROVENANCE") === "codex-review-companion" &&
     markerFieldFromText(text, "TYPE") === "plan-review" &&
     markerFieldFromText(text, "ISSUE") === `#${issue}` &&
+    /^[0-9a-f]{7,40}$/i.test(markerFieldFromText(text, "HEAD_SHA")) &&
+    /^\d+$/.test(markerFieldFromText(text, "TIMESTAMP")) &&
+    markerFieldFromText(text, "VERDICT") !== "" &&
+    !text.includes("REVIEW_PROVENANCE_MODE: carry-forward")
+  );
+}
+
+function validCodeMarker(text, pr) {
+  return (
+    markerFieldFromText(text, "MARKER_PROVENANCE") === "codex-review-companion" &&
+    markerFieldFromText(text, "TYPE") === "code-review" &&
+    markerFieldFromText(text, "PR") === `#${pr}` &&
     /^[0-9a-f]{7,40}$/i.test(markerFieldFromText(text, "HEAD_SHA")) &&
     /^\d+$/.test(markerFieldFromText(text, "TIMESTAMP")) &&
     markerFieldFromText(text, "VERDICT") !== "" &&
@@ -454,6 +524,30 @@ function importRetainedPlanMarkers(args, repositoryDirectory) {
     if (!validPlanMarker(text, args.issue)) {
       throw new Error(`PLAN_REVIEW_HISTORY_MARKER_INVALID: ${source}`);
     }
+    const digest = crypto.createHash("sha256").update(text).digest("hex");
+    const target = path.join(repositoryDirectory, `${digest}.md`);
+    if (!fs.existsSync(target)) atomicWrite(target, text);
+  }
+}
+
+// Seed a PR's durable code history from the volatile canonical marker dir so a
+// /tmp wipe or the first run after this change cannot reset the count.
+// Lenient: markers that are not valid completed model rounds are skipped.
+function importRetainedCodeMarkers(args, repositoryDirectory) {
+  const legacyRoot =
+    process.env.CODEX_REVIEW_LEGACY_DIR || "/tmp/codex-review-companion";
+  if (!fs.existsSync(legacyRoot)) return;
+  const prefix = `code-pr-${args.pr}-`;
+  for (const entry of fs.readdirSync(legacyRoot, { withFileTypes: true })) {
+    if (!entry.isFile() || !entry.name.endsWith(".md")) continue;
+    if (!entry.name.startsWith(prefix)) continue;
+    let text;
+    try {
+      text = fs.readFileSync(path.join(legacyRoot, entry.name), "utf8");
+    } catch {
+      continue;
+    }
+    if (!validCodeMarker(text, args.pr)) continue;
     const digest = crypto.createHash("sha256").update(text).digest("hex");
     const target = path.join(repositoryDirectory, `${digest}.md`);
     if (!fs.existsSync(target)) atomicWrite(target, text);
@@ -509,7 +603,18 @@ function completedPlanRecords(directory, issue, head) {
   });
 }
 
-function liveReservationFiles(directory, head) {
+// Code rounds count across heads: any completed model round on the PR.
+function completedCodeRecords(directory, pr) {
+  return historyFiles(directory, pr).filter((file) => {
+    const text = fs.readFileSync(file, "utf8");
+    if (!validCodeMarker(text, pr)) {
+      throw new Error(`CODE_REVIEW_HISTORY_RECORD_INVALID: ${file}`);
+    }
+    return true;
+  });
+}
+
+function liveReservationFiles(directory, head, deadPidGraceMs = 30 * 60 * 1000) {
   if (!fs.existsSync(directory)) return [];
   const reservations = fs
     .readdirSync(directory, { withFileTypes: true })
@@ -529,7 +634,7 @@ function liveReservationFiles(directory, head) {
           running = false;
         }
       }
-      if (!running && Number.isFinite(age) && age > 30 * 60 * 1000) {
+      if (!running && Number.isFinite(age) && age > deadPidGraceMs) {
         fs.unlinkSync(file);
         continue;
       }
@@ -558,18 +663,28 @@ function releasePlanReviewReservation(args) {
 }
 
 function reservePlanReviewOverride(args, runner = sh) {
+  const kind = reviewHistoryKind(args) || "plan";
+  const label = kind.toUpperCase();
   try {
-    const key = planHistoryKey(args, runner);
+    const key = reviewHistoryKey(args, runner, kind);
     return withPlanHistoryLock((root) => {
       const directory = path.join(root, key);
       fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
-      importRetainedPlanMarkers(args, directory);
-      const completed = completedPlanRecords(directory, args.issue, args._currentHead);
-      const reservations = liveReservationFiles(directory, args._currentHead);
+      let completed;
+      let reservations;
+      if (kind === "code") {
+        importRetainedCodeMarkers(args, directory);
+        completed = completedCodeRecords(directory, args.pr);
+        reservations = liveReservationFiles(directory, null, 60 * 1000);
+      } else {
+        importRetainedPlanMarkers(args, directory);
+        completed = completedPlanRecords(directory, args.issue, args._currentHead);
+        reservations = liveReservationFiles(directory, args._currentHead);
+      }
       if (reservations.length) {
         return {
           ok: false,
-          message: "PLAN_REVIEW_HISTORY_OVERRIDE_RESERVATION_CONFLICT",
+          message: `${label}_REVIEW_HISTORY_OVERRIDE_RESERVATION_CONFLICT`,
         };
       }
       const reservation = path.join(
@@ -581,7 +696,7 @@ function reservePlanReviewOverride(args, runner = sh) {
         JSON.stringify(
           {
             issue: String(args.issue),
-            review_type: "plan",
+            review_type: kind,
             head: args._currentHead || null,
             pid: process.pid,
             started_at: new Date().toISOString(),
@@ -598,12 +713,103 @@ function reservePlanReviewOverride(args, runner = sh) {
   } catch (error) {
     return {
       ok: false,
-      message: `PLAN_REVIEW_HISTORY_UNAVAILABLE: ${error.message}`,
+      message: `${label}_REVIEW_HISTORY_UNAVAILABLE: ${error.message}`,
+    };
+  }
+}
+
+// Code-review budget at the real dispatch. Counts COMPLETED rounds across all
+// heads of the PR (APPROVE included) plus live reservations, and reserves the
+// last slot under the history lock so two concurrent starts cannot both pass.
+function runCodeReviewBudget(args, runner, { publish }) {
+  try {
+    const key = reviewHistoryKey(args, runner, "code");
+    return withPlanHistoryLock((root) => {
+      const directory = path.join(root, key);
+      fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+      importRetainedCodeMarkers(args, directory);
+      const completed = completedCodeRecords(directory, args.pr);
+      if (publish) {
+        const reservation = args._planReviewReservation;
+        if (!reservation || !fs.existsSync(reservation)) {
+          return { ok: false, message: "CODE_REVIEW_HISTORY_RESERVATION_MISSING" };
+        }
+        const marker = args._canonicalMarkerPath;
+        if (!marker || !fs.existsSync(marker)) {
+          return { ok: false, message: "CODE_REVIEW_HISTORY_MARKER_MISSING" };
+        }
+        const text = fs.readFileSync(marker, "utf8");
+        const isModelRound = validCodeMarker(text, args.pr);
+        if (isModelRound) {
+          const digest = crypto.createHash("sha256").update(text).digest("hex");
+          atomicWrite(path.join(directory, `${digest}.md`), text);
+        }
+        // A mechanical carry-forward is not a model round: it frees the slot.
+        fs.unlinkSync(reservation);
+        fsyncDirectory(directory);
+        delete args._planReviewReservation;
+        return {
+          ok: true,
+          budget: {
+            decision: "allowed",
+            blocking_round_counts_48h: {
+              code: completed.length + (isModelRound ? 1 : 0),
+            },
+            review_type_caps: [],
+            hard_cap_types: [],
+            cap_reasons: [],
+          },
+        };
+      }
+      const rounds = completed.length;
+      // A reservation whose reviewer process is gone never published a marker;
+      // free it after a short grace so a crash or restart cannot burn a round.
+      const reserved = liveReservationFiles(directory, null, 60 * 1000).length;
+      const capped = rounds + reserved >= CODE_REVIEW_CAP;
+      const budget = {
+        decision: capped ? "rescue_required" : "allowed",
+        current_head_unreviewed_types: [],
+        cap_consumed_by_current_head_pass: [],
+        review_type_caps: capped ? ["code"] : [],
+        hard_cap_types: capped ? ["code"] : [],
+        blocking_round_counts_48h: { code: rounds },
+        cap_reasons: capped ? ["code_review_round_cap"] : [],
+      };
+      if (capped) return { ok: true, budget };
+      const reservation = path.join(
+        directory,
+        `${process.pid}-${Date.now()}-${crypto.randomBytes(6).toString("hex")}.reservation.json`,
+      );
+      atomicWrite(
+        reservation,
+        JSON.stringify(
+          {
+            issue: args.issue ? String(args.issue) : null,
+            pr: String(args.pr),
+            review_type: "code",
+            head: args._currentHead || null,
+            pid: process.pid,
+            started_at: new Date().toISOString(),
+          },
+          null,
+          2,
+        ) + "\n",
+      );
+      args._planReviewReservation = reservation;
+      return { ok: true, budget };
+    });
+  } catch (error) {
+    return {
+      ok: false,
+      message: `CODE_REVIEW_HISTORY_UNAVAILABLE: ${error.message}`,
     };
   }
 }
 
 function runReviewBudget(args, runner = sh, { publish = false } = {}) {
+  if (reviewHistoryKind(args) === "code") {
+    return runCodeReviewBudget(args, runner, { publish });
+  }
   if (args.reviewType !== "plan") {
     return {
       ok: true,
@@ -3444,6 +3650,7 @@ async function main() {
     budgetAdmission.budget,
   );
   if (carryForward.status === "blocked") {
+    releasePlanReviewReservation(args);
     fail(
       `REVIEW_CARRY_FORWARD_BLOCKED head=${args._currentHead} reason=${carryForward.reason}; ` +
         "no model review was started",
@@ -3517,6 +3724,7 @@ async function main() {
     budgetAdmission.budget,
   );
   if (reviewScope.mode === "same_head") {
+    releasePlanReviewReservation(args);
     fail(
       `SAME_HEAD_REVIEW_SUPPRESSED type=${args.reviewType} head=${args._currentHead}. ` +
         "Reuse the durable exact-head marker; no Codex invocation was started.",
@@ -3699,6 +3907,7 @@ export {
   publishReviewHistory,
   reviewCarryForwardAdmission,
   reviewBudgetPreflight,
+  reviewCapTerminal,
   runReviewBudget,
   releasePlanReviewReservation,
   requiredCallerTimeoutMs,
