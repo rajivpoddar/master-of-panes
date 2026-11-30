@@ -189,9 +189,8 @@ def launch_message(role: str, issue: str, pr: str | None, head: str, model: str,
     return text_part(f"{role} started on #{issue} (" + ", ".join(parts) + ")")
 
 
-def result_text(jsonl: str, out: str) -> str:
-    """Text of the LAST result event in the stream-json file; falls back to the rendered out file."""
-    text = ""
+def last_result_event(jsonl: str) -> dict:
+    last = {}
     try:
         with open(jsonl, encoding="utf-8", errors="replace") as fh:
             for raw in fh:
@@ -202,9 +201,15 @@ def result_text(jsonl: str, out: str) -> str:
                 except ValueError:
                     continue
                 if isinstance(event, dict) and event.get("type") == "result":
-                    text = str(event.get("result") or "")
+                    last = event
     except OSError:
         pass
+    return last
+
+
+def result_text(jsonl: str, out: str) -> str:
+    """Text of the LAST result event in the stream-json file; falls back to the rendered out file."""
+    text = str(last_result_event(jsonl).get("result") or "")
     if text.strip():
         return text
     try:
@@ -467,12 +472,33 @@ def derive_head(brief: str, cwd: str, jsonl: str, _text: str = "") -> str:
     return pushed_head(jsonl, "") if jsonl else ""
 
 
-def structured_result(text: str, name: str, brief: str, cwd: str, jsonl: str) -> dict:
-    body = extract_block(text)
-    clean, reason = (None, "no_result_block") if body is None else validate_block(body, name)
+def pi_loop_result(text: str, name: str, role: str, brief: str, cwd: str, jsonl: str) -> dict | None:
+    # Only the shim's terminal event can authorize this result. Model-authored blocks still require a 40-hex head.
+    if role not in ("hd-builder", "hd-proof-qa") or not text.startswith("BLOCKED: S131: pi loop recurred "):
+        return None
+    last = last_result_event(jsonl)
+    if (last.get("harness"), last.get("model"), last.get("subtype"), last.get("stop_reason"), last.get("result")) != (
+            "pi", "pi/inkling-2-mini", "success", "pi_loop_recurred", text):
+        return None
+    try:
+        issue, pr = parse_refs(Path(brief).read_text(errors="replace"))
+    except OSError:
+        issue, pr = None, None
+    # Before any push there may be no published head; never invent one or mistake local WIP for a push.
+    return {"lane": _clean(name, 80), "type": role, "issue": int(issue) if issue else None,
+            "pr": int(pr) if pr else None, "head": derive_head(brief, cwd, jsonl) or None, "verdict": "BLOCKED",
+            "proof_links": [], "next_stage": None, "notes": _clean(text.removeprefix("BLOCKED: "), 1800), "handoff": None}
+
+
+def structured_result(text: str, name: str, brief: str, cwd: str, jsonl: str, role: str = "") -> dict:
+    clean = pi_loop_result(text, name, role, brief, cwd, jsonl)
+    reason = ""
+    if not clean:
+        body = extract_block(text)
+        clean, reason = (None, "no_result_block") if body is None else validate_block(body, name)
     if clean:
         clean["handoff_status"] = handoff_status(clean)
-        return {"status": "STRUCTURED", "block": clean, "head": clean["head"], "reason": "", "verdict": clean["verdict"]}
+        return {"status": "STRUCTURED", "block": clean, "head": clean["head"] or "", "reason": "", "verdict": clean["verdict"]}
     reason = reason if reason == "no_result_block" else "invalid:" + reason
     return {"status": "UNSTRUCTURED", "block": None, "head": derive_head(brief, cwd, jsonl, text), "reason": reason, "verdict": ""}
 
@@ -488,7 +514,7 @@ def message_json(block: dict) -> str:
 
 def result_command(args: argparse.Namespace) -> None:
     text = result_text(args.jsonl, args.out)
-    found = structured_result(text, args.name, args.brief, args.cwd or os.getcwd(), args.jsonl)
+    found = structured_result(text, args.name, args.brief, args.cwd or os.getcwd(), args.jsonl, role=args.type)
     block = found["block"]
     values = {"RESULT_STATUS": found["status"], "RESULT_HEAD": found["head"], "RESULT_VERDICT": found["verdict"],
               "RESULT_REASON": found["reason"], "RESULT_JSON": json.dumps(block, separators=(",", ":")) if block else "",

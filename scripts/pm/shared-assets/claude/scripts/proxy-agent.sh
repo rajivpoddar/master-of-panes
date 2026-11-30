@@ -1652,6 +1652,8 @@ proxy_agent_resolve_sarvam_cap() {
 # Daily dial (morning brief, proxy-burn-dial.py --apply) writes the caps here; explicit env still wins. SPARK_PROXY_CAP is read too (Rajiv C0ALZJHGE49 thread 1795355101.961449, ts 1795356430.728759: Spark pool 8): it used to be skipped, so the pool kept its default of 6.
 _PROXY_TOTAL_CAP_ENV="${PROXY_AGENT_TOTAL_CAP:-}"
 _PA_CLAUDE_ENV_CAP="${CLAUDE_PROXY_CAP:-${PROXY_AGENT_CLAUDE_CAP:-}}"
+_PA_SPARK_ENV_CAP="${SPARK_PROXY_CAP:-}"
+_PA_QWEN_ENV_CAP="${QWEN_PROXY_CAP:-}"
 # Snapshot caller overrides before the loader mutates shell variables. Continuations
 # restore these on every admission so file-derived values never become overrides.
 _PA_CAP_KEYS='PROXY_AGENT_TOTAL_CAP PROXY_AGENT_CLAUDE_CAP PM_SUBAGENT_CAP CODEX_PROXY_CAP CLAUDE_PROXY_CAP GROK_PROXY_CAP OPENCODE_PROXY_CAP HY4_PROXY_CAP SARVAM_PROXY_CAP SPARK_PROXY_CAP ULTRA_PROXY_CAP DEEPSEEK_DIRECT_PROXY_CAP'
@@ -2320,7 +2322,7 @@ proxy_agent_process_policy() {
 import errno, fcntl, json, os, re, subprocess, sys, time
 from pathlib import Path
 
-pat = re.compile(r"^\s*(\d+)\s+(?:\S*/)?claude\s+-p\s+--name\s+\S+\s+--model\s+(\S+)")
+pat = re.compile(r"^\s*(\d+)\s+(?:(?:\S*/)?python3(?:\.\d+)?\s+-I\s+\S*/pi-lane/)?(?:\S*/)?claude\s+-p\s+--name\s+\S+\s+--model\s+(\S+)")
 opus = {"claude-opus-5-5", "ultra/claude-opus-5-5"}
 
 def processes():
@@ -2398,6 +2400,8 @@ def reconcile(entries, visible):
     return remaining
 
 def spawn(model, cap, command):
+    target_pool = pool(model)
+    gate = "spark" if target_pool == "spark" else "claude"
     with (Path.home() / ".claude/state/proxy-claude-spawn.lock").open("a+") as lock:
         until = time.monotonic() + 5
         while True:
@@ -2406,19 +2410,34 @@ def spawn(model, cap, command):
                 break
             except BlockingIOError:
                 if time.monotonic() >= until:
-                    return 75, "claude_spawn_busy"
+                    return 75, gate + "_spawn_busy"
                 time.sleep(0.05)
+        # Re-read a dial-derived Spark cap under the same lock as admission.
+        # Match the Bash loader: a newline-terminated, complete key=value row, with explicit env winning.
+        if target_pool == "spark" and os.environ.get("PA_SPARK_CAP_SOURCE") == "dial":
+            try:
+                for line in (Path.home() / ".claude/state/proxy-caps.env").read_bytes().split(b"\n")[:-1]:
+                    key, sep, value = line.partition(b"=")
+                    if sep and key == b"SPARK_PROXY_CAP" and re.fullmatch(rb"[0-9]+", value):
+                        cap = value.decode("ascii")
+                        break
+                else:
+                    cap = os.environ.get("PA_SPARK_FALLBACK", "6")
+            except FileNotFoundError:
+                cap = os.environ.get("PA_SPARK_FALLBACK", "6")
+            if not re.fullmatch(r"[0-9]+", str(cap)):
+                return 75, "spark_cap_unavailable"
         try:
             visible = processes()
         except (OSError, subprocess.SubprocessError):
             write_fences(lock, reconcile(read_fences(lock), None))
-            return 75, "claude_spawn_unavailable"
+            return 75, gate + "_spawn_unavailable"
         entries = reconcile(read_fences(lock), visible)
         write_fences(lock, entries)
         # Reconcile excluded scan entries already covered by a verified reservation.
         live = list(visible.values()) + [entry["model"] for entry in entries]
-        if pool(model) == "claude" and sum(pool(m) == "claude" for m in live) >= int(cap):
-            return 75, "claude_pool_cap"
+        if target_pool in ("claude", "spark") and sum(pool(m) == target_pool for m in live) >= int(cap):
+            return 75, target_pool + "_pool_cap"
         if model in opus and sum(m in opus for m in live) >= 2:
             if sum(pool(m) == "claude" for m in live) >= int(cap):
                 return 75, "claude_pool_cap"
@@ -2511,8 +2530,13 @@ try:
 except (OSError, subprocess.SubprocessError):
     if sys.argv[1] == "count":
         sys.exit(1)
-    rc, reason = 75, "claude_spawn_unavailable"
+    rc, reason = 75, ("spark" if pool(sys.argv[2]) == "spark" else "claude") + "_spawn_unavailable"
 if reason:
+    if pool(sys.argv[2]) == "spark" and os.environ.get("PA_CAPACITY_STOP_FILE"):
+        try:
+            Path(os.environ["PA_CAPACITY_STOP_FILE"]).write_text(reason + "\n")
+        except OSError:
+            pass  # the refusal still exits 75 even if the runner marker cannot be written
     print(f"PROXY_AGENT_CAPACITY_STOP rc={rc} model={sys.argv[2]} reason={reason}", file=sys.stderr)
 sys.exit(rc)
 ' "$@"
@@ -2534,11 +2558,28 @@ proxy_agent_claude_cap() {
   printf '%s\n' "$cap"
 }
 
+proxy_agent_spark_cap() {
+  local key value cap="${_PA_SPARK_ENV_CAP:-}"
+  if [[ -z "$cap" && -r "$HOME/.claude/state/proxy-caps.env" ]]; then
+    while IFS== read -r key value; do
+      if [[ "$key" == SPARK_PROXY_CAP && "$value" =~ ^[0-9]+$ ]]; then cap="$value"; break; fi
+    done < "$HOME/.claude/state/proxy-caps.env"
+  fi
+  [[ -n "$cap" ]] || cap="${_PA_QWEN_ENV_CAP:-6}"
+  [[ "$cap" =~ ^[0-9]+$ ]] || cap=6
+  printf '%s\n' "$cap"
+}
+
 proxy_agent_run_segment() {
   local id="$1"
   shift
   if [[ "$id" == claude-* ]] || proxy_agent_is_opus_id "$id"; then
     proxy_agent_process_policy spawn "$id" "$(proxy_agent_claude_cap)" "$@"
+  elif [[ "$id" == ornith-1.5-35b-a3b || "$id" == qwen3.8-flash-next || "$id" == inkling-2-mini || "$id" == pi/inkling-2-mini ]]; then
+    local spark_source=dial
+    [[ -z "${_PA_SPARK_ENV_CAP:-}" ]] || spark_source=explicit
+    PA_SPARK_CAP_SOURCE="$spark_source" PA_SPARK_FALLBACK="${_PA_QWEN_ENV_CAP:-6}" \
+      proxy_agent_process_policy spawn "$id" "$(proxy_agent_spark_cap)" "$@"
   else
     "$@"
   fi
@@ -2586,7 +2627,7 @@ proxy_agent_pool_blocked() {
     [[ "${2:-}" != off-only ]] || return 1
     # The Sarvam pool, like OpenCode, has no role exemption: paid credits with no meter, so the cap applies to cap-exempt roles and a P0 override too.
     # Team Claude session pacing applies to every launch; total-cap and other role exemptions are unchanged.
-    if [[ "$pool" != claude && "$pool" != opencode && "$pool" != hy4 && "$pool" != sarvam && "$pool" != ultra ]] && proxy_agent_cap_exempt "$TYPE"; then return 1; fi
+    if [[ "$pool" != claude && "$pool" != opencode && "$pool" != hy4 && "$pool" != sarvam && "$pool" != ultra && "$pool" != spark ]] && proxy_agent_cap_exempt "$TYPE"; then return 1; fi
     live="$(proxy_agent_pool_live "$pool")" || live=unknown
     [[ "$live" =~ ^[0-9]+$ ]] || live=unknown
   fi
@@ -3665,11 +3706,14 @@ REVIEW_ROUND_TOKEN="$(proxy_agent_review_cap reserve)" || exit $?
   # cannot leave a dead pane if kill-window itself fails.
   printf 'OWN_WINDOW_ID="$(tmux display-message -p -t "$TMUX_PANE" "#{window_id}" 2>/dev/null || true)"\n'
   printf 'tmux set-option -w -t "$TMUX_PANE" remain-on-exit off || true\n'
-  printf 'PA_ACTUAL_MODEL=%q; export PA_ACTUAL_MODEL_FILE=%q\n' "$MODEL_ID" "$JOB_DIR/actual-model"
+  printf 'PA_ACTUAL_MODEL=%q; export PA_ACTUAL_MODEL_FILE=%q PA_CAPACITY_STOP_FILE=%q\n' "$MODEL_ID" "$JOB_DIR/actual-model" "$JOB_DIR/capacity-stop"
   printf 'complete() { rc=$?; trap - EXIT; if [[ -s "$PA_ACTUAL_MODEL_FILE" ]]; then IFS= read -r PA_ACTUAL_MODEL < "$PA_ACTUAL_MODEL_FILE"; fi\n'
+  # A raced Spark refusal can follow a prior segment with a terminal-looking output.
+  # Finish it explicitly as a capacity stop before the stop relay inspects that output.
+  printf 'pa_stop_token="$PROXY_AGENT_RUN_TOKEN"; if [[ "$rc" == 75 && -s "$PA_CAPACITY_STOP_FILE" && -n "$pa_stop_token" ]]; then if python3 -I %q finish --name "$PROXY_AGENT_RUN_NAME" --token "$pa_stop_token" --model "$PA_ACTUAL_MODEL" --rc 75 --reason capacity-stop --result "Spark capacity admission refused"; then pa_stop_token=""; fi; fi\n' "$STATE_HELPER"
   # PROXY_STOP (stop script) must return before kill-window. Out/log/jsonl are
   # already on disk; this only closes the tmux window.
-  printf 'PROXY_AGENT_STOP_MODEL="$PA_ACTUAL_MODEL" PROXY_AGENT_STOP_LOG=%q PROXY_AGENT_STOP_JSONL=%q PROXY_AGENT_STOP_TYPE=%q PROXY_AGENT_STOP_BRIEF=%q bash %q %q "$rc" %q %q\n' "$LOG" "$JSONL" "$TYPE" "${PROXY_RESUME_ORIGINAL:-$PROMPT_FILE}" "$HOME/.claude/scripts/proxy-agent-stop.sh" "$NAME" "$OUT" "$DELIVERY"
+  printf 'PROXY_AGENT_RUN_TOKEN="$pa_stop_token" PROXY_AGENT_STOP_MODEL="$PA_ACTUAL_MODEL" PROXY_AGENT_STOP_LOG=%q PROXY_AGENT_STOP_JSONL=%q PROXY_AGENT_STOP_TYPE=%q PROXY_AGENT_STOP_BRIEF=%q bash %q %q "$rc" %q %q\n' "$LOG" "$JSONL" "$TYPE" "${PROXY_RESUME_ORIGINAL:-$PROMPT_FILE}" "$HOME/.claude/scripts/proxy-agent-stop.sh" "$NAME" "$OUT" "$DELIVERY"
   # Issue-thread result line (Rajiv DM D0AMF0XE6TS ts 1794720957.200479). Runs synchronously but is
   # budget-bounded and fail-open (always exits 0); it must finish before kill-window, like the stop relay.
   case "$TYPE" in
@@ -3789,8 +3833,8 @@ RESULT_CONTRACT
   # Per-issue handoff (Rajiv D0AMF0XE6TS thread 1795441948.588769, ts 1795443398.969229): append the issue's HANDOFF file plus the boot-restate/handoff contract to the brief at run time. proxy-handoff.py is fail-open (always rc 0).
   printf 'python3 -I %q inject --brief %q --type %q --name %q >> %q 2>> %q || true\n' "$HOME/.claude/scripts/proxy-handoff.py" "${PROXY_RESUME_ORIGINAL:-$PROMPT_FILE}" "$TYPE" "$NAME" "$JOB_DIR/prompt0.md" "$LOG"
   printf 'pa_claude_429=0; pa_retry=0\n'
-  printf 'TYPE=%q; ROLE_BRIEF=%q; _PA_CLAUDE_ENV_CAP=%q\n' "$TYPE" "$ROLE_BRIEF" "$_PA_CLAUDE_ENV_CAP"
-  declare -f proxy_agent_cap_exempt proxy_agent_process_policy proxy_agent_claude_cap proxy_agent_is_opus_id proxy_agent_run_segment
+  printf 'TYPE=%q; ROLE_BRIEF=%q; _PA_CLAUDE_ENV_CAP=%q; _PA_SPARK_ENV_CAP=%q; _PA_QWEN_ENV_CAP=%q\n' "$TYPE" "$ROLE_BRIEF" "$_PA_CLAUDE_ENV_CAP" "$_PA_SPARK_ENV_CAP" "$_PA_QWEN_ENV_CAP"
+  declare -f proxy_agent_cap_exempt proxy_agent_process_policy proxy_agent_claude_cap proxy_agent_spark_cap proxy_agent_is_opus_id proxy_agent_run_segment
   PA_SEGMENT_ID="$(proxy_agent_router_identity "$MODEL_ID")"
   printf 'PA_SEGMENT_ID=%q; PA_ARGS=(' "$PA_SEGMENT_ID"
   printf '%q ' "${ARGS[@]}"

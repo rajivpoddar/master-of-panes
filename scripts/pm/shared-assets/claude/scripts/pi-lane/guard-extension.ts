@@ -10,6 +10,13 @@
 import { spawnSync } from "node:child_process";
 
 const REFUSE_RC = 3;
+const MAX_BASH_SECONDS = 20 * 60;
+
+export function bashTimeout(seconds: unknown): number {
+	return typeof seconds === "number" && Number.isFinite(seconds) && seconds > 0
+		? Math.min(seconds, MAX_BASH_SECONDS)
+		: MAX_BASH_SECONDS;
+}
 
 export function checkCommand(command: string, env: Record<string, string | undefined> = process.env): string | null {
 	const python = env.PI_GUARD_PYTHON;
@@ -33,7 +40,19 @@ export default function (pi: any) {
 			return r ? { block: true, reason: r } : undefined;
 		}
 		if (event?.toolName !== "bash") return undefined;
-		const reason = checkCommand(event?.input?.command);
-		return reason ? { block: true, reason } : undefined;
+		const reason = checkCommand(event.input.command);
+		if (reason) return { block: true, reason };
+		// Pi executes these same validated args after the hook and terminates the shell process tree on timeout.
+		event.input.timeout = bashTimeout(event.input.timeout);
+		return undefined;
+	});
+	pi.on("tool_result", (event: any) => {
+		if (event?.toolName !== "bash" || !event.isError || !Array.isArray(event.content)) return undefined;
+		if (!event.content.some((block: any) => block?.type === "text"
+			&& typeof block.text === "string" && block.text.trimEnd().endsWith(`Command timed out after ${MAX_BASH_SECONDS} seconds`))) {
+			return undefined;
+		}
+		return { content: [...event.content, { type: "text", text:
+			"Pi stopped this shell call at the 20-minute limit. For a remote box, check the existing job with the box tool's own status/wait command; do not restart work blindly or poll with sleep-and-grep." }] };
 	});
 }

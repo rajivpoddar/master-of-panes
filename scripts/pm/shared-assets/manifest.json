@@ -846,7 +846,7 @@
       "dependency_status": "closed",
       "mode": 493,
       "ownership_class": "shared-claude-proxy-launcher",
-      "sha256": "cee7143788c65350d920fe8d28b916826d974ca48550e8a76ee9a759fe1e99dd",
+      "sha256": "d157670784ba9fd8a9080ca6140164e6699f17feb0d04310e1ffb887fdb18033",
       "source_path": "claude/scripts/pi-lane/claude"
     },
     {
@@ -864,7 +864,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-proxy-launcher",
-      "sha256": "55757d37d94041db1960676005f785190a80d98bdbd01bdbfce7bb0a59fbd998",
+      "sha256": "79e566dec81bba10bc27b94ccbdd77882cd2b0926c8412babd4243968d1e267f",
       "source_path": "claude/scripts/pi-lane/guard-extension.ts"
     },
     {
@@ -875,6 +875,15 @@
       "ownership_class": "shared-claude-proxy-launcher",
       "sha256": "fc3510593b34098692bd2f918a51a6d5b41b498943d0e5aae6e37a628fa88de6",
       "source_path": "claude/scripts/pi-lane/skill-prompt-extension.ts"
+    },
+    {
+      "canonical_target": "/Users/rajiv/.claude/scripts/pi-lane/stall_detector.py",
+      "dependencies": [],
+      "dependency_status": "closed",
+      "mode": 420,
+      "ownership_class": "shared-claude-proxy-launcher",
+      "sha256": "0a8d25635c0c9fc0f2fea4c0a3cfc6aea39dfe18559b25b65a0515da5b2ef124",
+      "source_path": "claude/scripts/pi-lane/stall_detector.py"
     },
     {
       "canonical_target": "/Users/rajiv/.claude/scripts/pi-lane/tests/fake_pi.py",
@@ -1116,7 +1125,7 @@
       "dependency_status": "closed",
       "mode": 493,
       "ownership_class": "shared-claude-proxy-notify",
-      "sha256": "06e410a920ec5d6aeec0f6dd0667ca45a7e444055834755516d69975e651bfc7",
+      "sha256": "4130ed2e13f093a44d798b2082626e473917d84ce474614ef21d4b89b40a522c",
       "source_path": "claude/scripts/proxy-agent-notify.py"
     },
     {
@@ -1143,7 +1152,7 @@
       "dependency_status": "closed",
       "mode": 493,
       "ownership_class": "shared-claude-proxy-launcher",
-      "sha256": "1eb54da2caafc854075883247aba0bb85573f55dc06a641bed475d7f53caa36b",
+      "sha256": "ff4bcc542b4bbbae0fd040d3a61695520d16e5fb393d7b3cf9f027f12feb7b4b",
       "source_path": "claude/scripts/proxy-agent.sh"
     },
     {

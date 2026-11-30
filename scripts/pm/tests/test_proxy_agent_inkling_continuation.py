@@ -10,6 +10,7 @@ MoP changes carry no local proof requirement; these are repo tests, not run by t
 """
 import os
 import subprocess
+import time
 from pathlib import Path
 
 SCRIPT = Path(__file__).parents[1] / 'shared-assets/claude/scripts/proxy-agent.sh'
@@ -92,7 +93,7 @@ def test_opencode_model_still_counts_against_opencode_cap_not_spark(tmp_path):
 
 def test_runner_emission_loads_caps_and_names_the_real_pool():
     gate = SRC.index('if proxy_agent_is_opencode_id "$MODEL_ID"')
-    spawn = SRC.index("printf '  %q ' \"$CLAUDE_BIN\" \"${ARGS[@]}\"", gate)
+    spawn = SRC.index("printf '  PA_ALLOW_OPUS_FALLBACK=0 proxy_agent_run_segment", gate)
     between = SRC[gate:spawn]
     assert 'proxy_agent_load_caps_env' in between
     assert between.index('proxy_agent_load_caps_env') < between.index('proxy_agent_pool_blocked "$MODEL_ID"')
@@ -145,13 +146,13 @@ def test_runner_emits_spark_role_policy_outside_claude_only_branch():
     branch = emission.index('if proxy_agent_uses_claude_account')
     assert emission.index('TYPE=%q; ROLE_BRIEF=%q') < branch
     assert emission.index('declare -f proxy_agent_cap_exempt') < branch
-    assert _run_role_exempt_example()  # the same policy used by launcher is available to Spark
+    assert _run_role_exempt_example()  # even exempt roles must respect Spark capacity
 
 
 def _run_role_exempt_example():
     result = subprocess.run(['bash', '-c', 'TYPE=growth; ROLE_BRIEF=; PROXY_AGENT_CAP_OVERRIDE=\n'
                              + CAPS + f'proxy_agent_pool_live() {{ echo 1; }}\nSPARK_PROXY_CAP=1\n'
-                             + f'proxy_agent_pool_blocked {INKLING} && exit 1 || exit 0\n'],
+                             + f'proxy_agent_pool_blocked {INKLING} && exit 0 || exit 1\n'],
                             capture_output=True, text=True)
     return result.returncode == 0
 
@@ -162,3 +163,92 @@ def test_launcher_and_runner_share_one_caps_loader_without_an_inkling_key():
     assert '\nproxy_agent_load_caps_env\n' in SRC
     assert 'INKLING_PROXY_CAP' not in LOADER
     assert 'INKLING_PROXY_CAP' not in CAPS
+
+
+def _spark_policy(tmp_path, process_lines):
+    state = tmp_path / '.claude/state'
+    state.mkdir(parents=True, exist_ok=True)
+    table = tmp_path / 'process-table'
+    table.write_text(process_lines)
+    ps = tmp_path / 'ps-fixture'
+    ps.write_text('#!/bin/sh\n/bin/cat "$HOME/process-table"\n')
+    ps.chmod(0o700)
+    policy = _slice('proxy_agent_process_policy() {', '\nproxy_agent_claude_cap() {')
+    policy = policy.replace('["/bin/ps", "-axww", "-o", "pid=,command="]',
+                            '[%r, "-axww", "-o", "pid=,command="]' % str(ps))
+    return policy, {'HOME': str(tmp_path), 'PATH': os.environ['PATH']}
+
+
+def test_process_scan_counts_interpreter_shim_once_and_ignores_pi_child(tmp_path):
+    policy, env = _spark_policy(tmp_path, '\n'.join([
+        '101 /opt/homebrew/bin/python3 -I /home/u/.claude/scripts/pi-lane/claude -p --name lane --model pi/inkling-2-mini',
+        '102 /opt/homebrew/bin/node /opt/homebrew/bin/pi --model inkling-2-mini',
+        '103 /usr/bin/claude -p --name native --model ornith-1.5-35b-a3b',
+        '104 /usr/bin/python3 -I /other/claude -p --name unrelated --model pi/inkling-2-mini',
+    ]))
+    result = subprocess.run(['bash', '-c', policy + '\nproxy_agent_process_policy count spark'],
+                            env=env, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == '2'
+
+
+def test_atomic_spark_reservation_refuses_racing_start_and_sets_queue_marker(tmp_path):
+    policy, env = _spark_policy(tmp_path, '')
+    marker = tmp_path / 'capacity-stop'
+    env['PA_CAPACITY_STOP_FILE'] = str(marker)
+    ps = tmp_path / 'ps-fixture'
+    ps.write_text('''#!/usr/bin/env python3
+import json, os
+from pathlib import Path
+home = Path(os.environ["HOME"])
+fence = home / ".claude/state/proxy-claude-spawn.lock"
+seen = home / "seen-child"
+try:
+    entries = json.loads(fence.read_text())
+    if entries and entries[0].get("child") and not seen.exists():
+        seen.touch()
+        print(f'{entries[0]["child"]} /x/claude -p --name first --model pi/inkling-2-mini')
+except (OSError, ValueError):
+    pass
+''')
+    first = subprocess.Popen(['bash', '-c', policy + '\nproxy_agent_process_policy spawn pi/inkling-2-mini 1 /bin/sleep 3'],
+                             env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        fence = tmp_path / '.claude/state/proxy-claude-spawn.lock'
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            if fence.exists() and 'child_start' in fence.read_text():
+                break
+            time.sleep(0.01)
+        else:
+            raise AssertionError('first launch did not reserve Spark capacity')
+        second = subprocess.run(['bash', '-c', policy + '\nproxy_agent_process_policy spawn inkling-2-mini 1 /usr/bin/true'],
+                                env=env, capture_output=True, text=True, timeout=10)
+        assert second.returncode == 75
+        assert 'reason=spark_pool_cap' in second.stderr
+        assert marker.read_text().strip() == 'spark_pool_cap'
+    finally:
+        first.communicate(timeout=10)
+    assert first.returncode == 0
+
+
+def test_spark_cap_reads_current_dial_and_explicit_override(tmp_path):
+    state = tmp_path / '.claude/state'
+    state.mkdir(parents=True)
+    caps = state / 'proxy-caps.env'
+    caps.write_text('SPARK_PROXY_CAP=2\n')
+    cap_fn = _slice('proxy_agent_spark_cap() {', '\nproxy_agent_run_segment() {')
+    body = (cap_fn + '\n_PA_SPARK_ENV_CAP=; _PA_QWEN_ENV_CAP=\nproxy_agent_spark_cap\n'
+            + f'printf "SPARK_PROXY_CAP=0\\n" > "{caps}"\nproxy_agent_spark_cap\n'
+            + '_PA_SPARK_ENV_CAP=3; proxy_agent_spark_cap\n')
+    result = subprocess.run(['bash', '-c', body], env={'HOME': str(tmp_path), 'PATH': os.environ['PATH']},
+                            capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == ['2', '0', '3']
+
+
+def test_capacity_stop_is_finished_before_output_inspection():
+    complete = _slice("  printf 'complete()", "  # Issue-thread result line")
+    assert '--reason capacity-stop' in complete
+    assert complete.index('--reason capacity-stop') < complete.index('proxy-agent-stop.sh')
+    assert 'PROXY_AGENT_RUN_TOKEN="$pa_stop_token"' in complete

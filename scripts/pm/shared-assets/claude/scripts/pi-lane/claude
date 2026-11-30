@@ -37,11 +37,10 @@ Contract (stdout = stream-json for proxy-agent-stream.py, so OUT/JSONL/PROXY_STO
     RESULT_BEGIN..RESULT_END block passes proxy-agent-notify.py's validate_block (all schema keys, 40-hex head, known
     verdict). The full text is the `result`, plus a DONE:/BLOCKED:/HANDOFF: line from the verdict when the text lacks one.
     Anything else (bad head, unknown verdict, length/error/toolUse stop, validator unavailable) never triggers it.
-  * loop detector (PM brief 29 Nov, hourly 17:14; corrected 17:22): loop_detector.py watches tool_execution_start/end. Three
-    consecutive DISTINCT tool calls (unique toolCallId; one call is logged as several records) with the same normalised command
-    AND the same result, within 10 min, inject ONE steer user turn ("Loop detected: ..."), send PM a content-free notice via
-    message-pm.sh --file (lane, command, last error tail) and emit one {"type":"loop_detected"} stream event. Once per distinct
-    command per lane. PROXY_PI_LOOP_DETECT=0 turns it off; a missing/broken detector module fails open (lane runs unwatched).
+  * loop detector: three identical calls, two same-result cycles of 2–4 completed calls, or three matching reasoning
+    hashes trigger the existing stop-and-change-approach steer and PM notice. A recurrence aborts pi and emits an S131
+    BLOCKED receipt. PROXY_PI_LOOP_DETECT=0 disables detection.
+  * tools and output: pi's native bash timeout is at most 20 min. Each model completion is capped at 8,192 tokens.
 Claude-only flags (--settings, --setting-sources, --allowedTools, --effort, --strict-mcp-config, --plugin-dir, ...) are
 accepted and ignored; any unknown flag fails closed (rc 2) rather than being misparsed. --proxy-skill-paths passes
 explicitly selected SKILL.md files to pi without enabling automatic skill discovery or project trust.
@@ -62,8 +61,9 @@ VALUE_FLAGS = {"--name", "--model", "--max-turns", "--output-format", "--setting
                "--append-system-prompt", "--allowedTools", "--effort", "--plugin-dir", "--resume", "--max-budget-usd",
                "--disallowed-tools", "--disallowedTools", "--proxy-skill-paths"}
 BOOL_FLAGS = {"-p", "--print", "--verbose", "--dangerously-skip-permissions", "--strict-mcp-config"}
-DROP_TYPES = {"message_update", "tool_execution_update"}
+DROP_TYPES = {"message_update", "tool_execution_update", "result"}  # only this shim emits the terminal result
 PI_MODEL_ID = "pi/inkling-2-mini"
+PI_MAX_OUTPUT_TOKENS = 8192  # Nov 30: single 20.5k-token thought took ~16 min; ~8k is 7–11 min at 13–20 tok/s.
 # Command guard (Rajiv D0AMF0XE6TS thread 1795816379.294849, ts 1795829175.965249, option C): every pi bash tool call is
 # checked before it runs by guard-extension.ts -> command_guard.py (rm -rf, find -delete, git reset --hard, git push
 # --force, prod deploys). Missing/broken guard = the lane does not start (rc 2).
@@ -198,7 +198,7 @@ def with_terminal_marker(text, block):
     return text.rstrip("\n") + f"\n\n{word}: {note}\n"
 
 
-LOOP_MODULE = os.path.join(LANE_DIR, "loop_detector.py")
+LOOP_MODULE = os.path.join(LANE_DIR, "stall_detector.py")
 MESSAGE_PM = os.environ.get("PROXY_PI_MESSAGE_PM_SCRIPT") or "/Users/rajiv/.claude/scripts/message-pm.sh"
 
 
@@ -378,8 +378,21 @@ def models_json(base_url, served_model):
         "baseUrl": base_url.rstrip("/") + "/v1", "api": "openai-completions", "apiKey": "local-only",
         "compat": {"supportsReasoningEffort": True},
         "models": [{"id": served_model, "name": served_model, "reasoning": True, "thinkingLevelMap": {"off": "none"},
-                    "input": ["text"], "contextWindow": 262144, "maxTokens": 32000,
+                    "input": ["text"], "contextWindow": 262144, "maxTokens": PI_MAX_OUTPUT_TOKENS,
                     "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0}}]}}}
+
+
+def write_config(path, config):
+    # All lanes share the agent dir. Never give another startup a partially written model/settings file.
+    with tempfile.NamedTemporaryFile(mode="w", dir=os.path.dirname(path), delete=False) as fh:
+        temporary = fh.name
+        try:
+            json.dump(config, fh, indent=2)
+            fh.flush()
+            os.replace(temporary, path)
+        finally:
+            if os.path.exists(temporary):
+                os.remove(temporary)  # only the file just created above
 
 
 def build_pi_argv(pi_bin, opts, served_model, session_dir, session_id, sys_file):
@@ -437,8 +450,7 @@ def main(argv):
     agent_dir = os.path.join(state, "agent")
     os.makedirs(session_dir, mode=0o700, exist_ok=True)
     os.makedirs(agent_dir, mode=0o700, exist_ok=True)
-    with open(os.path.join(agent_dir, "models.json"), "w") as fh:
-        json.dump(models_json(base_url, served_model), fh, indent=2)
+    write_config(os.path.join(agent_dir, "models.json"), models_json(base_url, served_model))
     # Context budget: window comes back out of the model config just written; pi's own end-of-run check and the shim's
     # mid-run trigger below both use the same ~70% line.
     window, pct = context_window_from_models(agent_dir, served_model), compact_pct()
@@ -452,8 +464,7 @@ def main(argv):
     except (OSError, ValueError):
         settings = {}
     settings.update(compaction_cfg)
-    with open(settings_path, "w") as fh:
-        json.dump(settings, fh, indent=2)
+    write_config(settings_path, settings)
     session_id = opts.get("--resume") or str(uuid.uuid4())
 
     prompt = sys.stdin.read()
@@ -468,6 +479,7 @@ def main(argv):
         # Rajiv D0AMF0XE6TS thread 1795851497.783489 ts 1795867890.518369: pi lanes have no Skill tool (--no-skills),
         # so tell them how to reach PM directly. PM -> lane goes through the pm-steer.sh inbox.
         fh.write("\n\n## Messaging PM (pi lane)\nYou cannot use Skill(message-pm). To notify PM of a status or blocker, write the message to a file and run: /Users/rajiv/.claude/scripts/message-pm.sh --file <path> (one message per call). PM may send you instructions mid-run; treat them as authoritative within your brief.\n")
+        fh.write("\n## Bounded commands\nEach bash call is limited to 20 minutes. For longer remote-box work, use the box tool's own status/wait commands with bounded waits (e.g. remote-browser-box.sh capture-wait or wait-ready), not sleep-and-grep/tail loops. After a timeout, check the existing job before retrying.\n")
 
     # The pi child only talks to the local relay (models.json apiKey local-only): drop every Anthropic/CLIProxyAPI credential.
     env = {k: v for k, v in os.environ.items() if not k.startswith(("ANTHROPIC_", "CLIPROXY"))}
@@ -500,7 +512,23 @@ def main(argv):
     compactions, last_compact_turn, last_ctx, last_stop = 0, -MIN_TURNS_BETWEEN_COMPACTIONS, 0, ""
     usage = {"input_tokens": 0, "output_tokens": 0}
     loop = load_loop_detector()
-    loop_threads, loop_seq, lane_name = [], 0, opts.get("--name") or "pi-lane"
+    first_hit, loop_notice, loop_blocked, abort_timer = None, None, None, None
+    lane_name = opts.get("--name") or "pi-lane"
+
+    def force_abort():
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+
     for line in proc.stdout:
         line = line.strip()
         if not line:
@@ -514,6 +542,10 @@ def main(argv):
         ty = ev.get("type")
         if ty in DROP_TYPES:
             continue
+        if loop_blocked:
+            if ty == "agent_end" or (ty == "response" and ev.get("id") == "loop-abort" and ev.get("success")):
+                break
+            continue  # an in-flight message or tool result cannot replace the BLOCKED receipt
         if ty == "response":
             # rpc command acks are internal (not part of the old stream). The prompt ack starts the inbox watcher.
             if link.on_response(ev):
@@ -547,18 +579,6 @@ def main(argv):
                 watching = True
                 watcher.start()
         emit(ev)
-        if loop and ty in ("tool_execution_start", "tool_execution_end"):
-            try:
-                det = loop[1].observe(ev)
-            except Exception:  # a detector bug must never take the lane down
-                det = None
-            if det:
-                loop_seq += 1
-                injected = link.send({"id": f"loopdet-{loop_seq}", "type": "steer", "message": loop[0].inject_text(det)})
-                emit({"type": "loop_detected", "lane": lane_name, "trigger": det["trigger"], "command": det["command"],
-                      "count": det["count"], "last_error": det["last_error"], "injected": injected,
-                      "detected_at": time.strftime("%Y-%m-%dT%H:%M:%S%z")})
-                loop_threads.append(notify_pm_loop(loop[0], lane_name, det))
         if ty == "session" and ev.get("id"):
             session_id = str(ev["id"])
         elif ty == "message_end" and (ev.get("message") or {}).get("role") == "assistant":
@@ -594,8 +614,9 @@ def main(argv):
                 except OSError:
                     pass
                 break
-            if (not awaiting_restart and last_stop in ("toolUse", "length") and last_ctx >= threshold
-                    and compactions < MAX_COMPACTIONS and turns - last_compact_turn >= MIN_TURNS_BETWEEN_COMPACTIONS):
+            if (not awaiting_restart and not (loop and loop[1].paused) and last_stop in ("toolUse", "length")
+                    and last_ctx >= threshold and compactions < MAX_COMPACTIONS
+                    and turns - last_compact_turn >= MIN_TURNS_BETWEEN_COMPACTIONS):
                 compactions += 1
                 last_compact_turn, awaiting_restart = turns, True
                 emit({"type": "pi_lane_compaction_start", "n": compactions, "context_tokens": last_ctx,
@@ -607,19 +628,45 @@ def main(argv):
         elif ty == "agent_end":
             if awaiting_restart:
                 continue  # end of the run our compact aborted; the continue prompt restarts it
+            if last_stop == "length":
+                # A cut-off DONE/BLOCKED marker must not suppress the launcher's bounded session resume.
+                final_text = f"Pi reached its {PI_MAX_OUTPUT_TOKENS:,}-token output cap before finishing this turn."
             ended = True
             break
+        if loop and not awaiting_restart:
+            try:
+                det = loop[1].observe(ev)
+            except Exception:  # the detector never owns lane execution
+                det = None
+            if det:
+                loop[1].reset_for_steer()
+                injected = not first_hit and link.send({"id": "loopdet-1", "type": "steer", "message": loop[0].inject_text(det)})
+                emit({"type": "loop_detected", "lane": lane_name, **det,
+                      "occurrence": 2 if first_hit else 1, "injected": injected,
+                      "detected_at": time.strftime("%Y-%m-%dT%H:%M:%S%z")})
+                if first_hit:
+                    loop_blocked = "S131: pi loop recurred after stop-and-change-approach steer. First: " + loop[0].describe(first_hit)
+                    loop_blocked += ". Second: " + loop[0].describe(det) + ". Checkout and session retained."
+                    final_text = "BLOCKED: " + loop_blocked
+                    abort_timer = threading.Timer(5, force_abort)
+                    abort_timer.daemon = True
+                    abort_timer.start()
+                    if not link.send({"id": "loop-abort", "type": "abort"}):
+                        break
+                else:
+                    first_hit = det
+                    loop_notice = notify_pm_loop(loop[0], lane_name, det)
     link.stop.set()
     if watching:
         watcher.join(timeout=5)  # no concurrent inbox reads while finish() drains
     link.finish()
-    for thread in loop_threads:
-        thread.join(timeout=35)  # let the PM notice finish (message-pm.sh has its own 30 s timeout)
     try:  # closing stdin is how rpc mode shuts down; a rejected prompt or dead pi gets the same treatment
         proc.stdin.close()
     except (OSError, ValueError):
         pass
-    if last_error and not ended and not hit_cap and not result_done:
+    if loop_notice:
+        loop_notice.join(timeout=35)  # message-pm.sh has its own 30 s timeout
+    if last_error and not ended and not hit_cap and not result_done and not loop_blocked:
         try:
             os.killpg(proc.pid, signal.SIGTERM)
         except OSError:
@@ -632,9 +679,11 @@ def main(argv):
         except OSError:
             pass
         rc = proc.wait()
+    if abort_timer:
+        abort_timer.cancel()
     if hit_cap:
         subtype, is_error, rc = "error_max_turns", True, 1
-    elif result_done:
+    elif result_done or loop_blocked:
         subtype, is_error, rc = "success", False, 0
     elif rc == 0 and ended and not last_error:
         subtype, is_error = "success", False
@@ -643,8 +692,11 @@ def main(argv):
         if rc == 0:
             rc = 1
     result = final_text or (f"pi-lane: no assistant text (rc={rc}{', ' + last_error if last_error else ''})")
-    emit({"type": "result", "subtype": subtype, "is_error": is_error, "result": result, "session_id": session_id,
-          "num_turns": turns, "usage": usage, "harness": "pi", "model": PI_MODEL_ID})
+    event = {"type": "result", "subtype": subtype, "is_error": is_error, "result": result, "session_id": session_id,
+             "num_turns": turns, "usage": usage, "harness": "pi", "model": PI_MODEL_ID}
+    if loop_blocked:
+        event["stop_reason"] = "pi_loop_recurred"
+    emit(event)
     return rc
 
 
