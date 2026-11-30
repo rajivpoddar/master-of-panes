@@ -27,7 +27,8 @@ def _slice(start, end):
     return SRC[first:SRC.index(end, first)]
 
 
-LOADER = _slice('proxy_agent_load_caps_env() {', '\nproxy_agent_load_caps_env\n')
+# Keep the separator before the next function when composing a bash -c body.
+LOADER = _slice('proxy_agent_load_caps_env() {', '\nproxy_agent_load_caps_env\n') + '\n'
 CAPS = (_slice('proxy_agent_router_identity() {', '# The two restricted upstreams')
         + _slice('proxy_agent_cap_exempt() {', '# Final-primary OpenCode guard'))
 
@@ -174,9 +175,12 @@ def _spark_policy(tmp_path, process_lines):
     ps.write_text('#!/bin/sh\n/bin/cat "$HOME/process-table"\n')
     ps.chmod(0o700)
     policy = _slice('proxy_agent_process_policy() {', '\nproxy_agent_claude_cap() {')
-    policy = policy.replace('["/bin/ps", "-axww", "-o", "pid=,command="]',
-                            '[%r, "-axww", "-o", "pid=,command="]' % str(ps))
-    return policy, {'HOME': str(tmp_path), 'PATH': os.environ['PATH']}
+    # Keep the fixture path out of the shell's single-quoted Python program.
+    # Stub the bulk scan only: PID identity checks still use the real ps.
+    scan = '["/bin/ps", "-axww", "-o", "pid=,command="]'
+    assert scan in policy, 'bulk process scan fixture no longer matches the launcher'
+    policy = policy.replace(scan, '[os.environ["PA_TEST_PS"], "-axww", "-o", "pid=,command="]', 1)
+    return policy, {'HOME': str(tmp_path), 'PATH': os.environ['PATH'], 'PA_TEST_PS': str(ps)}
 
 
 def test_process_scan_counts_interpreter_shim_once_and_ignores_pi_child(tmp_path):
