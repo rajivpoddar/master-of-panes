@@ -112,3 +112,7 @@ For files over ~2,000 lines (page.tsx ~14k, sync-manager.ts ~22k, indexed-db.ts 
 
 ## Keep plans lean (Rajiv C0ALZJHGE49 thread 1795708051.426209, ts 1796049249.386949)
 "Keep plan files concise going forward." Five merged M88 PRs added +1,318 plan lines, and one PR added +1,302 plan lines to delete ~15 lines of code. Size the plan to the change: aim for ≤150 lines for small changes and ≤400 for large ones. One plan file per issue; put follow-up/fallout notes in the same file or a PR comment, not a new plan file. Cite file:line instead of pasting code.
+
+
+## Rule 67 on save files (Rajiv C0ALZJHGE49 thread 1796047276.638879, ts 1796050040.538699: FER "patches are adding LOC to sync-manager.ts and page.tsx faster than M88 is deleting it")
+For every plan/change touching lib/storage/sync-manager.ts, lib/storage/indexed-db.ts, hooks/use-transcript-save.ts or app/(pages)/dashboard/editor/[transcriptId]/page.tsx (or any other file over its rule-67 threshold): the net line change to that file must be ≤ 0 (git diff --numstat origin/main...HEAD, added minus deleted). Put new logic in a new module and import it (lib/storage/save-transcript/ for save-path code). The plan names each such file's base line count and the extraction target. This applies to all new work and to every rework round of an open PR, even one opened before the rule-67 effective date.
