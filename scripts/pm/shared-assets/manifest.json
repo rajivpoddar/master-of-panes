@@ -846,7 +846,7 @@
       "dependency_status": "closed",
       "mode": 493,
       "ownership_class": "shared-claude-proxy-launcher",
-      "sha256": "e905805a827b0a9d08d841bdd198fc906f0346de398041c6dcaa63d123a0cf3c",
+      "sha256": "cee7143788c65350d920fe8d28b916826d974ca48550e8a76ee9a759fe1e99dd",
       "source_path": "claude/scripts/pi-lane/claude"
     },
     {
@@ -866,6 +866,15 @@
       "ownership_class": "shared-claude-proxy-launcher",
       "sha256": "55757d37d94041db1960676005f785190a80d98bdbd01bdbfce7bb0a59fbd998",
       "source_path": "claude/scripts/pi-lane/guard-extension.ts"
+    },
+    {
+      "canonical_target": "/Users/rajiv/.claude/scripts/pi-lane/skill-prompt-extension.ts",
+      "dependencies": [],
+      "dependency_status": "closed",
+      "mode": 420,
+      "ownership_class": "shared-claude-proxy-launcher",
+      "sha256": "fc3510593b34098692bd2f918a51a6d5b41b498943d0e5aae6e37a628fa88de6",
+      "source_path": "claude/scripts/pi-lane/skill-prompt-extension.ts"
     },
     {
       "canonical_target": "/Users/rajiv/.claude/scripts/pi-lane/tests/fake_pi.py",
@@ -1134,7 +1143,7 @@
       "dependency_status": "closed",
       "mode": 493,
       "ownership_class": "shared-claude-proxy-launcher",
-      "sha256": "5ef7d15767f41d466ceab83d613de0c74554e6ade6d27e7f97d7fd13278a37b1",
+      "sha256": "1eb54da2caafc854075883247aba0bb85573f55dc06a641bed475d7f53caa36b",
       "source_path": "claude/scripts/proxy-agent.sh"
     },
     {
@@ -1224,7 +1233,7 @@
       "dependency_status": "closed",
       "mode": 493,
       "ownership_class": "shared-claude-proxy-launcher",
-      "sha256": "33ce4e09b44915436bc61e7708fc4e91f70b903a7c9554e3cc1eb014e0170ea3",
+      "sha256": "1b8baf6d4e496e55a7a4125d322b10505dddcc677364f4a8d5bcc02220b39031",
       "source_path": "claude/scripts/proxy-skill-overrides.py"
     },
     {
@@ -2502,7 +2511,7 @@
         "path": "~/.codex/skills/codex-stdio-send-message/.git"
       }
     ],
-    "selected_count": 274,
+    "selected_count": 275,
     "source_roots": [
       "~/.claude/dev-slot-rules/22-slot-pushya.md",
       "~/.claude/dev-slot-rules/22-slot-revati.md",

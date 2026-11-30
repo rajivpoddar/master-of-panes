@@ -65,11 +65,8 @@ def test_off_switch_and_description_cap_env(tmp_path):
     assert "unrelated" not in _run(tmp_path, PROXY_AGENT_SKILL_ALLOW_EXTRA="unrelated")["skillOverrides"]
 
 
-ALLOWLIST_GUARD = 'if [[ "${PROXY_AGENT_SKILL_ALLOWLIST:-1}" != 0 ]]; then'
-
-
 def _launcher_block():
-    start = LAUNCHER.index(ALLOWLIST_GUARD)
+    start = LAUNCHER.index('_skill_args=(--agent-file')
     return LAUNCHER[start:LAUNCHER.index("\nfi\n", start) + 4]
 
 

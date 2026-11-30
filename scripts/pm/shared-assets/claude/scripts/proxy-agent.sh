@@ -3563,22 +3563,22 @@ case "$MODEL_ID" in
   claude-*|ultra/claude-*) ARGS+=(--effort "$PROXY_AGENT_EFFORT");;
 esac
 # Inkling lanes load NO MCP servers (27 Nov, proxy-tool-inkfix; Rajiv ts 1795767932.789039 approval). inkling-2-mini is an unrecognized model id, so
-# Claude Code cannot defer MCP tool schemas behind tool search and inlines every connected server's tools on the request after the server connects:
-# the sprinto MCP added 454 tools (~942 KB, ~300k tokens) on request 2, past the 262144 window (vLLM 400 "maximum context length", then Claude Code's
-# synthetic "Prompt is too long"). Inkling lanes are light work (cleanup, triage, read-only investigation) and never need MCP tools.
-if [[ "$MODEL_ID" == inkling-2-mini ]]; then
+# Claude Code cannot defer MCP tool schemas behind tool search and inlines every connected server's tools on the request after the server connects.
+# Pi also stays offline with automatic discovery disabled; only explicitly selected skill files are loaded.
+if [[ "$MODEL_ID" == inkling-2-mini || "$MODEL_ID" == pi/inkling-2-mini ]]; then
   ARGS+=(--strict-mcp-config)
 fi
 # PM-only skills: PM-type proxies load them through a plugin (skills dir symlinked to heydonna-app/.claude/skills),
 # NOT through the project setting source, which would also load the PM project hooks (rule 50). Dev types get no plugin.
-PM_SKILLS_PLUGIN_DIR="/Users/rajiv/.claude/pm-skills-plugin"
+PM_SKILLS_PLUGIN_DIR="$HOME/.claude/pm-skills-plugin"
 if [[ "$PM_ROLE" == "1" ]]; then
   if [[ -d "$PM_SKILLS_PLUGIN_DIR/skills" ]]; then
     ARGS+=(--plugin-dir "$PM_SKILLS_PLUGIN_DIR")
   else
     echo "PROXY_AGENT_WARN reason=pm_skills_plugin_missing dir=$PM_SKILLS_PLUGIN_DIR" >&2
   fi
-  SKILL_NOTE_DIRS="/Users/rajiv/Downloads/projects/heydonna-app/.claude/skills (PM-only skills) or ~/.claude/skills (shared skills)"
+  PM_REPO_SKILLS="$HOME/Downloads/projects/heydonna-app/.claude/skills"
+  SKILL_NOTE_DIRS="$PM_REPO_SKILLS (PM-only skills) or ~/.claude/skills (shared skills)"
 else
   SKILL_NOTE_DIRS="the main checkout .claude/skills or ~/.claude/skills"
 fi
@@ -3588,11 +3588,12 @@ fi
 # merged into this lane's --settings file. Other skills can still be read directly as SKILL.md files. Failure to generate leaves the default
 # (all skills), fail-open. The merge is an ATOMIC temp-file + rename (CTO REVISE on 20ec646, ts 1795312540.092029): this file can carry the
 # sandbox and PreToolUse hooks, so it is never opened for writing in place; a failed write leaves the original byte-identical.
-# Local Spark lanes (Ornith/Qwen/Inkling) now use this SAME generator: Rajiv ts 1795698742.957419 "the skill overrides should apply to all
-# proxy agents" (supersedes the separate inkling-skill-overrides.py allowlist; that script stays for the native Inkling bench).
+# All proxy lanes use this SAME generator (Rajiv ts 1795698742.957419). The selected agent doc and original brief
+# are also the inputs for pi's file index, so explicit and transitive skill references work in both harnesses.
+_skill_args=(--agent-file "$AGENT_FILE" --brief "${PROXY_RESUME_ORIGINAL:-$PROMPT_FILE}")
+if [[ "$PM_ROLE" != "1" ]]; then _skill_args+=(--cwd "$CWD"); fi
 if [[ "${PROXY_AGENT_SKILL_ALLOWLIST:-1}" != 0 ]]; then
-  _skill_cwd=(--cwd "$CWD"); [[ "$PM_ROLE" == "1" ]] && _skill_cwd=()
-  if _frag="$(python3 -I "$HOME/.claude/scripts/proxy-skill-overrides.py" --agent-file "$AGENT_FILE" --brief "${PROXY_RESUME_ORIGINAL:-$PROMPT_FILE}" ${_skill_cwd[@]+"${_skill_cwd[@]}"} 2>/dev/null)" && [[ -n "$_frag" ]]; then
+  if _frag="$(python3 -I "$HOME/.claude/scripts/proxy-skill-overrides.py" "${_skill_args[@]}" 2>/dev/null)" && [[ -n "$_frag" ]]; then
     FRAG="$_frag" python3 - "$SAFETY_SETTINGS" <<'PY' || echo "PROXY_AGENT_WARN reason=skill_overrides_merge_failed" >&2
 import json, os, sys, tempfile
 p = sys.argv[1]
@@ -3632,8 +3633,21 @@ JOB_DIR="$(mktemp -d "${TMPDIR:-/tmp}/proxy-agent-job.XXXXXX")"
 CHANNEL="proxy-agent-$$-$STAMP"
 NAME="${PROXY_AGENT_NAME:-proxy-$TYPE-$STAMP}"
 CLAUDE_BIN="$(command -v claude)"
-# pi harness: Claude-CLI-shaped wrapper named `claude`, so liveness (pgrep "claude -p --name") and pool counting match unchanged.
-if [[ "$MODEL_ID" == pi/inkling-2-mini ]]; then CLAUDE_BIN="$HOME/.claude/scripts/pi-lane/claude"; fi
+# Pi uses the same NOTE and --append-system-prompt agent doc. It ignores --settings/--plugin-dir, so give its
+# Claude-CLI-shaped wrapper explicit skill paths; pi builds its native listing without loading other project resources.
+if [[ "$MODEL_ID" == pi/inkling-2-mini ]]; then
+  CLAUDE_BIN="$HOME/.claude/scripts/pi-lane/claude"
+  if [[ "$PM_ROLE" == "1" ]]; then
+    _pm_skills="$PM_SKILLS_PLUGIN_DIR/skills"
+    [[ -d "$_pm_skills" ]] || _pm_skills="$PM_REPO_SKILLS"
+    _skill_args+=(--repo-skills "$_pm_skills")
+  fi
+  if python3 -I "$HOME/.claude/scripts/proxy-skill-overrides.py" --skill-paths "${_skill_args[@]}" > "$JOB_DIR/skills.json"; then
+    ARGS+=(--proxy-skill-paths "$JOB_DIR/skills.json")
+  else
+    echo "PROXY_AGENT_WARN reason=pi_skill_paths_unavailable" >&2
+  fi
+fi
 [[ "$OUT" = /* ]] || OUT="$PWD/$OUT"
 [[ "$LOG" = /* ]] || LOG="$PWD/$LOG"
 REVIEW_ROUND_TOKEN="$(proxy_agent_review_cap reserve)" || exit $?

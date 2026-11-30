@@ -22,10 +22,10 @@ brief invoke explicitly + skills those skills invoke explicitly (transitive) + P
 Everything else discovered under the user and clone skill/command roots is set to "off". Over-inclusion is the safe
 direction; a missed skill only costs one read of its SKILL.md.
 
-Usage: proxy-skill-overrides.py [--agent-file F] [--brief F] [--cwd DIR] [--stats]
-Prints the JSON settings fragment on stdout: {"skillOverrides": {...}, "skillListingMaxDescChars": N}.
-PROXY_AGENT_SKILL_ALLOWLIST=0 prints {} so the lane keeps the default listing. PROXY_AGENT_SKILL_DESC_CHARS overrides
-the description cap (0 leaves Claude Code's default).
+By default, prints the JSON settings fragment: {"skillOverrides": {...}, "skillListingMaxDescChars": N}.
+--skill-paths emits pi's native SKILL.md paths and their listing policy as JSON. --repo-skills adds the PM project skill
+root without changing Claude's plugin discovery or project settings. PROXY_AGENT_SKILL_ALLOWLIST=0 leaves the listing
+unfiltered. PROXY_AGENT_SKILL_DESC_CHARS overrides the description cap (0 leaves the harness default).
 """
 import argparse
 import json
@@ -157,14 +157,29 @@ def allowlist(known, agent_file, brief, extra):
     return allowed
 
 
+def visible_skill_paths(known, overrides):
+    # Directory/frontmatter aliases may refer to the same file. Keep its most visible mode without changing precedence.
+    paths = {}
+    for name, path in known.items():
+        mode = overrides.get(name, "on")
+        if os.path.basename(path) == "SKILL.md" and mode != "off":
+            path = os.path.abspath(path)
+            if paths.get(path) != "on":
+                paths[path] = mode
+    return paths
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--agent-file")
     ap.add_argument("--brief")
     ap.add_argument("--cwd")
     ap.add_argument("--stats", action="store_true")
+    ap.add_argument("--skill-paths", action="store_true")
+    ap.add_argument("--repo-skills", type=Path)
     args = ap.parse_args(argv)
-    if os.environ.get("PROXY_AGENT_SKILL_ALLOWLIST", "1") == "0":
+    disabled = os.environ.get("PROXY_AGENT_SKILL_ALLOWLIST", "1") == "0"
+    if disabled and not args.skill_paths:
         print("{}")
         print("proxy-skill-overrides: disabled (PROXY_AGENT_SKILL_ALLOWLIST=0)", file=sys.stderr)
         return 0
@@ -174,6 +189,11 @@ def main(argv=None):
         skill_roots.append(Path(args.cwd) / ".claude" / "skills")
         command_roots.append(Path(args.cwd) / ".claude" / "commands")
     known = discover([str(p) for p in skill_roots if p.is_dir()], [str(p) for p in command_roots if p.is_dir()])
+    if args.skill_paths and args.repo_skills:
+        # PM agent docs can explicitly invoke these skills by their Claude plugin namespace.
+        for name, path in discover([str(args.repo_skills)], []).items():
+            known.setdefault(name, path)
+            known[f"pm-skills:{name}"] = path
     extra = {n.strip() for n in os.environ.get("PROXY_AGENT_SKILL_ALLOW_EXTRA", "").split(",") if n.strip()}
     allowed = allowlist(known, args.agent_file, args.brief, extra)
     # Related dev skills outside the core list are listed NAME-ONLY: the listing is capped at ~1% of the context window
@@ -181,11 +201,15 @@ def main(argv=None):
     # models. A name-only skill is still visible and invocable; its SKILL.md loads when used.
     related = {n for n in known if n.startswith(RELATED_PREFIXES) and n not in PM_ONLY and n not in allowed}
     overrides = {name: ("name-only" if name in related else "off") for name in sorted(known) if name not in allowed}
-    fragment = {"skillOverrides": overrides}
     try:
         chars = int(os.environ.get("PROXY_AGENT_SKILL_DESC_CHARS", DESC_CHARS))
     except ValueError:
         chars = DESC_CHARS
+    if args.skill_paths:
+        paths = visible_skill_paths(known, {} if disabled else overrides)
+        json.dump({"paths": paths, "descriptionChars": chars if chars > 0 else DESC_CHARS}, sys.stdout)
+        return 0
+    fragment = {"skillOverrides": overrides}
     if chars > 0:
         fragment["skillListingMaxDescChars"] = chars
     if args.stats:

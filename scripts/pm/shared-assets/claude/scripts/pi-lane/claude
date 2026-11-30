@@ -43,7 +43,8 @@ Contract (stdout = stream-json for proxy-agent-stream.py, so OUT/JSONL/PROXY_STO
     message-pm.sh --file (lane, command, last error tail) and emit one {"type":"loop_detected"} stream event. Once per distinct
     command per lane. PROXY_PI_LOOP_DETECT=0 turns it off; a missing/broken detector module fails open (lane runs unwatched).
 Claude-only flags (--settings, --setting-sources, --allowedTools, --effort, --strict-mcp-config, --plugin-dir, ...) are
-accepted and ignored; any unknown flag fails closed (rc 2) rather than being misparsed.
+accepted and ignored; any unknown flag fails closed (rc 2) rather than being misparsed. --proxy-skill-paths passes
+explicitly selected SKILL.md files to pi without enabling automatic skill discovery or project trust.
 """
 import importlib.util
 import json
@@ -59,7 +60,7 @@ import uuid
 
 VALUE_FLAGS = {"--name", "--model", "--max-turns", "--output-format", "--setting-sources", "--settings",
                "--append-system-prompt", "--allowedTools", "--effort", "--plugin-dir", "--resume", "--max-budget-usd",
-               "--disallowed-tools", "--disallowedTools"}
+               "--disallowed-tools", "--disallowedTools", "--proxy-skill-paths"}
 BOOL_FLAGS = {"-p", "--print", "--verbose", "--dangerously-skip-permissions", "--strict-mcp-config"}
 DROP_TYPES = {"message_update", "tool_execution_update"}
 PI_MODEL_ID = "pi/inkling-2-mini"
@@ -80,6 +81,7 @@ CONTINUE_PROMPT = ("Your context was auto-compacted at about {pct}% of the model
 MARKER_LINE = re.compile(r"^\s*\**\s*(DONE|BLOCKED|HANDOFF)\s*:", re.I)  # same shape as proxy-agent-result.py MARK
 GUARD_SCRIPT = os.path.join(LANE_DIR, "command_guard.py")
 GUARD_EXT = os.path.join(LANE_DIR, "guard-extension.ts")
+SKILL_EXT = os.path.join(LANE_DIR, "skill-prompt-extension.ts")
 
 
 def guard_ready():
@@ -388,6 +390,24 @@ def build_pi_argv(pi_bin, opts, served_model, session_dir, session_id, sys_file)
             "--name", opts.get("--name") or "pi-lane", "--session-dir", session_dir, "--session-id", session_id]
     if sys_file:
         argv += ["--append-system-prompt", sys_file]
+    manifest = opts.get("--proxy-skill-paths")
+    if manifest:
+        try:
+            if not os.path.isfile(SKILL_EXT):
+                raise ValueError("skill prompt extension is missing")
+            with open(manifest, encoding="utf-8") as fh:
+                policy = json.load(fh)
+            paths = policy.get("paths") if isinstance(policy, dict) else None
+            if not isinstance(paths, dict) or not all(os.path.isabs(p) and os.path.basename(p) == "SKILL.md" for p in paths):
+                raise ValueError("expected absolute SKILL.md paths")
+        except (OSError, ValueError) as exc:
+            print(f"pi-lane: skill paths unavailable: {exc}", file=sys.stderr)
+        else:
+            if paths:
+                argv += ["-e", SKILL_EXT]
+            # Explicit CLI paths still load with --no-skills, independently of noninteractive project trust.
+            for path in paths:
+                argv += ["--skill", path]
     return argv
 
 
@@ -452,7 +472,8 @@ def main(argv):
     # The pi child only talks to the local relay (models.json apiKey local-only): drop every Anthropic/CLIProxyAPI credential.
     env = {k: v for k, v in os.environ.items() if not k.startswith(("ANTHROPIC_", "CLIPROXY"))}
     env.update(PI_CODING_AGENT_DIR=agent_dir, PI_OFFLINE="1", PI_SKIP_VERSION_CHECK="1", PI_TELEMETRY="0",
-               PI_GUARD_PYTHON=sys.executable, PI_GUARD_SCRIPT=GUARD_SCRIPT)
+               PI_GUARD_PYTHON=sys.executable, PI_GUARD_SCRIPT=GUARD_SCRIPT,
+               PI_PROXY_SKILL_PATHS=opts.get("--proxy-skill-paths", ""))
     pi_argv = build_pi_argv(pi_bin, opts, served_model, session_dir, session_id, sys_file)
     if os.environ.get("PROXY_PI_PRINT_ARGV") == "1":
         print("pi-lane argv: " + json.dumps(pi_argv), file=sys.stderr)
