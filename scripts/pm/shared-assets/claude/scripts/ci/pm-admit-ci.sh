@@ -498,6 +498,10 @@ if [ "${#OVERLAP_TIMEOUT}" -gt 2 ] || [ "$OVERLAP_TIMEOUT" -gt 25 ] || [ "$OVERL
 HYDRATE_TIMEOUT="${PM_ADMIT_HYDRATE_TIMEOUT:-20}"
 case "$HYDRATE_TIMEOUT" in ''|*[!0-9]*) HYDRATE_TIMEOUT=20 ;; esac
 if [ "${#HYDRATE_TIMEOUT}" -gt 2 ] || [ "$HYDRATE_TIMEOUT" -gt 20 ] || [ "$HYDRATE_TIMEOUT" -lt 1 ]; then HYDRATE_TIMEOUT=20; fi
+# Deadline for the merge-tree conflict probe of a diverged PR (main_merge_probe). Shorten only, never unbound; default 20 s.
+MERGE_TREE_TIMEOUT="${PM_ADMIT_MERGE_TREE_TIMEOUT:-20}"
+case "$MERGE_TREE_TIMEOUT" in ''|*[!0-9]*) MERGE_TREE_TIMEOUT=20 ;; esac
+if [ "${#MERGE_TREE_TIMEOUT}" -gt 2 ] || [ "$MERGE_TREE_TIMEOUT" -gt 20 ] || [ "$MERGE_TREE_TIMEOUT" -lt 1 ]; then MERGE_TREE_TIMEOUT=20; fi
 OVERLAP_OUT="" OVERLAP_PID="" MERGE_PROBE_REPO=""
 overlap_cleanup() { [ -z "$OVERLAP_OUT" ] || rm -f "$OVERLAP_OUT" "$OVERLAP_OUT.rc" 2>/dev/null || true; }
 probe_cleanup() {
@@ -609,10 +613,21 @@ main_merge_probe() {
       else hdec=unknown; fi
     fi
   fi
+  # CTO REVISE of 9a4b0432 (C0ALZJHGE49 thread 1796002300.139049, ts 1796003031.713559): a failed or timed-out hydration returns the typed refusal
+  # (overlap_unverified) HERE, before any merge-tree. Git can lazily fetch the same missing blobs during a content merge, so merge-tree after a hydration
+  # failure could stall admission again. GitHub's own CONFLICTING verdict needs no git read, so it still reports conflict (no merge-tree runs for it either).
+  if [ "$hyd_fail" = 1 ] && [ "$mergeable" != CONFLICTING ]; then
+    printf '%s 0 %s %s %s %s %s\n' overlap_unverified "$main" none "$shared" - "$base"
+    return 0
+  fi
   if [ "$mergeable" = CONFLICTING ]; then
     rc=1
   elif [ "$base" != "$head" ] && [ "$base" != "$main" ]; then
-    git -C "$MAIN_REPO" merge-tree --write-tree "$head" "$main" >/dev/null || rc=$?
+    # Bounded, and unable to fetch: the probe repo's promisor flag is switched off for this one process tree (GIT_CONFIG_COUNT env config reaches every
+    # child, and Apple git 2.39 ignores GIT_NO_LAZY_FETCH, which only exists since 2.44; both are set). A blob that is still missing makes merge-tree fail
+    # fast (rc 128, "probe failed; retry admission"), a slow one is killed at MERGE_TREE_TIMEOUT (124/137, merge_probe_timeout): never a network wait.
+    GIT_NO_LAZY_FETCH=1 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=remote.origin.promisor GIT_CONFIG_VALUE_0=false \
+      timeout --kill-after=5 "$MERGE_TREE_TIMEOUT" git -C "$MAIN_REPO" merge-tree --write-tree "$head" "$main" >/dev/null || rc=$?
   fi
   case "$rc" in
     1) reason=conflict; basis=conflict ;;
@@ -622,6 +637,7 @@ main_merge_probe() {
          unknown) if [ "$basis" = ownership ]; then reason=ownership_unknown; count=0
                   else reason=overlap_unverified; count=0; fi ;;
        esac ;;
+    124|137) printf '%s 0 %s %s %s %s %s\n' merge_probe_timeout "$main" none "$shared" - "$base"; return 0 ;;
     *) return 1 ;;  # A failed probe is not evidence of a conflict or a clean merge.
   esac
   printf '%s %s %s %s %s %s %s\n' "$reason" "$count" "$main" "$basis" "$shared" "$nearest" "$base"
@@ -649,6 +665,11 @@ plan_main_merge() {
   if [ "$MERGE_REASON" = overlap_unverified ]; then
     merge_reason_line refuse
     echo 'REFUSE: Rule 62 hunk/symbol overlap could not be verified; retry admission'
+    exit 2
+  fi
+  if [ "$MERGE_REASON" = merge_probe_timeout ]; then
+    merge_reason_line refuse
+    echo 'REFUSE: Rule 62 merge probe timed out; retry admission'
     exit 2
   fi
   if [ "$MERGE_ONLY" = 0 ] && [ "$MERGE_REASON" != no_conflict_no_overlap ]; then
