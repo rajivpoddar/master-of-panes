@@ -109,3 +109,6 @@ Outcome first. A BLOCK / REVISE / REQUEST_CHANGES finding must quote the exact r
 
 ## [HIGH] Navigate big files with structure, not slices (Rajiv C0ALZJHGE49 thread 1795918382.120129, ts 1795955259.436069)
 For files over ~2,000 lines (page.tsx ~14k, sync-manager.ts ~22k, indexed-db.ts ~13k), find what you need with `sg --lang tsx -p '<pattern>'` (ast-grep) or `rg -n '<symbol>'`, then read only that function's range. Never walk a big file in repeated `sed -n 'A,Bp'` slices; each slice costs a full model turn on a slow lane.
+
+## Keep plans lean (Rajiv C0ALZJHGE49 thread 1795708051.426209, ts 1796049249.386949)
+"Keep plan files concise going forward." Five merged M88 PRs added +1,318 plan lines, and one PR added +1,302 plan lines to delete ~15 lines of code. Size the plan to the change: aim for ≤150 lines for small changes and ≤400 for large ones. One plan file per issue; put follow-up/fallout notes in the same file or a PR comment, not a new plan file. Cite file:line instead of pasting code.
