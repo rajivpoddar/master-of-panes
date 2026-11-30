@@ -43,13 +43,18 @@ def template_lines():
     ] + ['`;', '  // Display copy to the editor.', '  return { version, help };', '}']
 
 
-def spec_file(its, describe='describe', header="describe('Alpha', () => {"):
+def spec_file(its, describe='describe', header="describe('Alpha', () => {", setup=None):
     """A vitest file: an import, a blank line, then one describe holding the given (title, body_lines) `it` blocks separated by blank lines.
 
-    Returns (lines, where) with where['header'], where['close'] and where[title] = line number of the FIRST body line of that it.
+    `setup` is an optional list of describe-scope lines (a beforeEach, a helper) placed before the first it, then a blank line.
+    Returns (lines, where) with where['header'], where['close'], where['setup'] (first setup line) and where[title] = line number of
+    the FIRST body line of that it.
     """
     out = ["import { describe, it } from 'vitest';", '', header]
     where = {'header': len(out)}
+    if setup:
+        where['setup'] = len(out) + 1
+        out += setup + ['']
     for n, (title, body) in enumerate(its):
         if n:
             out.append('')
@@ -209,7 +214,7 @@ class HelperDecisionTest(unittest.TestCase):
     def test_different_declaration_names_far_apart_are_not_shared(self):
         b = base_lines() + ['', 'export const LIMIT = 1;'] + ['  // pad %d' % i for i in range(60)] + ['export const OTHER = 2;']
         f = self.fx(edit(b, 202, 'export const LIMIT = 5;'), b + ['export const LIMIT_ALIAS = 3;'], base=b)
-        self.assertEqual(f.helper(), 'no_overlap 0 none lib/editor.ts:62')
+        self.assertEqual(f.helper(), 'no_overlap 0 none lib/editor.ts:61')   # was 62: pre-existing off-by-one (append anchor 263 - edit 202)
 
     def test_main_only_file_is_not_shared(self):
         b = base_lines()
@@ -238,11 +243,56 @@ class HelperDecisionTest(unittest.TestCase):
                     path=self.SPEC, base=b)
         self.assertEqual(f.helper(), 'overlap 1 symbol lib/spec.test.ts:%d@sym=describe:Alpha' % (at['close'] - at['header']))
 
-    def test_spec_header_edit_does_not_share_with_an_it_inside(self):
+    # CTO REVISE on 699dba63 (C0ALZJHGE49 thread 1796004681.388549, ts 1796006348.087439): a describe's header or suite-level setup
+    # governs every child, so it shares with each it/test beneath it (either direction); sibling it bodies stay independent.
+    SETUP = ['  beforeEach(() => {', '    reset();', '  });']
+
+    def test_a_main_describe_skip_with_pr_child_edit_33_lines_away_overlaps(self):
         b, at = spec_file(self.ITS)
-        f = self.fx(edit(b, at['header'], "describe('Alpha', { retry: 1 }, () => {"), edit(b, at['third'], '    expect(1).toBe(300);'),
+        self.assertEqual(at['second'] + 16 - at['header'], 33)   # the PR edit lands 33 lines below the describe header
+        f = self.fx(edit(b, at['second'] + 16, '    expect(1).toBe(100);'), edit(b, at['header'], "describe.skip('Alpha', () => {"),
                     path=self.SPEC, base=b)
-        self.assertEqual(f.helper(), 'no_overlap 0 none lib/spec.test.ts:%d' % (at['third'] - at['header']))
+        self.assertEqual(f.helper(), 'overlap 1 symbol lib/spec.test.ts:33@sym=describe:Alpha|describe:Alpha_>_it:second')
+
+    def test_a_pr_describe_header_edit_with_main_child_edit_overlaps(self):
+        b, at = spec_file(self.ITS)
+        f = self.fx(edit(b, at['header'], "describe.only('Alpha', () => {"), edit(b, at['third'], '    expect(1).toBe(300);'),
+                    path=self.SPEC, base=b)
+        self.assertEqual(f.helper(), 'overlap 1 symbol lib/spec.test.ts:%d@sym=describe:Alpha|describe:Alpha_>_it:third'
+                         % (at['third'] - at['header']))
+
+    def test_b_main_before_each_edit_with_pr_child_edit_overlaps(self):
+        b, at = spec_file(self.ITS, setup=self.SETUP)
+        f = self.fx(edit(b, at['third'], '    expect(1).toBe(300);'), edit(b, at['setup'] + 1, '    reset({ all: true });'),
+                    path=self.SPEC, base=b)
+        self.assertEqual(f.helper(), 'overlap 1 symbol lib/spec.test.ts:%d@sym=describe:Alpha|describe:Alpha_>_it:third'
+                         % (at['third'] - at['setup'] - 1))
+
+    def test_suite_setup_edit_reaches_a_child_of_a_nested_describe(self):
+        inner, at = spec_file(self.ITS, header="  describe('Inner', () => {")
+        b = ["import { describe, it } from 'vitest';", '', "describe('Outer', () => {"] + self.SETUP + [''] + inner[2:] + ['});']
+        hook = 5   # reset() inside Outer's beforeEach (b lines 4-6); inner line L now sits at b line L + 5
+        child = at['third'] + 5
+        self.assertIn('reset', b[hook - 1])
+        f = self.fx(edit(b, child, '    expect(1).toBe(300);'), edit(b, hook, '    reset({ all: true });'), path=self.SPEC, base=b)
+        out = f.helper()
+        self.assertTrue(out.startswith('overlap 1 symbol lib/spec.test.ts:'), out)
+        self.assertIn('describe:Outer|describe:Outer_>_describe:Inner_>_it:third', out)
+
+    def test_c_sibling_it_bodies_stay_independent_with_setup_present(self):
+        b, at = spec_file(self.ITS, setup=self.SETUP)
+        f = self.fx(edit(b, at['first'], '    expect(1).toBe(100);'), edit(b, at['third'], '    expect(1).toBe(300);'),
+                    path=self.SPEC, base=b)
+        self.assertEqual(f.helper(), 'no_overlap 0 none lib/spec.test.ts:%d' % (at['third'] - at['first']))
+
+    def test_sibling_describes_header_edit_does_not_reach_the_other_describe(self):
+        a, at_a = spec_file(self.ITS)
+        c, at_c = spec_file(self.ITS, header="describe('Beta', () => {")
+        b = a + [''] + c[2:]
+        off = len(a) + 1 - 2
+        f = self.fx(edit(b, at_a['header'], "describe.skip('Alpha', () => {"), edit(b, at_c['third'] + off, '    expect(1).toBe(300);'),
+                    path=self.SPEC, base=b)
+        self.assertTrue(f.helper().startswith('no_overlap 0 none lib/spec.test.ts:'), f.helper())
 
     def test_spec_different_describes_are_not_shared(self):
         a, at_a = spec_file(self.ITS)
@@ -333,6 +383,35 @@ class MergeOnlyDecisionTest(unittest.TestCase):
         self.assertEqual(reason_line(out), 'MAIN_MERGE_REASON: decision=skip reason=none rule=62 head=%s main=%s files=0 '
                          'shared=lib/spec.test.ts nearest=lib/spec.test.ts:%d' % (f.head, f.main, at['third'] - at['first']))
         self.assertIn('MAIN_MERGE: skipped head=%s reason=no_conflict_no_overlap' % f.head, out.splitlines())
+
+    def test_a_main_describe_skip_with_pr_child_edit_merges(self):
+        b, at = spec_file(HelperDecisionTest.ITS)
+        f, out = self.run_case(edit(b, at['second'] + 16, '    expect(1).toBe(100);'),
+                               edit(b, at['header'], "describe.skip('Alpha', () => {"), base=b, path='lib/spec.test.ts')
+        self.assertEqual(reason_line(out), 'MAIN_MERGE_REASON: decision=merge reason=symbol rule=62 head=%s main=%s files=1 '
+                         'shared=lib/spec.test.ts nearest=lib/spec.test.ts:33@sym=describe:Alpha|describe:Alpha_>_it:second'
+                         % (f.head, f.main))
+        self.assertIn('MAIN_MERGE: dry-run would attempt update-branch head=%s reason=overlap files=1 main=%s (nothing was changed)'
+                      % (f.head, f.main), out.splitlines())
+
+    def test_b_main_before_each_edit_with_pr_child_edit_merges(self):
+        b, at = spec_file(HelperDecisionTest.ITS, setup=HelperDecisionTest.SETUP)
+        f, out = self.run_case(edit(b, at['third'], '    expect(1).toBe(300);'),
+                               edit(b, at['setup'] + 1, '    reset({ all: true });'), base=b, path='lib/spec.test.ts')
+        self.assertEqual(reason_line(out).split(' nearest=')[0],
+                         'MAIN_MERGE_REASON: decision=merge reason=symbol rule=62 head=%s main=%s files=1 shared=lib/spec.test.ts'
+                         % (f.head, f.main))
+
+    def test_d_unparseable_spec_refuses_with_ownership_unknown(self):
+        b, at = spec_file(HelperDecisionTest.ITS)
+        f = Fixture(self.tmp, edit(b, at['first'], '    expect(1).toBe(;'), edit(b, at['third'], '    expect(1).toBe(300);'),
+                    base=b, path='lib/spec.test.ts')
+        r = f.merge_only(dry_run=False)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn('decision=refuse reason=ownership', reason_line(r.stdout))
+        self.assertIn('RULE62_OWNERSHIP_UNKNOWN', r.stdout)
+        with open(f.calls) as fh:
+            self.assertNotIn('update-branch', fh.read())
 
     def test_d_github_conflict_merges(self):
         b = base_lines()

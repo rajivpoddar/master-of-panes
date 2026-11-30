@@ -21,7 +21,10 @@ it.each`t`(title, fn), suite) count the same way. Two hunks share ownership only
   * the same innermost it/test (same chain), or
   * the same describe's own lines: its header, its closing line, or a non-test statement in its body (beforeEach, a helper), or
   * the same top-level declaration, as before.
-A different it/test inside the same describe is NOT shared. Blank and comment-only lines between a describe's children are neutral
+A different it/test inside the same describe is NOT shared. A describe's own lines (header: describe -> describe.skip/only/each, title or
+modifier; closing line; beforeAll/beforeEach/afterAll/afterEach; describe-scope statements outside any it/test) govern how EVERY child
+runs (CTO C0ALZJHGE49 thread 1796004681.388549, ts 1796006348.087439, REVISE on 699dba63), so they DO share with every it/test and
+nested describe beneath that describe, in either direction. Sibling it/test bodies stay independent. Blank and comment-only lines between a describe's children are neutral
 (they own nothing). If the file does not parse, ownership stays unknown and the receipt stays `unknown 0 ownership` (exit 3).
 
 A hunk `@@ -a,b` covers old lines [a, a+b-1]. For a pure insertion (b == 0), use the base anchor `a`
@@ -241,6 +244,25 @@ def owners(hunks, old_ranges, new_ranges):
     return found, unknown
 
 
+def shared_owners(pr_names, main_names):
+    """Names both sides own, plus suite-level owners that reach a child of the other side.
+
+    An owner `describe:A` is a describe's own lines (header, closing line, beforeEach/afterEach, any describe-scope statement),
+    which govern EVERY child of that suite: describe -> describe.skip/only/each, or a changed hook, changes how each child runs.
+    So `describe:A` on one side meets `describe:A > it:B` (or any deeper chain) on the other. Two sibling chains
+    (`describe:A > it:B`, `describe:A > it:C`) have no ancestor relation and stay independent.
+    """
+    shared = set(pr_names & main_names)
+    for mine, theirs in ((pr_names, main_names), (main_names, pr_names)):
+        for name in theirs:
+            parts = name.split(' > ')
+            for end in range(1, len(parts)):
+                ancestor = ' > '.join(parts[:end])
+                if ancestor in mine:
+                    shared.update((ancestor, name))
+    return shared
+
+
 def distance(x, y):
     """0 when the intervals touch or intersect, else the line distance between their nearest edges."""
     return max(0, max(x[0], y[0]) - min(x[1], y[1]))
@@ -261,7 +283,7 @@ def decide_file(repo, base, pr, main, path, window):
         old = source_ranges(repo, base, path)
         pr_names, pr_unknown = owners(p, old, source_ranges(repo, pr, path))
         main_names, main_unknown = owners(m, old, source_ranges(repo, main, path))
-        syms = pr_names & main_names
+        syms = shared_owners(pr_names, main_names)
         if syms:
             return 'symbol', dist, syms
         if pr_unknown or main_unknown:
