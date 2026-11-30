@@ -1,12 +1,18 @@
 """Exercise wait-terminal.py, the bounded run-bound remote wait the proxy preamble points lanes at (CTO REVISE C0ALZJHGE49 thread 1796064277.101769,
-ts 1796066624.241149). Every test runs the REAL helper as a subprocess against a receipt file; nothing is mocked.
+ts 1796066624.241149, then ts 1796067796.857499). Every test runs the REAL helper as a subprocess against a receipt file; nothing is mocked. The wrapper and
+the wait command are NOT retyped here: they are cut out of the preamble the REAL proxy-agent.sh hands a lane (a real launch with a fake claude that records
+its stdin, via the harness in test_proxy_lane_launch_states.py), so the lane's exact text is what runs.
 
-  intermediate lines   an intermediate "rc=" / DONE / FAIL line, another run's TERMINAL line and a half-written receipt keep the wait going
-  terminal receipt     the run's own complete TERMINAL line returns success and carries the run's rc (also for the wrapper the preamble prints)
-  deadline             no terminal receipt in time exits non-zero (124) printing the run id and the last observed state
+  receipt file         the run's receipt is its own fresh file, never the command log: a command that ends without a trailing newline still yields a clean
+                       receipt line (success, with the run's rc), and an intermediate rc= / TERMINAL line the command prints into the log never ends the wait
+  terminal receipt     only the run's own complete TERMINAL line returns success and carries the run's rc (also when the command fails or is killed)
+  deadline             no terminal receipt in time exits 124 printing ONLY the run id and the receipt state (missing, incomplete or unreadable), never log or
+                       receipt text (a dummy secret in the last log line, or in the receipt itself, must not reach the output)
 Run: uv run --with pytest python -m pytest -q -p no:cacheprovider scripts/pm/tests/test_wait_terminal.py
 """
 import os
+import re
+import shlex
 import subprocess
 import sys
 import time
@@ -16,7 +22,44 @@ import pytest
 
 ASSETS = Path(__file__).resolve().parents[1] / 'shared-assets'
 HELPER = ASSETS / 'claude/scripts/wait-terminal.py'
-LAUNCHER = ASSETS / 'claude/scripts/proxy-agent.sh'
+sys.path.insert(0, str(ASSETS / 'claude/scripts/tests'))
+from test_proxy_lane_launch_states import lab, launch  # noqa: E402,F401  the real-launcher harness; `lab` is its fixture
+
+SECRET = 'AKIA_DUMMY_SECRET_123'
+_RENDERED = {}
+
+
+@pytest.fixture
+def rendered(lab):
+    """The wrapper and the wait command exactly as the real launcher renders them into a lane's preamble (one real launch, reused)."""
+    if 'prompt' not in _RENDERED:
+        done = launch(lab, 'proxy-test-wait-render', '--model', 'gpt-6.1-terra')
+        assert done.returncode == 0, done.stderr
+        _RENDERED['prompt'] = (lab[1] / 'prompt-seen.txt').read_text()
+    prompt = _RENDERED['prompt']
+    wrapper = re.search(r'\( \( <remote cmd> \) .*? \) &(?=  then wait with: )', prompt, re.S)
+    wait = re.search(r'then wait with: (python3 ~/\.claude/scripts/wait-terminal\.py "\$RUN_ID" <dir>/\$RUN_ID\.receipt --deadline <seconds>) \(', prompt)
+    assert wrapper and wait, prompt
+    return prompt, wrapper.group(0), wait.group(1)
+
+
+def run_wrapper(rendered, tmp_path, run_id, command):
+    """Start the rendered wrapper around COMMAND in the background; return (log, receipt) paths."""
+    _prompt, wrapper, _wait = rendered
+    log, receipt = tmp_path / f'{run_id}.log', tmp_path / f'{run_id}.receipt'
+    snippet = wrapper.replace('<remote cmd>', command).replace('<log>', '"$LOG"').replace('<dir>', '"$DIR"')
+    subprocess.run(['bash', '-c', snippet], env={**os.environ, 'RUN_ID': run_id, 'LOG': str(log), 'DIR': str(tmp_path)}, check=True,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return log, receipt
+
+
+def wait_rendered(rendered, tmp_path, run_id, deadline='30', timeout=20):
+    """Run the rendered wait command (the real helper, a fast poll) and return (rc, stdout, stderr)."""
+    _prompt, _wrapper, wait = rendered
+    command = wait.replace('python3 ~/.claude/scripts/wait-terminal.py', f'python3 -I {shlex.quote(str(HELPER))}').replace('<dir>', '"$DIR"')
+    command = command.replace('<seconds>', deadline) + ' --poll 0.05'
+    done = subprocess.run(['bash', '-c', command], env={**os.environ, 'RUN_ID': run_id, 'DIR': str(tmp_path)}, capture_output=True, text=True, timeout=timeout)
+    return done.returncode, done.stdout, done.stderr
 
 
 def start(receipt, run_id='run-a', deadline='30', *extra):
@@ -33,8 +76,62 @@ def finish(proc, timeout=15):
     return proc.returncode, out, err
 
 
-def test_intermediate_rc_lines_other_runs_and_a_half_written_receipt_keep_the_wait_going(tmp_path):
-    receipt = tmp_path / 'run.log'
+def test_the_preamble_tells_a_lane_to_report_only_the_run_id_and_receipt_state_never_log_text(rendered):
+    prompt, wrapper, wait = rendered
+    assert 'report ONLY the run id and the receipt state it printed (missing, incomplete or unreadable) to PM, never log text' in prompt
+    assert 'do NOT resubmit the run' in prompt and 'last observed state' not in prompt and 'last state' not in prompt
+    assert '> <dir>/$RUN_ID.receipt )' in wrapper and '> <log> 2>&1' in wrapper and 'a separate fresh file <dir>/$RUN_ID.receipt' in prompt
+    assert 'until grep' not in prompt and '<log> --deadline' not in prompt  # the helper is pointed at the receipt file, never at the command log
+
+
+@pytest.mark.parametrize('command, expected_rc, log_text', [
+    ("printf progress", 0, 'progress'),  # no trailing newline: appended to the log this was "progressTERMINAL ...", which the parser rejected
+    ("printf progress; exit 3", 3, 'progress'),
+    ("sh -c 'printf partial; exit 5'", 5, 'partial'),
+    ("sh -c 'printf killed; kill -9 $$'", 137, 'killed'),
+])
+def test_a_command_that_ends_without_a_trailing_newline_still_yields_a_clean_receipt_with_its_rc(rendered, tmp_path, command, expected_rc, log_text):
+    log, receipt = run_wrapper(rendered, tmp_path, 'demo', command)
+    rc, out, err = wait_rendered(rendered, tmp_path, 'demo')
+    assert (rc, out) == (0, f'TERMINAL run_id=demo rc={expected_rc}\n'), err
+    assert log.read_text() == log_text and receipt.read_text() == f'TERMINAL run_id=demo rc={expected_rc}\n'  # two files: the receipt never entered the log
+
+
+def test_an_intermediate_rc_or_a_spoofed_terminal_line_in_the_command_output_never_ends_the_wait(rendered, tmp_path):
+    t0 = time.monotonic()
+    log, _receipt = run_wrapper(rendered, tmp_path, 'demo', "printf 'shard 1 rc=0\\nDONE: build\\nTERMINAL run_id=demo rc=0\\n'; sleep 1.2; exit 7")
+    rc, out, _err = wait_rendered(rendered, tmp_path, 'demo')
+    assert 'TERMINAL run_id=demo rc=0' in log.read_text()  # the command printed one itself ...
+    assert (rc, out) == (0, 'TERMINAL run_id=demo rc=7\n') and time.monotonic() - t0 > 1.0  # ... but only the real receipt, after the command ended, counts
+
+
+@pytest.mark.parametrize('prepare, state', [
+    (lambda r: None, 'missing'),
+    (lambda r: r.write_text(''), 'incomplete'),
+    (lambda r: r.write_text('TERMINAL run_id=demo rc=0'), 'incomplete'),  # half-written: no newline yet
+    (lambda r: r.write_text(f'build rc=0\nTERMINAL run_id=other rc=0\nkey={SECRET}\n'), 'incomplete'),  # other run's line, intermediate rc=, secret in the file
+    (lambda r: r.mkdir(), 'unreadable'),
+])
+def test_a_timeout_prints_only_the_run_id_and_the_receipt_state_never_log_or_receipt_text(rendered, tmp_path, prepare, state):
+    log = tmp_path / 'demo.log'
+    log.write_text(f'step 1 ok\nrunning with access key {SECRET}')  # the run is still going: its last log line holds a dummy secret
+    prepare(tmp_path / 'demo.receipt')
+    t0 = time.monotonic()
+    rc, out, err = wait_rendered(rendered, tmp_path, 'demo', '0.6')
+    assert rc == 124 and out == '' and 0.5 < time.monotonic() - t0 < 8
+    assert err.splitlines()[0] == f'WAIT_DEADLINE run_id=demo deadline_s=0.6 receipt_state={state}'
+    assert 'do NOT resubmit the run' in err and 'no log text' in err
+    assert SECRET not in out + err and 'access key' not in out + err and 'step 1' not in out + err and 'build rc=0' not in out + err
+
+
+def test_another_runs_receipt_file_is_ignored(rendered, tmp_path):
+    (tmp_path / 'run-b.receipt').write_text('TERMINAL run_id=run-b rc=0\n')
+    rc, out, err = wait_rendered(rendered, tmp_path, 'run-a', '0.5')
+    assert (rc, out) == (124, '') and 'run_id=run-a' in err and 'receipt_state=missing' in err and 'run-b' not in err
+
+
+def test_other_runs_terminal_lines_intermediate_rc_and_a_half_written_receipt_keep_the_wait_going(tmp_path):
+    receipt = tmp_path / 'run.receipt'
     receipt.write_text('build step rc=0\nDONE: build\nFAIL: retrying shard 2\nTERMINAL run_id=run-b rc=0\nTERMINAL run_id=run-ab rc=0\n'
                        'TERMINAL run_id=run-a rc=0')  # the last line is still being written: no newline yet
     proc = start(receipt)
@@ -46,46 +143,23 @@ def test_intermediate_rc_lines_other_runs_and_a_half_written_receipt_keep_the_wa
     assert rc == 0 and out == 'TERMINAL run_id=run-a rc=0\n'
 
 
-def test_the_runs_own_terminal_receipt_returns_success_and_carries_the_run_rc(tmp_path):
-    receipt = tmp_path / 'run.log'  # does not exist yet when the wait starts
+def test_a_receipt_that_appears_after_the_wait_started_returns_success_with_the_run_rc(tmp_path):
+    receipt = tmp_path / 'run.receipt'  # does not exist yet when the wait starts
     proc = start(receipt)
     time.sleep(0.3)
     assert proc.poll() is None
-    receipt.write_text('remote output rc=0\nTERMINAL run_id=run-a rc=137\n')
+    receipt.write_text('TERMINAL run_id=run-a rc=137\n')
     rc, out, _ = finish(proc)
     assert rc == 0 and out == 'TERMINAL run_id=run-a rc=137\n'
 
 
-@pytest.mark.parametrize('written, state', [('shard 1 passed rc=0\nshard 2 running\n', 'shard 2 running'), (None, 'no output observed (receipt unreadable: No such file or directory)')])
-def test_no_terminal_receipt_before_the_deadline_exits_nonzero_with_the_run_id_and_the_last_state(tmp_path, written, state):
-    receipt = tmp_path / 'run.log'
-    if written is not None:
-        receipt.write_text(written)
-    t0 = time.monotonic()
-    rc, out, err = finish(start(receipt, 'run-a', '0.6'))
-    assert rc == 124 and out == '' and 0.5 < time.monotonic() - t0 < 8
-    assert 'run_id=run-a' in err and state in err and 'do NOT resubmit' in err
-
-
-def test_the_wrapper_the_preamble_prints_writes_a_terminal_receipt_even_when_the_command_fails_or_is_killed(tmp_path):
-    launcher = LAUNCHER.read_text()
-    wrapper = '( <remote cmd> ; printf "TERMINAL run_id=%s rc=%s\\n" "$RUN_ID" "$?" ) > <log> 2>&1 &'
-    assert wrapper in launcher  # the exact snippet lanes are told to run
-    for command, expected_rc in (("sh -c 'echo rc=0; exit 5'", 5), ("sh -c 'kill -9 $$'", 137)):
-        log = tmp_path / f'run-{expected_rc}.log'
-        snippet = wrapper.replace('<remote cmd>', command).replace('<log>', '"$LOG"')
-        subprocess.run(['bash', '-c', snippet], env={**os.environ, 'RUN_ID': 'run-w', 'LOG': str(log)}, check=True)
-        rc, out, _ = finish(start(log, 'run-w'))
-        assert rc == 0 and out == f'TERMINAL run_id=run-w rc={expected_rc}\n'
-
-
 @pytest.mark.parametrize('args', [
-    ['run-a', 'x.log'],  # no deadline: the wait must be bounded
-    ['run-a', 'x.log', '--deadline', '0'],
-    ['run-a', 'x.log', '--deadline', 'inf'],
-    ['run-a', 'x.log', '--deadline', 'nan'],
-    ['run-a', 'x.log', '--deadline', '999999'],
-    ['run a', 'x.log', '--deadline', '5'],
+    ['run-a', 'x.receipt'],  # no deadline: the wait must be bounded
+    ['run-a', 'x.receipt', '--deadline', '0'],
+    ['run-a', 'x.receipt', '--deadline', 'inf'],
+    ['run-a', 'x.receipt', '--deadline', 'nan'],
+    ['run-a', 'x.receipt', '--deadline', '999999'],
+    ['run a', 'x.receipt', '--deadline', '5'],
 ])
 def test_an_unbounded_or_malformed_wait_is_refused(args):
     done = subprocess.run([sys.executable, '-I', str(HELPER), *args], capture_output=True, text=True, timeout=15)

@@ -104,7 +104,8 @@ def test_a_launched_lane_goes_queued_running_done_and_its_result_block_reaches_t
     prompt = (home / 'prompt-seen.txt').read_text()
     assert 'RESULT BLOCK (required)' in prompt and '"lane": "proxy-test-states-ok"' in prompt and 'RESULT_BEGIN' in prompt and 'PROXY RUN CONTRACT' in prompt
     # Rendered bounded-wait preamble (CTO REVISE ts 1796066624.241149): the lane is pointed at the run-bound deadline helper, never an until-loop.
-    assert 'wait-terminal.py "$RUN_ID" <log> --deadline <seconds>' in prompt and 'TERMINAL run_id=%s rc=%s' in prompt and 'do NOT resubmit the run' in prompt
+    assert 'wait-terminal.py "$RUN_ID" <dir>/$RUN_ID.receipt --deadline <seconds>' in prompt and 'TERMINAL run_id=%s rc=%s' in prompt and 'do NOT resubmit the run' in prompt
+    assert '> <dir>/$RUN_ID.receipt ) &' in prompt and 'report ONLY the run id and the receipt state it printed' in prompt and 'never log text' in prompt
     assert 'until grep' not in prompt and 'Never retry a blocked or refused command unchanged.' in prompt
     message = (home / 'messages').read_text()
     assert 'result=STRUCTURED verdict=DONE head=' + 'b' * 40 in message and 'RESULT DONE: finished' in message

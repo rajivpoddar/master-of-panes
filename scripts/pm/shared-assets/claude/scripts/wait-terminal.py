@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
-"""Bounded wait for ONE run's own terminal receipt (CTO REVISE C0ALZJHGE49 thread 1796064277.101769, ts 1796066624.241149).
+"""Bounded wait for ONE run's own terminal receipt (CTO REVISE C0ALZJHGE49 thread 1796064277.101769, ts 1796067796.857499).
 
   wait-terminal.py <run-id> <receipt-file> --deadline <seconds> [--poll <seconds>]
 
-The run's wrapper appends exactly one receipt line when the run ends, whatever its exit status:
-  ( <remote command> ; printf 'TERMINAL run_id=%s rc=%s\\n' "$RUN_ID" "$?" ) > <receipt-file> 2>&1 &
-Only a COMPLETE line "TERMINAL run_id=<run-id> rc=<int>" for this exact run id ends the wait. Intermediate output (rc=, DONE, FAIL,
-a partly written line, another run's TERMINAL line) never does.
+The receipt is its OWN fresh file per run (e.g. <dir>/<run-id>.receipt), never the command's output log. The run's wrapper writes it once, when
+the command ends, whatever its exit status; the command's output goes to a separate log that this helper never opens:
+  ( ( <remote command> ) > <log> 2>&1 ; printf 'TERMINAL run_id=%s rc=%s\\n' "$RUN_ID" "$?" > <dir>/$RUN_ID.receipt ) &
+Only a COMPLETE line "TERMINAL run_id=<run-id> rc=<int>" for this exact run id ends the wait. A partly written line or another run's
+TERMINAL line never does.
 
   exit 0    the terminal receipt was seen; the line is printed on stdout (its rc= is the run's own result).
-  exit 124  the deadline passed first; stderr names the run id and the last observed state. The run is NOT cancelled: report both to PM and
-            never resubmit it.
+  exit 124  the deadline passed first. stderr names ONLY the run id and the receipt state (missing, incomplete or unreadable); it never prints
+            receipt or log text, which can carry credentials or customer text. The run is NOT cancelled: report the run id and the state to PM
+            and never resubmit it.
   exit 2    usage error.
 """
 import argparse
@@ -36,7 +38,7 @@ def main(argv=None):
         parser.error(f'--deadline must be 0 < n <= {MAX_DEADLINE_S} and --poll 0 < n <= 60')
     terminal = re.compile(rb'TERMINAL run_id=' + re.escape(args.run_id.encode()) + rb' rc=-?[0-9]+')
     end = time.monotonic() + args.deadline
-    offset, partial, last, problem = 0, b'', b'no output observed', ''
+    offset, partial, state = 0, b'', 'missing'
     while True:
         try:
             with open(args.receipt, 'rb') as f:
@@ -45,22 +47,20 @@ def main(argv=None):
                 f.seek(offset)
                 chunk = f.read()
                 offset += len(chunk)
-            problem = ''
+            state = 'incomplete'  # the file exists but holds no complete line for this run yet
             *lines, partial = (partial + chunk).split(b'\n')
             for line in lines:
-                line = line.rstrip(b'\r')
-                if terminal.fullmatch(line):
-                    print(line.decode('utf-8', 'replace'))
+                if terminal.fullmatch(line.rstrip(b'\r')):
+                    print(line.rstrip(b'\r').decode('ascii'))
                     return 0
-                if line.strip():
-                    last = line
-        except OSError as exc:
-            problem = f' (receipt unreadable: {exc.strerror})'
+        except FileNotFoundError:
+            state = 'missing'
+        except OSError:
+            state = 'unreadable'
         remaining = end - time.monotonic()
         if remaining <= 0:
-            state = (partial.strip() or last)[-200:].decode('utf-8', 'replace') + problem
-            print(f'WAIT_DEADLINE run_id={args.run_id} deadline_s={args.deadline:g} last_state={state!r}\n'
-                  'Report the run id and this last state to PM; do NOT resubmit the run.', file=sys.stderr)
+            print(f'WAIT_DEADLINE run_id={args.run_id} deadline_s={args.deadline:g} receipt_state={state}\n'
+                  'Report ONLY the run id and the receipt state to PM (no log text); do NOT resubmit the run.', file=sys.stderr)
             return 124
         time.sleep(min(args.poll, remaining))
 

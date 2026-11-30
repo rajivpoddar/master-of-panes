@@ -238,7 +238,9 @@ def test_old_run_scripts_without_the_new_env_still_stop_cleanly(world):
 def test_the_launcher_adds_the_bounded_remote_wait_instruction_to_every_lane_preamble():
     # The wait itself is exercised in scripts/pm/tests/test_wait_terminal.py; the rendered preamble in test_proxy_lane_launch_states.py.
     launcher = (SCRIPTS / 'proxy-agent.sh').read_text()
-    assert 'wait-terminal.py "$RUN_ID" <log> --deadline <seconds>' in launcher and 'do NOT resubmit the run' in launcher
+    assert 'wait-terminal.py "$RUN_ID" <dir>/$RUN_ID.receipt --deadline <seconds>' in launcher and 'do NOT resubmit the run' in launcher
+    assert 'report ONLY the run id and the receipt state it printed' in launcher and 'never log text' in launcher  # ts 1796067796.857499: no log text to PM
+    assert '> <dir>/$RUN_ID.receipt ) &' in launcher  # the receipt is its own file, never appended to the command output
     assert 'Never retry a blocked or refused command unchanged.' in launcher
     assert 'until grep' not in launcher  # CTO REVISE ts 1796066624.241149: no unbounded until-loop / generic log predicate in the preamble
     assert '"$wait_instruction" "$JOB_DIR/prompt0.md"' in launcher
