@@ -504,7 +504,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-ci-admission",
-      "sha256": "23d63a70094147b29aed118efbe625fc023a966fb0bd3bae06c4623a68d95d77",
+      "sha256": "e15f8d1aef4401d9ade9aeac8eaf723266f14f4e34ab211787ea4999a1085c7b",
       "source_path": "claude/scripts/ci/pm-admit-hunk-overlap.py"
     },
     {
@@ -567,7 +567,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-ci-admission",
-      "sha256": "6634008ac7b07a80d95ace736b89d5a36609988c542e3b941efa288be0597836",
+      "sha256": "038031f4e7e5493ac02363a53407a1bf82030bc025570a9972440d6d7159d7ff",
       "source_path": "claude/scripts/ci/tests/test_pm_admit_hunk_overlap.py"
     },
     {
