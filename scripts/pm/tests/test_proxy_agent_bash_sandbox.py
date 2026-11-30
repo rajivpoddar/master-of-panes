@@ -1,4 +1,4 @@
-"""Local model lanes get a write fence, not an egress filter."""
+"""Both Inkling routes get a write fence, not an egress filter."""
 import json
 import os
 import re
@@ -24,9 +24,10 @@ def settings_for(tmp_path, fence):
 
 
 @pytest.mark.parametrize("model,fence", [
-    ("gpt-6.2-sol(high)", 0), ("claude-sonnet-5-5", 0), ("ultra/claude-sonnet-5-5", 0),
-    ("grok-4.7", 0), ("pi/inkling-2-mini", 1), ("inkling-2-mini", 1),
-    ("ornith-1.5-35b-a3b", 1), ("qwen3.8-flash-next", 1),
+    ("gpt-6.2-sol(high)", 0), ("gpt-6-luna", 0), ("gpt-6.1-terra", 0),
+    ("claude-sonnet-5-5", 0), ("ultra/claude-sonnet-5-5", 0), ("grok-4.7", 0),
+    ("pi/inkling-2-mini", 1), ("inkling-2-mini", 1), ("pi/other", 0),
+    ("ornith-1.5-35b-a3b", 0), ("qwen3.8-flash-next", 0),
 ])
 def test_fence_follows_routed_model_with_no_network_policy(tmp_path, model, fence):
     functions = "\n".join(re.search(rf"^{name}\(\) \{{\n.*?^\}}", SRC, re.M | re.S).group()

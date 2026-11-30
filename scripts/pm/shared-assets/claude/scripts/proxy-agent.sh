@@ -1908,8 +1908,7 @@ proxy_agent_inkling_eligible() {
   case "$TYPE" in docx-artifact-forensics|issue-contract-auditor|hd-builder|hd-proof-qa|remote-qa-runner) return 0;; *) return 1;; esac  # remote-qa-runner: Rajiv D0AMF0XE6TS thread 1795867385.172389 ts 1795918293.443859 "approved" (24h Inkling trial)
 }
 
-# Rajiv ts 1796055134.071119: only local-model lanes get the filesystem fence.
-# Use the routed identity, not the role, tier or legacy PROXY_AGENT_SANDBOX setting.
+# Local routes are excluded from nested tools even when the primary is unfenced.
 proxy_agent_is_local_model() {
   case "$(proxy_agent_router_identity "$1")" in
     pi/*|inkling-2-mini|ornith-1.5-35b-a3b|qwen3.8-flash-next) return 0;;
@@ -3117,8 +3116,9 @@ fi
 # Resolve once, after selection (including fallback and the default Pi conversion).
 # The dry run and the real Claude/Pi launch use this same policy.
 read -r MODEL_ID WINDOW MAX_OUT < <(resolve_model "$MODEL")
+# Rajiv: only Inkling slots are supposed to be fenced (both launch routes).
 FENCE_ON=0
-if proxy_agent_is_local_model "$MODEL_ID"; then FENCE_ON=1; fi
+if [[ "$MODEL_ID" == pi/inkling-2-mini || "$MODEL_ID" == inkling-2-mini ]]; then FENCE_ON=1; fi
 # Direct DeepSeek emergency gate, on the CANONICAL router identity and BEFORE the dry-run return (CTO REVISE of fbdfbdc, C0ALZJHGE49
 # thread 1795038046.056679, ts 1795038184.764339). The earlier gate matched the raw $MODEL after the dry-run exit, so a supported suffix
 # (`deepseek-flash-4.1(high)`, `[1m]`), other case or padding skipped it while CLIProxyAPI still routed to the same direct, balance-metered
