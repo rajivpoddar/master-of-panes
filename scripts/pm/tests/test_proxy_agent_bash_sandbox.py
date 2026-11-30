@@ -3,8 +3,10 @@ import json
 import os
 import re
 import runpy
+import socket
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -13,14 +15,18 @@ SCRIPTS = Path(__file__).parents[1] / "shared-assets/claude/scripts"
 SRC = (SCRIPTS / "proxy-agent.sh").read_text()
 
 
-def settings_for(tmp_path, fence):
+def policy_for(tmp_path, fence, model="pi/inkling-2-mini"):
     start = SRC.index('HELPER_READONLY="$_HELPER_READONLY" PROXY_AGENT_TYPE_FOR_SANDBOX')
     code = SRC[start:].split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
     dest = tmp_path / "settings.json"
-    subprocess.run([sys.executable, "-I", "-", str(tmp_path / "no-project-settings"), str(dest), str(fence)],
-                   input=code, text=True, check=True, env={**os.environ, "HELPER_READONLY": "0",
-                                                           "PROXY_AGENT_TYPE_FOR_SANDBOX": "claude"})
-    return dest
+    result = subprocess.run([sys.executable, "-I", "-", str(tmp_path / "no-project-settings"), str(dest), str(fence), model],
+                            input=code, text=True, check=True, capture_output=True,
+                            env={**os.environ, "HELPER_READONLY": "0", "PROXY_AGENT_TYPE_FOR_SANDBOX": "claude"})
+    return dest, result.stdout.strip()
+
+
+def settings_for(tmp_path, fence):
+    return policy_for(tmp_path, fence)[0]
 
 
 @pytest.mark.parametrize("model,fence", [
@@ -38,9 +44,11 @@ def test_fence_follows_routed_model_with_no_network_policy(tmp_path, model, fenc
                                  "test", model], capture_output=True, text=True, check=True,
                                 env={**os.environ, "PROXY_AGENT_SANDBOX": override})
         assert result.stdout == str(fence)
-    sandbox = json.loads(settings_for(tmp_path, fence).read_text())["sandbox"]
-    assert sandbox["enabled"] is bool(fence)
-    assert sandbox["failIfUnavailable"] is bool(fence)
+    settings, profile = policy_for(tmp_path, fence, model)
+    sandbox = json.loads(settings.read_text())["sandbox"]
+    assert bool(profile) is (model == "inkling-2-mini")
+    assert sandbox["enabled"] is (model == "pi/inkling-2-mini")
+    assert sandbox["failIfUnavailable"] is sandbox["enabled"]
     assert sandbox["autoAllowBashIfSandboxed"] is True
     assert sandbox["allowUnsandboxedCommands"] is False
     assert "network" not in sandbox
@@ -69,6 +77,38 @@ def test_pi_applies_the_same_write_allowlist_without_a_network_profile(tmp_path)
     assert "network" not in profile
     with pytest.raises(ValueError, match="did not enable"):
         fence(["pi"], settings_for(tmp_path, 0))
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="MoP's write-only profile runs on macOS")
+def test_native_write_fence_denies_home_writes_but_allows_scratch_and_tcp(tmp_path):
+    _, profile = policy_for(tmp_path, 1, "inkling-2-mini")
+    pi_fence = runpy.run_path(str(SCRIPTS / "pi-lane/claude"))["fenced_pi_argv"]
+    assert profile == pi_fence(["pi"], settings_for(tmp_path, 1))[2]
+    probe = '''
+import pathlib, socket, sys
+protected, scratch, port = sys.argv[1:]
+try:
+    pathlib.Path(protected).write_text("unexpected")
+except PermissionError:
+    pass
+else:
+    raise AssertionError("write fence did not protect the home directory")
+pathlib.Path(scratch).write_text("scratch works")
+with socket.create_connection(("127.0.0.1", int(port)), timeout=2) as conn:
+    conn.sendall(b"network open")
+'''
+    with (tempfile.NamedTemporaryFile(dir=Path.home()) as protected,
+          tempfile.NamedTemporaryFile(dir="/private/tmp") as scratch,
+          socket.socket() as listener):
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        listener.settimeout(2)
+        subprocess.run(["/usr/bin/sandbox-exec", "-p", profile, sys.executable, "-I", "-c", probe,
+                        protected.name, scratch.name, str(listener.getsockname()[1])], check=True, timeout=5)
+        with listener.accept()[0] as client:
+            assert client.recv(32) == b"network open"
+        assert Path(scratch.name).read_text() == "scratch works"
+        assert Path(protected.name).read_bytes() == b""
 
 
 def test_ssh_back_to_this_mac_is_denied(tmp_path):

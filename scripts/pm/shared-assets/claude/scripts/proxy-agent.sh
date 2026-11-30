@@ -3348,7 +3348,8 @@ if [[ "${PROXY_AGENT_NAME:-}" == *heartbeat* || "${PROXY_AGENT_NAME:-}" == *hour
 # No PM-admission grant here (CTO REVISE of 707e4c1, C0ALZJHGE49 thread 1795038046.056679, ts 1795038184.764339): a brief's first line is
 # lane-authored text, so it cannot lift the read-only lane's CI admission deny. Read-only helpers stay denied pm-admit-ci.sh; admission runs
 # through the existing trusted owner (the PM pane or its in-process agent), never a read-only proxy lane.
-HELPER_READONLY="$_HELPER_READONLY" PROXY_AGENT_TYPE_FOR_SANDBOX="$TYPE" python3 - "/Users/rajiv/Downloads/projects/heydonna-app/.claude/settings.json" "$SAFETY_SETTINGS" "$FENCE_ON" <<'PY'
+WRITE_FENCE_PROFILE=$(
+HELPER_READONLY="$_HELPER_READONLY" PROXY_AGENT_TYPE_FOR_SANDBOX="$TYPE" python3 - "/Users/rajiv/Downloads/projects/heydonna-app/.claude/settings.json" "$SAFETY_SETTINGS" "$FENCE_ON" "$MODEL_ID" <<'PY'
 import json, sys
 src, out = sys.argv[1], sys.argv[2]
 want = ("block-cto-mention-without-ladder", "block-invalid-backlog-issue-create",
@@ -3397,15 +3398,9 @@ if os.environ.get("HELPER_READONLY") == "1":
     deny += ["Bash(gh run rerun*)", "Bash(gh run cancel*)", "Bash(gh workflow run*)",
              "Bash(gh pr ready*)", "Bash(gh pr close*)", "Bash(gh pr edit*)",
              "Bash(*pm-admit-ci.sh*)", "Bash(git push*)"]
-# Bash sandbox for proxy agents only (this --settings file). Not the PM pane.
-# Rajiv DM D0AMF0XE6TS thread 1795004502.133389, ts 1795006580.326659; layer 2 approved
-# ("ok", ts 1795011133.027879): agents must not delete directories with Python shutil.
-# bypassPermissions (--dangerously-skip-permissions) leaves the sandbox off unless
-# allowUnsandboxedCommands is false. No repo root, no $HOME and no .git entry is writable;
-# only the paths below are. Network is unrestricted (see below). GH_TOKEN is exported
-# by the runner outside the sandbox (see run.sh generation), never logged.
-# The named helper exemptions below are for filesystem writes outside the allowlist.
-# Raw ssh, git worktree, gh and general-purpose interpreters stay inside the fence.
+# Write policy for proxy Inkling lanes only. Not the PM pane.
+# No repo root, $HOME or host .git entry is granted. GH_TOKEN is resolved outside
+# the fence by run.sh and never logged. Raw and helper subprocesses inherit the OS policy.
 allow_write = [
     "/tmp",
     "/private/tmp",
@@ -3458,14 +3453,24 @@ excluded_commands = [
     # worktree, restricted classes, size caps, pinned destinations, the DISABLED marker at entry, one hard deadline). code-write is NOT excluded.
     "/Users/rajiv/.local/share/master-of-panes/current/scripts/bulk-read-lane *",
 ]
-# Omit sandbox.network entirely. Claude Code then leaves the network alone instead
-# of setting up its local CONNECT proxy. The Pi shim uses only the filesystem part.
+# Omitting sandbox.network does NOT open direct egress in Claude Code's command
+# sandbox. Native Inkling uses the same macOS write-only rules as the Pi shim,
+# applied before Claude Code starts and inherited by all its descendants.
 _fence_on = sys.argv[3] == "1"
+_native_fence = _fence_on and sys.argv[4:] == ["inkling-2-mini"]
+if _native_fence:
+    roots = sorted({os.path.realpath(path) for path in allow_write})
+    if not roots or "/" in roots:
+        raise ValueError("refusing unbounded proxy write profile")
+    print("(version 1)", "(allow default)", "(deny file-write*)",
+          '(allow file-write-data (literal "/dev/null"))', sep="\n")
+    for root in roots:
+        print(f"(allow file-write* (subpath {json.dumps(root, ensure_ascii=False)}))")
 json.dump({"hooks": {"PreToolUse": keep},
            "permissions": {"deny": deny},
            "sandbox": {
-               "enabled": _fence_on,
-               "failIfUnavailable": _fence_on,
+               "enabled": _fence_on and not _native_fence,
+               "failIfUnavailable": _fence_on and not _native_fence,
                "autoAllowBashIfSandboxed": True,
                "allowUnsandboxedCommands": False,
                "enableWeakerNetworkIsolation": True,  # preserve trustd/TLS access for gh
@@ -3477,6 +3482,7 @@ json.dump({"hooks": {"PreToolUse": keep},
                },
            }}, open(out, "w"))
 PY
+)
 # Hard total cap on live long-running proxies (S143; Rajiv D0AMF0XE6TS thread 1794659684.547559, ts 1794661097.599409: "dial things down and keep all accounts within limits"). Reviewers are exempt so 12b is never blocked; override with PROXY_AGENT_TOTAL_CAP.
 PROXY_AGENT_TOTAL_CAP="${PROXY_AGENT_TOTAL_CAP:-8}"
 # Override gate (Rajiv D0AMF0XE6TS thread 1794659684.547559; side-agent review 19:14 IST: three overrides in one evening meant the cap didn't hold).
@@ -3615,6 +3621,14 @@ if [[ "$MODEL_ID" == pi/inkling-2-mini ]]; then
   else
     echo "PROXY_AGENT_WARN reason=pi_skill_paths_unavailable" >&2
   fi
+fi
+CLAUDE_CMD=("$CLAUDE_BIN")
+if [[ "$MODEL_ID" == inkling-2-mini ]]; then
+  if [[ -z "$WRITE_FENCE_PROFILE" || ! -x /usr/bin/sandbox-exec ]]; then
+    printf 'PROXY_AGENT_FAILED reason=native_inkling_write_fence_unavailable\n' >&2
+    exit 2
+  fi
+  CLAUDE_CMD=(/usr/bin/sandbox-exec -p "$WRITE_FENCE_PROFILE" /usr/bin/env TMPDIR=/private/tmp "$CLAUDE_BIN")
 fi
 [[ "$OUT" = /* ]] || OUT="$PWD/$OUT"
 [[ "$LOG" = /* ]] || LOG="$PWD/$LOG"
@@ -3770,7 +3784,9 @@ RESULT_CONTRACT
   printf 'TYPE=%q; ROLE_BRIEF=%q; _PA_CLAUDE_ENV_CAP=%q; _PA_SPARK_ENV_CAP=%q; _PA_QWEN_ENV_CAP=%q\n' "$TYPE" "$ROLE_BRIEF" "$_PA_CLAUDE_ENV_CAP" "$_PA_SPARK_ENV_CAP" "$_PA_QWEN_ENV_CAP"
   declare -f proxy_agent_cap_exempt proxy_agent_process_policy proxy_agent_claude_cap proxy_agent_spark_cap proxy_agent_is_opus_id proxy_agent_run_segment
   PA_SEGMENT_ID="$(proxy_agent_router_identity "$MODEL_ID")"
-  printf 'PA_SEGMENT_ID=%q; PA_ARGS=(' "$PA_SEGMENT_ID"
+  printf 'PA_SEGMENT_ID=%q; PA_CLAUDE_CMD=(' "$PA_SEGMENT_ID"
+  printf '%q ' "${CLAUDE_CMD[@]}"
+  printf '); PA_ARGS=('
   printf '%q ' "${ARGS[@]}"
   printf ')\n'
   if proxy_agent_uses_claude_account "$MODEL_ID"; then
@@ -3793,7 +3809,7 @@ RESULT_CONTRACT
   if [[ "$PA_DSD_ADMITTED" == 1 ]]; then  # decided here, not in run.sh: MODEL_ID and the helper functions are only defined in run.sh AFTER its first claude command
     printf 'python3 -I %q started --name %q >/dev/null 2>>%q || { printf "PROXY_AGENT_CAPACITY_STOP rc=75 reason=deepseek_direct_gate_started\\n" >&2; rc=75; exit 75; }\n' "$DSD_GATE" "$PA_DSD_NAME" "$LOG"
   fi
-  printf 'PA_ALLOW_OPUS_FALLBACK=$((1-pa_retry)) proxy_agent_run_segment "$PA_SEGMENT_ID" %q "${PA_ARGS[@]}" ' "$CLAUDE_BIN"
+  printf 'PA_ALLOW_OPUS_FALLBACK=$((1-pa_retry)) proxy_agent_run_segment "$PA_SEGMENT_ID" "${PA_CLAUDE_CMD[@]}" "${PA_ARGS[@]}" '
   if [[ -n "${PA_DSD_BUDGET:-}" ]]; then printf -- '--max-budget-usd %q ' "$PA_DSD_BUDGET"; fi
   printf '< %q 2>> %q | python3 -I -u %q %q %q\n' "$JOB_DIR/prompt0.md" "$LOG" "$HOME/.claude/scripts/proxy-agent-stream.py" "$OUT" "$JSONL"
   printf 'statuses=("${PIPESTATUS[@]}"); pa_cli_rc=${statuses[0]}; rc=$pa_cli_rc; if [[ "$rc" == 0 ]]; then rc=${statuses[1]}; fi\n'
@@ -3870,7 +3886,7 @@ RESULT_CONTRACT
   printf '    if [[ "$pa_dsd_rc" != 0 || ! "$pa_dsd_budget" =~ ^[0-9]+([.][0-9]+)?$ ]]; then printf "[%%s] PROXY_AGENT_CONTINUE_REFUSED model=%%s rc=%%s reason=deepseek_direct_gate capacity-stop\\n" "$(date -u +%%FT%%TZ)" "$MODEL_ID" "$pa_dsd_rc" >> %q; printf "PROXY_AGENT_CAPACITY_STOP rc=75 model=%%s reason=deepseek_direct_gate\\n" "$MODEL_ID" >&2; rc=75; exit 75; fi\n' "$LOG"
   printf '  fi\n'
   printf '  if [[ "$pa_claude_429" == 1 ]]; then pa_log_start=$(wc -c < "$PA_LOG"); fi\n'
-  printf '  PA_ALLOW_OPUS_FALLBACK=0 proxy_agent_run_segment "$PA_SEGMENT_ID" %q "${PA_ARGS[@]}" ' "$CLAUDE_BIN"
+  printf '  PA_ALLOW_OPUS_FALLBACK=0 proxy_agent_run_segment "$PA_SEGMENT_ID" "${PA_CLAUDE_CMD[@]}" "${PA_ARGS[@]}" '
   printf ' ${pa_dsd_budget:+--max-budget-usd "$pa_dsd_budget"} --resume "$pa_sid" < %q 2>> %q | python3 -I -u %q %q %q\n' "$JOB_DIR/continue.md" "$LOG" "$HOME/.claude/scripts/proxy-agent-stream.py" "$OUT.c" "$JSONL.c"
   printf '  statuses=("${PIPESTATUS[@]}"); pa_cli_rc=${statuses[0]}; rc=$pa_cli_rc; if [[ "$rc" == 0 ]]; then rc=${statuses[1]}; fi\n'
   printf '  cat %q >> %q 2>/dev/null; cp %q %q 2>/dev/null\n' "$JSONL.c" "$JSONL" "$OUT.c" "$OUT"
