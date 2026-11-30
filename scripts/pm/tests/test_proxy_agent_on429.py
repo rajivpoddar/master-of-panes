@@ -203,3 +203,57 @@ pathlib.Path(sys.argv[1]).write_text(json.loads(raw.splitlines()[-1])['result'] 
         assert '"fixture-tool"' in out.with_suffix(".jsonl").read_text()
     path = tmp_path / "quota/quota.json"
     assert (model in json.loads(path.read_text())["exhausted_until"] if path.exists() else False) == cooldown
+
+
+@pytest.mark.parametrize("case", ["alive", "headroom", "gone", "unreadable", "expired"])
+def test_dead_owner_fence_reconciles_without_a_provider(tmp_path, case):
+    home = tmp_path / "home"
+    state = home / ".claude/state"
+    state.mkdir(parents=True)
+    child = subprocess.Popen(["/bin/sleep", "30"])
+    owner = subprocess.Popen(["/usr/bin/true"])
+    owner.wait()
+    try:
+        start = subprocess.check_output(["/bin/ps", "-p", str(child.pid), "-o", "lstart="], text=True).strip()
+        if case == "gone":
+            child.terminate()
+            child.wait()
+        entry = {"owner": owner.pid, "model": "claude-sonnet-5-5", "child": child.pid, "child_start": start}
+        if case == "expired":
+            entry["unknown_since"] = 1
+        fence = state / "proxy-claude-spawn.lock"
+        fence.write_text(json.dumps([entry]))
+        table = tmp_path / "process-table"
+        table.write_text("#!/bin/sh\n" + ("exit 1\n" if case in ("unreadable", "expired") else "exit 0\n"))
+        table.chmod(0o700)
+        source = LAUNCHER.read_text()
+        source = source.replace('["/bin/ps", "-axww", "-o", "pid=,command="]',
+                                f'[{json.dumps(str(table))}, "-axww", "-o", "pid=,command="]')
+        begin = source.index("\nproxy_agent_process_policy() {") + 1
+        end = source.index("\n}\n", begin) + 2
+        gate = tmp_path / "gate.sh"
+        cap = 2 if case == "headroom" else 1
+        gate.write_text(source[begin:end] + f'\nproxy_agent_process_policy spawn claude-sonnet-5-5 {cap} /usr/bin/touch "$HOME/started"\n')
+        result = subprocess.run(["/bin/bash", str(gate)], env={"HOME": str(home), "PATH": os.defpath},
+                                capture_output=True, text=True, timeout=15)
+        if case in ("gone", "headroom"):
+            assert result.returncode == 0
+            assert (home / "started").exists()
+            if case == "gone":
+                assert not fence.read_text().strip()
+            else:
+                assert json.loads(fence.read_text()) == [entry]
+        else:
+            assert result.returncode == 75
+            assert not (home / "started").exists()
+            if case == "expired":
+                assert "PROXY_AGENT_VISIBILITY_EXPIRED" in result.stderr
+                assert not fence.read_text().strip()
+            else:
+                assert json.loads(fence.read_text())
+                if case == "alive":
+                    assert "reason=claude_pool_cap" in result.stderr
+    finally:
+        if child.poll() is None:
+            child.terminate()
+            child.wait()

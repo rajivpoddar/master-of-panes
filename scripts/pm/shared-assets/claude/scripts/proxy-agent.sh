@@ -2317,7 +2317,7 @@ proxy_agent_pool_live() {
 # until the process is visible or exits so two simultaneous starts cannot take the same slot.
 proxy_agent_process_policy() {
   python3 -I -c '
-import fcntl, os, re, subprocess, sys, time
+import errno, fcntl, json, os, re, subprocess, sys, time
 from pathlib import Path
 
 pat = re.compile(r"^\s*(\d+)\s+(?:\S*/)?claude\s+-p\s+--name\s+\S+\s+--model\s+(\S+)")
@@ -2332,6 +2332,82 @@ def processes():
 def pool(model):
     return "ultra" if model.startswith("ultra/") else "deepseek_direct" if model.startswith("deepseek-direct/") else "claude" if model.startswith("claude-") else "codex" if model.startswith("gpt-") else "grok" if model.startswith("grok") else "spark" if model in ("ornith-1.5-35b-a3b", "qwen3.8-flash-next", "inkling-2-mini", "pi/inkling-2-mini") else "hy4" if model == "hy4-flash-free" else "opencode" if model in ("deepseek-v4.1-flash", "glm-5.3", "muse-spark-1.3-contributor") else "sarvam" if model in ("sarvam-glm-5.3", "sarvam-deepseek-v4.1-flash", "sarvam-105b", "sarvam-gemma4", "sarvam-kimi-k3") else ""
 
+def process_start(pid):
+    """Return (state, start time); distinguish a missing process from unreadable ps."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return "gone", None
+    except OSError:
+        return "unknown", None
+    try:
+        start = subprocess.check_output(["/bin/ps", "-p", str(pid), "-o", "lstart="],
+                                        encoding="utf-8", timeout=5).strip()
+        return ("alive", start) if start else ("unknown", None)
+    except (OSError, subprocess.SubprocessError):
+        return "unknown", None
+
+def read_fences(lock):
+    lock.seek(0)
+    raw = lock.read().strip()
+    if not raw:
+        return []
+    try:
+        entries = json.loads(raw)
+        if isinstance(entries, list):
+            return entries
+    except (ValueError, TypeError):
+        pass
+    # A legacy reservation has no child identity; it cannot be cleared until
+    # its owner has died and its bounded uncertainty period has elapsed.
+    match = re.fullmatch(r"pending owner=(\d+) model=(\S+)", raw)
+    if not match:
+        raise OSError("unrecognized Claude spawn fence")
+    return [{"owner": int(match[1]), "model": match[2], "created": os.fstat(lock.fileno()).st_mtime}]
+
+def write_fences(lock, entries):
+    lock.seek(0)
+    lock.truncate()
+    if entries:
+        lock.write(json.dumps(entries, separators=(",", ":")))
+    lock.flush()
+    os.fsync(lock.fileno())
+
+def reconcile(entries, visible):
+    remaining = []
+    blocked = False
+    now = time.time()
+    for entry in entries:
+        owner_state, owner_start = process_start(entry["owner"])
+        if owner_state == "alive" and entry.get("owner_start") == owner_start:
+            # The owner still owns its observation window; do not race its update.
+            remaining.append(entry)
+            blocked = True
+            continue
+        if owner_state == "alive" and not entry.get("owner_start"):
+            owner_state = "unknown"  # An unverified PID may have been reused.
+        if not entry.get("child"):
+            state, start = "unknown", None
+        else:
+            state, start = process_start(entry["child"])
+            if state == "alive" and entry.get("child_start") and start != entry["child_start"]:
+                state = "gone"  # PID was reused.
+        if state == "gone":
+            continue
+        if owner_state == "unknown" or visible is None or not entry.get("child_start"):
+            state = "unknown"
+        if state == "unknown":
+            since = entry.setdefault("unknown_since", now)
+            if now - since >= 600:
+                print("PROXY_AGENT_VISIBILITY_EXPIRED model={} seconds=600".format(entry["model"]), file=sys.stderr)
+                continue
+        else:
+            entry.pop("unknown_since", None)
+            if entry["child"] in visible:
+                continue  # The process scan now counts the exact child.
+        remaining.append(entry)
+    return remaining, blocked
+
 def spawn(model, cap, command):
     with (Path.home() / ".claude/state/proxy-claude-spawn.lock").open("a+") as lock:
         until = time.monotonic() + 5
@@ -2343,10 +2419,18 @@ def spawn(model, cap, command):
                 if time.monotonic() >= until:
                     return 75, "claude_spawn_busy"
                 time.sleep(0.05)
-        lock.seek(0)
-        if lock.read().strip():
+        try:
+            visible = processes()
+        except (OSError, subprocess.SubprocessError):
+            entries, blocked = reconcile(read_fences(lock), None)
+            write_fences(lock, entries)
+            return 75, "claude_visibility_pending" if blocked else "claude_spawn_unavailable"
+        entries, blocked = reconcile(read_fences(lock), visible)
+        write_fences(lock, entries)
+        if blocked:
             return 75, "claude_visibility_pending"
-        live = list(processes().values())
+        # Recovered, unobserved children occupy capacity just like visible ones.
+        live = list(visible.values()) + [entry["model"] for entry in entries]
         if pool(model) == "claude" and sum(pool(m) == "claude" for m in live) >= int(cap):
             return 75, "claude_pool_cap"
         if model in opus and sum(m in opus for m in live) >= 2:
@@ -2365,18 +2449,37 @@ def spawn(model, cap, command):
                 return 75, "claude_model_mismatch"
             model = replacement
             print(f"PROXY_AGENT_OPUS_CAP_FALLBACK model={model}", file=sys.stderr)
-        # A crash anywhere after reservation leaves a conservative, operator-visible
-        # fence. Only this owner clears it after visibility or confirmed child exit.
-        lock.seek(0)
-        lock.write(f"pending owner={os.getpid()} model={model}\n")
-        lock.flush()
+        # Persist an owner reservation before spawn, then record the exact child
+        # identity before releasing the lock. A crash in between remains bounded.
+        _, owner_start = process_start(os.getpid())
+        entry = {"owner": os.getpid(), "owner_start": owner_start, "model": model, "created": time.time()}
+        entries.append(entry)
+        write_fences(lock, entries)
+        # A pipe handshake prevents provider work until its identity is durable.
+        # If the owner dies before admission, EOF makes the child exit instead.
+        read_fd, write_fd = os.pipe()
+        child = None
         try:
             if os.environ.get("PA_ACTUAL_MODEL_FILE"):
                 Path(os.environ["PA_ACTUAL_MODEL_FILE"]).write_text(model + "\n")
-            child = subprocess.Popen(command)
+            wrapper = "import os,sys; fd=int(sys.argv[1]); go=os.read(fd,1); os.close(fd); go == bytes([49]) or sys.exit(75); os.execvp(sys.argv[2],sys.argv[2:])"
+            child = subprocess.Popen([sys.executable, "-I", "-c", wrapper, str(read_fd), *command], pass_fds=(read_fd,))
+            os.close(read_fd)
+            read_fd = None
+            entry["child"] = child.pid
+            _, entry["child_start"] = process_start(child.pid)
+            if not entry["child_start"]:
+                raise OSError("child start time unavailable")
+            write_fences(lock, entries)
+            os.write(write_fd, b"1")
         except BaseException:
-            lock.seek(0); lock.truncate(); lock.flush()
+            entries.remove(entry)
+            write_fences(lock, entries)
             raise
+        finally:
+            if read_fd is not None:
+                os.close(read_fd)
+            os.close(write_fd)
         deadline = time.monotonic() + 5
         visible = False
         while child.poll() is None and time.monotonic() < deadline:
@@ -2389,13 +2492,14 @@ def spawn(model, cap, command):
             time.sleep(0.05)
         pending = not visible and child.poll() is None
         if not pending:
-            lock.seek(0); lock.truncate(); lock.flush()
+            entries.remove(entry)
+            write_fences(lock, entries)
         else:
             print(f"PROXY_AGENT_VISIBILITY_PENDING pid={child.pid} model={model}", file=sys.stderr)
     rc = child.wait()
     if pending:
-        # Never release an unobserved live child from accounting. If this owner is
-        # killed the fence intentionally remains until an operator reconciles it.
+        # The child has exited; remove only our own reservation, preserving other
+        # recovered children that are still counted against their model caps.
         with (Path.home() / ".claude/state/proxy-claude-spawn.lock").open("r+") as lock:
             until = time.monotonic() + 5
             while True:
@@ -2407,9 +2511,9 @@ def spawn(model, cap, command):
                         print("PROXY_AGENT_VISIBILITY_FENCE_RETAINED reason=lock_busy", file=sys.stderr)
                         return (128 - rc if rc < 0 else rc), None
                     time.sleep(0.05)
-            lock.seek(0)
-            if lock.read().startswith(f"pending owner={os.getpid()} "):
-                lock.seek(0); lock.truncate(); lock.flush()
+            entries = read_fences(lock)
+            entries = [item for item in entries if not (item.get("owner") == os.getpid() and item.get("child") == child.pid and item.get("child_start") == entry.get("child_start"))]
+            write_fences(lock, entries)
     return (128 - rc if rc < 0 else rc), None
 
 try:
