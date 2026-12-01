@@ -11,7 +11,8 @@ function relayWith(commands: string[], events: string[] = []) {
   const runShell = (async (command: string) => {
     commands.push(command);
     events.push(command.replace(/ -b \S+/, "").split(" ").slice(0, 2).join(" "));
-    return { stdout: "", stderr: "" };
+    const stdout = command.startsWith("tmux capture-pane") ? `${"─".repeat(30)}\n❯ \n${"─".repeat(30)}` : "";
+    return { stdout, stderr: "" };
   }) as unknown as Shell;
   const relay = new TmuxRelay(DEFAULT_CONFIG, { runShell, pmRuntime: "claude", pmPaneReady: async () => true });
   relay.drainPMQueue = async () => 0;

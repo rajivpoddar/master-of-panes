@@ -67,7 +67,8 @@ function world(dbPath: string): World {
       duringPaste.run = undefined;
       hook?.();
     }
-    return { stdout: "", stderr: "" };
+    const stdout = command.startsWith("tmux capture-pane") ? `${"─".repeat(30)}\n❯ \n${"─".repeat(30)}` : "";
+    return { stdout, stderr: "" };
   }) as unknown as Shell;
   const relay = new TmuxRelay(DEFAULT_CONFIG, { runShell, pmRuntime: "claude", pmPaneReady: async () => true });
   relay.drainPMQueue = async () => 0;

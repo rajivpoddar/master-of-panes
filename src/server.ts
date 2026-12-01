@@ -3573,8 +3573,10 @@ app.post("/slots/:slotNum/send", async (c) => {
           // `ambiguous` means a paste was invoked before the failure: text may have reached the pane.
           return c.json({
             success: false,
-            error: "PM pane file submit failed (tmux send-keys).",
-            reason: submitted.refused ? `pm_paste_refused_${submitted.refused}` : submitted.withheld ? `pm_submit_withheld_${submitted.withheld}` : submitted.ambiguous ? "pm_submit_outcome_ambiguous" : "tmux_exec_error",
+            error: submitted.mergedAfterTimeout
+              ? "PM send was attempted, but it may have joined the previous message. Do not retry automatically."
+              : "PM pane file submit failed (tmux send-keys).",
+            reason: submitted.mergedAfterTimeout ? "pm_inject_merged_after_timeout" : submitted.refused ? `pm_paste_refused_${submitted.refused}` : submitted.withheld ? `pm_submit_withheld_${submitted.withheld}` : submitted.ambiguous ? "pm_submit_outcome_ambiguous" : "tmux_exec_error",
             ambiguous: submitted.ambiguous === true,
             zero_effect: submitted.ambiguous !== true,
             submit: submitted.submitKey,
@@ -3660,8 +3662,10 @@ app.post("/slots/:slotNum/send", async (c) => {
           return c.json(
             {
               success: false,
-              error: "PM pane submit failed (tmux send-keys).",
-              reason: submitted.refused ? `pm_paste_refused_${submitted.refused}` : submitted.withheld ? `pm_submit_withheld_${submitted.withheld}` : submitted.ambiguous ? "pm_submit_outcome_ambiguous" : "tmux_exec_error",
+              error: submitted.mergedAfterTimeout
+                ? "PM send was attempted, but it may have joined the previous message. Do not retry automatically."
+                : "PM pane submit failed (tmux send-keys).",
+              reason: submitted.mergedAfterTimeout ? "pm_inject_merged_after_timeout" : submitted.refused ? `pm_paste_refused_${submitted.refused}` : submitted.withheld ? `pm_submit_withheld_${submitted.withheld}` : submitted.ambiguous ? "pm_submit_outcome_ambiguous" : "tmux_exec_error",
               ambiguous: submitted.ambiguous === true,
               zero_effect: submitted.ambiguous !== true,
             },

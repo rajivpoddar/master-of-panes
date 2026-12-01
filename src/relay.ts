@@ -7,6 +7,7 @@
  * Uses the send-to-slot.sh script infrastructure for reliable delivery.
  */
 
+import { createHash } from "node:crypto";
 import * as fs from "node:fs/promises";
 import { execShell, sleep } from "./asyncCommand.js";
 import type { LogManager } from "./logs.js";
@@ -298,6 +299,8 @@ export type PMSubmitResult = {
   submitKey: PMSubmitKey;
   /** True when paste succeeded but submit outcome is not authoritative. */
   ambiguous: boolean;
+  /** The send was attempted, but it may have joined the previous input. Do not auto-replay. */
+  mergedAfterTimeout?: boolean;
   /** True when MoP durably accepted the message but the pane was not booted. */
   queued?: boolean;
   /** Set when a PasteGuard refused before any pane write (a proven zero-effect). */
@@ -313,14 +316,8 @@ type PMQueueRow = {
   enqueued_at: string;
 };
 
-type DirectSubmitResult = {
-  ok: boolean;
-  ambiguous: boolean;
+type DirectSubmitResult = Omit<PMSubmitResult, "submitKey" | "queued"> & {
   notReady?: boolean;
-  /** A PasteGuard refused before any pane write. */
-  refused?: string;
-  /** A PasteGuard withheld Enter after the paste; no further key was sent. */
-  withheld?: string;
 };
 
 /**
@@ -580,8 +577,7 @@ export class TmuxRelay {
 
   private async drainPMQueueOnce(): Promise<number> {
     if (!this.db) return 0;
-    // Do not coalesce/drain rows until the exact PM pane can accept input.
-    // A resumed Claude process can be visible before its composer is ready.
+    // Do not coalesce/drain rows until the exact PM process is live.
     if (!(await this.isPMPaneReady())) return 0;
     const rows = this.db.drainPendingPMEvents();
     let injected = 0;
@@ -782,7 +778,7 @@ export class TmuxRelay {
     const parsed = parseRelayMessage(message);
     const decorated = withMopSlotHeader(message, parsed);
     const result = await this.injectDirectWithSubmitKey(decorated, "Enter");
-    if (!result.ok) {
+    if (!result.ok && !result.mergedAfterTimeout) {
       if (result.notReady && this.db) {
         this.enqueuePMMessage(message, eventTypeOverride, "native-claude-pane-became-not-ready");
         return;
@@ -1156,9 +1152,10 @@ export class TmuxRelay {
         enqueued_at: row.enqueued_at,
         submit: submitKey,
         ambiguous: result.ambiguous,
-        reason: result.ambiguous ? "submit-outcome-ambiguous" : "submit-failed-row-retained",
+        reason: result.mergedAfterTimeout ? "pm_inject_merged_after_timeout"
+          : result.ambiguous ? "submit-outcome-ambiguous" : "submit-failed-row-retained",
       });
-      return { ok: false, submitKey, ambiguous: result.ambiguous };
+      return { ...result, submitKey };
     }
     this.db.logEvent(row.slot, "pm_queue_delivered", null, null, {
       event_type: row.event_type,
@@ -1182,6 +1179,46 @@ export class TmuxRelay {
     return { ok: true, submitKey, ambiguous: false };
   }
 
+  /** Native PM input is MoP-only. Called on the pinned pane under the slot-0 send lock. */
+  private async flushBufferedPMInput(target: string, guard?: PasteGuard): Promise<
+    { fallback: false } | { fallback: true; buffered: string | null } | { refused: string }
+  > {
+    const read = async (timeout: number): Promise<string | null> => {
+      const snapshot = await this.runShell(`tmux capture-pane -t ${target} -p -J`, { timeout }).catch(() => null);
+      return composerText(snapshot?.stdout);
+    };
+    const enter = async (): Promise<void> => {
+      await this.runShell(`tmux send-keys -t ${target} Enter`, { timeout: 500 });
+    };
+    const original = await read(500);
+    if (original === "") return { fallback: false };
+    if (guard) {
+      const pin = await guard.beforeSubmit();
+      if (!pin.ok) return { refused: pin.reason };
+    }
+    if (original !== null) {
+      const deadline = Date.now() + 2_000;
+      await enter().catch(() => undefined);
+      for (let remaining = deadline - Date.now(); remaining > 0; remaining = deadline - Date.now()) {
+        await sleep(Math.min(100, remaining));
+        const timeout = commandTimeout(deadline, 500);
+        if (timeout === null) break;
+        const composer = await read(timeout);
+        if (composer === "") return { fallback: false };
+        if (composer === null) break;
+      }
+      if (guard) {
+        const pin = await guard.beforeSubmit();
+        if (!pin.ok) return { refused: pin.reason };
+      }
+    }
+    // Rajiv chose to attempt the next send even if the input never clears. It may merge;
+    // the caller must preserve its source and must not mark it delivered or replay it.
+    if (await this.readyPMPaneId(target) !== target) return { refused: "pm_pane_identity_drift" };
+    await enter().catch(() => undefined);
+    return { fallback: true, buffered: original };
+  }
+
   private async injectDirectNow(message: string, submitKey: PMSubmitKey, guard?: PasteGuard, readyPaneId?: string): Promise<DirectSubmitResult> {
     let pasted = false;
     const effectiveSubmitKey = submitKey;
@@ -1196,6 +1233,8 @@ export class TmuxRelay {
       const target = await this.readyPMPaneId(pin);
       if (!target) return { ok: false, ambiguous: false, notReady: true };
       if (pin && pin !== target) return { ok: false, ambiguous: false, refused: "pm_pane_identity_drift" };
+      const recovery = this.pmRuntime === "claude" ? await this.flushBufferedPMInput(target, guard) : { fallback: false as const };
+      if ("refused" in recovery) return { ok: false, ambiguous: false, refused: recovery.refused };
       const firstLine = message.split("\n", 1)[0];
       console.log(`[relay-debug] injectToPM → ${firstLine}${message.includes("\n") ? " (+multiline payload)" : ""} (submit=${effectiveSubmitKey})`);
       // Every PM payload goes through load-buffer + paste-buffer, single-line
@@ -1235,6 +1274,17 @@ export class TmuxRelay {
           // lets the same single Enter submit the complete message.
           // Once invoked, tmux may have accepted the paste even if its ACK is lost.
           // Conservatively retain an ambiguous attempt instead of replaying it.
+          if (recovery.fallback) {
+            const digest = (text: string) => createHash("sha256").update(text).digest("hex");
+            const ids = {
+              pane_id: target,
+              buffered_sha256: recovery.buffered === null ? null : digest(recovery.buffered),
+              incoming_sha256: digest(message),
+            };
+            console.warn("MOP_INJECT_MERGED_AFTER_TIMEOUT", ids);
+            // Also retain the new input for unkeyed/direct callers that have no pending row.
+            this.db?.logEvent(0, "MOP_INJECT_MERGED_AFTER_TIMEOUT", null, null, { ...ids, message });
+          }
           pasted = true;
           await this.runShell(`tmux paste-buffer -p -b ${bufName} -t ${target} -d`, { timeout: 10_000 });
           await sleep(PM_INJECT_ENTER_DELAY_MS);
@@ -1264,6 +1314,7 @@ export class TmuxRelay {
           await fs.unlink(tmpFile).catch(() => undefined);
         }
       }
+      if (recovery.fallback) return { ok: false, ambiguous: true, mergedAfterTimeout: true };
       console.log(`[relay-debug] injectToPM success → ${firstLine} (submit=${effectiveSubmitKey})`);
       return { ok: true, ambiguous: false };
     } catch (err) {
@@ -1287,13 +1338,8 @@ export class TmuxRelay {
       const [command, id, address, dead] = result.stdout.trim().split("|");
       if (address !== this.pmPaneAddress || !/^%\d+$/.test(id) || dead !== "0") return null;
       if (!(await this.isPMCommandReady(command, id))) return null;
-      if (this.pmRuntime === "claude") {
-        // Visible screen only: a composer left in scrollback by the departed
-        // process must not make the resumed process look ready. Check the
-        // same immutable pane that supplied the foreground command.
-        const screen = await this.runShell(`tmux capture-pane -t ${id} -p -J`, { timeout: 5_000 });
-        if (composerText(screen.stdout) === null) return null;
-      }
+      // Composer readback is handled by the locked native PM writer. An
+      // unreadable composer is not a reason to queue a send to a live PM.
       return id;
     } catch {
       return null;
