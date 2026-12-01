@@ -36,6 +36,7 @@ DB = Path(os.environ.get('PM_OPS_DB', str(PROJECT_STATE / 'pm-ops.db')))
 LEGACY_SCRIPTS = HOME / '.claude/scripts'
 PM_OPS_CLI = os.environ.get('PROXY_AGENT_PM_OPS_CLI', str(LEGACY_SCRIPTS / 'pm-ops.py'))
 LAUNCHER = os.environ.get('PROXY_QUEUE_LAUNCHER') or str(LEGACY_SCRIPTS / 'proxy-agent.sh')
+V2_SHIM = SCRIPTS / 'proxy-agent-v2.sh'
 
 
 def helper_path(name):
@@ -52,7 +53,7 @@ PR_CAP = 25  # open PRs, drafts included (Rajiv 21 Nov "Count drafts"); gates NE
 DEV_TYPES = frozenset({'hd-planner', 'hd-builder', 'pm-hotfix'})
 CAPPED = frozenset({'hd-planner', 'hd-builder', 'hd-proof-qa', 'pm-hotfix', 'pm-proof-qa', 'hd-investigator', 'superproofer'})  # proxy-cap-count.py
 ENV_OK = re.compile(r'^(?:PROXY_|[A-Z0-9]+_PROXY_CAP$|LUNA_)')  # proxy-run-state.py ENV_KEEP
-ENV_SCRUB = re.compile(r'^PROXY_AGENT_(?:RUN_[A-Z_]*|STOP_[A-Z_]*|TYPE_FOR_SANDBOX|NAME)$')  # per-run identity of whichever lane invoked the drainer
+ENV_SCRUB = re.compile(r'^PROXY_AGENT_(?:RUN_(?!STATE_DIR$)[A-Z_]*|STOP_[A-Z_]*|TYPE_FOR_SANDBOX|NAME)$')  # retain the registry location, not the caller's identity
 ENV_BAD = re.compile(r'(?i)token|secret|password|api.?key|credential')
 ENV_KEY = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*$')
 NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,79}\Z')
@@ -99,12 +100,11 @@ def pre():
 
 def v2_argv(entry, env):
     routed = dict(env)
+    routed.pop('PROXY_LAUNCHER_V2', None)  # opt-in belongs to the row, never to the drainer
     argv = []
     if entry.get('cmd'):
         saved, _, argv = parse_cmd(entry['cmd'])
         routed.update(saved)
-        if 'PROXY_LAUNCHER_V2' in env:
-            routed['PROXY_LAUNCHER_V2'] = env['PROXY_LAUNCHER_V2']
     # Queue ordering verified the priority through the existing ready-pool policy.
     if entry.get('priority') == 'P0' and routed.get('PROXY_LAUNCHER_V2') == '1':
         ref = next((str(n) for n in (entry.get('issue'), entry.get('pr')) if str(n or '').isdigit()), '')
@@ -195,7 +195,8 @@ def validate(entry):
         env, launcher, argv = parse_cmd(entry['cmd'])
     except ValueError as exc:
         return str(exc) or 'cmd_unparseable'
-    if os.path.realpath(launcher) != os.path.realpath(LAUNCHER):
+    expected = V2_SHIM if env.get('PROXY_LAUNCHER_V2') == '1' else LAUNCHER
+    if os.path.realpath(launcher) != os.path.realpath(expected):
         return 'launcher_mismatch'
     for k, v in env.items():
         if not ENV_OK.match(k) or ENV_BAD.search(k):
@@ -679,8 +680,6 @@ def launch(entry, env, popen=subprocess.Popen, sleep=time.sleep, clock=time.time
         base['PROXY_LAUNCHER_QUEUE_REPLAY'] = '1'  # queue cannot accept an in-process offer
     before = lane_running(entry['name'])  # a stale `running` manifest from an earlier killed run is not proof that THIS launch came up
     try:
-        if base.get('PROXY_LAUNCHER_V2') == '1':
-            launcher = str(SCRIPTS / 'proxy-agent-v2.sh')
         proc = popen([launcher, *argv], env=base, cwd=entry['cwd'], stdin=subprocess.DEVNULL, stdout=logf, stderr=logf,
                      start_new_session=True)
     except OSError as exc:
@@ -750,7 +749,8 @@ def preempt_for(entry, env, runner=subprocess.run):
 
 
 def drain_launch_rows(trigger, only_name='', dry=False, env=None, ps_text=None, rows=None, labels=None, probe=memory_probe, launcher=launch,
-                      preempter=preempt_for, resolver=resolve_row, pr_count=open_pr_count, now=None, state_of=None):
+                      preempter=preempt_for, resolver=resolve_row, pr_count=open_pr_count, now=None, state_of=None,
+                      *, v2_only=False, v2_lane=''):
     """One pass over the proxy_relaunch + agent_launch_queued rows. Returns a list of result dicts (one per considered entry)."""
     env = dict(os.environ if env is None else env)
     now = time.time() if now is None else now
@@ -768,7 +768,15 @@ def drain_launch_rows(trigger, only_name='', dry=False, env=None, ps_text=None, 
     for e in all_entries:
         if e['name'] and e['created_at'] and e['created_at'] < first_seen.get(e['name'], '~'):
             first_seen[e['name']] = e['created_at']
-    entries, dups = dedupe(all_entries)  # --name only excludes the stopped lane from the live count: a stop frees capacity for ANY waiting row
+    eligible = all_entries
+    if v2_only or v2_lane:
+        def opted_in(e):
+            try:
+                return parse_cmd(e['cmd'])[0].get('PROXY_LAUNCHER_V2') == '1'
+            except ValueError:
+                return False
+        eligible = [e for e in all_entries if (not v2_lane or e['name'] == v2_lane) and opted_in(e)]
+    entries, dups = dedupe(eligible)  # --name excludes the stopped lane from the live count, not the queue
     state_of = state_of or gh_state
     if labels is None:
         labels = gh_label_maps()
@@ -1249,12 +1257,14 @@ def drain_feed(trigger, only_name='', dry=False, env=None, ps_text=None, probe=m
 
 def drain(trigger, only_name='', dry=False, env=None, ps_text=None, rows=None, labels=None, probe=memory_probe, launcher=launch,
           preempter=preempt_for, resolver=resolve_row, pr_count=open_pr_count, now=None, cleanup_rows=None, cleanup_launcher=launch, state_of=None,
-          feed_runner=subprocess.run):
-    """One pass: the launch queue first, then the open cleanup_pr rows, then new planner lanes from the Ready Pool into whatever capacity is left.
-    Returns the result dicts of all three."""
+          feed_runner=subprocess.run, *, v2_only=False, v2_lane=''):
+    """Drain existing rows, then (except for scoped V2 wakes) cleanup and Ready Pool."""
     env = dict(os.environ if env is None else env)
     now = time.time() if now is None else now
-    results = drain_launch_rows(trigger, only_name, dry, env, ps_text, rows, labels, probe, launcher, preempter, resolver, pr_count, now, state_of)
+    results = drain_launch_rows(trigger, only_name, dry, env, ps_text, rows, labels, probe, launcher, preempter, resolver, pr_count, now,
+                                state_of, v2_only=v2_only, v2_lane=v2_lane)
+    if v2_only or v2_lane:
+        return results
     queued_issues = {int(r['issue']) for r in results if str(r.get('issue') or '').isdigit()}
     started = sum(1 for r in results if r.get('state') == 'launched')
     try:
@@ -1425,6 +1435,9 @@ def main(argv=None):
     d.add_argument('--trigger', default='manual', choices=['stop', 'hourly', 'p0', 'manual'])
     d.add_argument('--name', default='', help='the lane that just stopped (excluded from the live count on a stop trigger)')
     d.add_argument('--dry-run', '--dry', action='store_true')
+    scope = d.add_mutually_exclusive_group()
+    scope.add_argument('--v2-only', action='store_true', help='drain opted-in rows; do not feed or clean up')
+    scope.add_argument('--v2-lane', default='', help='drain only this opted-in lane')
     p = sub.add_parser('prune')
     p.add_argument('--apply', action='store_true')
     sub.add_parser('status')
@@ -1450,7 +1463,7 @@ def main(argv=None):
             say('PROXY_QUEUE_DRAIN busy (another pass holds the lock)')
             return 0
         try:
-            results = drain(args.trigger, args.name, dry=args.dry_run)
+            results = drain(args.trigger, args.name, dry=args.dry_run, v2_only=args.v2_only, v2_lane=args.v2_lane)
             if not args.dry_run:
                 record_pass(args.trigger, args.name, results)
         finally:

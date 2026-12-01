@@ -17,7 +17,7 @@ import time
 SCRIPTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS))
 from proxy_burn import Burn
-from proxy_launcher import HOME, PM_REPO, PY, atomic, helper, number
+from proxy_launcher import HOME, PM_REPO, PY, atomic, helper, lock, number
 from proxy_pools import INK, ORN, QWEN, pool_of, sizing
 from proxy_settings import settings
 
@@ -238,6 +238,15 @@ class Lane:
         if admitted.returncode or self.stopping.is_set():
             self.stop_reason = 'capacity-stop' if not self.stopping.is_set() else self.stop_reason
             return (75 if self.stop_reason == 'capacity-stop' else 143), 0
+        # A killed worker can leave its detached children alive. Mark the fork
+        # boundary before Popen, so the launcher never assumes their absence.
+        handoff = self.jobfile.with_name('runtime-handoff')
+        if not handoff.exists():
+            handoff.touch()
+            j = self.job
+            subprocess.Popen([*PY, helper('proxy-run-state.py'), 'running', '--name', j['name'], '--token', j['token'],
+                              '--wait-s', self.env.get('PROXY_AGENT_RUNNING_WAIT_S', '180')], stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=log, env=self.env, start_new_session=True)
         with prompt.open('rb') as inputf:
             first = subprocess.Popen(argv, stdin=inputf, stdout=subprocess.PIPE, stderr=log, env=self.env, start_new_session=True)
             self.children = [first]
@@ -283,9 +292,6 @@ class Lane:
                           f'PR:{refs[1][1] if refs[1] else "UNKNOWN"} model_id={j["model"]} MODE:{"pm" if j["pm_role"] else "dev"}')
             argv = worker_cmd(j, self.env, original.read_text(), log)
             prompt = make_prompt(j, self.env, original, log)
-            subprocess.Popen([*PY, helper('proxy-run-state.py'), 'running', '--name', j['name'], '--token', j['token'],
-                              '--wait-s', self.env.get('PROXY_AGENT_RUNNING_WAIT_S', '180')], stdin=subprocess.DEVNULL,
-                             stdout=subprocess.DEVNULL, stderr=log, env=self.env, start_new_session=True)
             started, sid = time.monotonic(), ''
             limit = int(number(self.env, 'PROXY_AGENT_MAX_CONTINUE', 6, hi=100))
             wall = number(self.env, 'PROXY_AGENT_MAX_WALL_S', 10800)
@@ -337,37 +343,48 @@ class Lane:
         # A single opt-in worker's exit must not opt in the entire Ready Pool;
         # queued candidate rows carry their own launcher version in their intent.
         env.pop('PROXY_LAUNCHER_V2', None)
+        self.jobfile.with_name('runtime-handoff').touch()  # stop custody may also outlive the worker
+        cmd = ['/bin/bash', helper('proxy-agent-stop.sh'), j['name'], str(rc), str(self.out), str(self.out) + '.delivery',
+               helper('proxy-run-state.py')]
         try:
-            cmd = ['/bin/bash', helper('proxy-agent-stop.sh'), j['name'], str(rc), str(self.out), str(self.out) + '.delivery']
-            subprocess.run(cmd, stdin=subprocess.DEVNULL, env=env, timeout=120)
+            subprocess.run(cmd, stdin=subprocess.DEVNULL, env=env, timeout=120, check=True)
+        except (OSError, subprocess.SubprocessError) as exc:
+            print('PROXY_AGENT_WARN reason=stop_settlement_' + type(exc).__name__, file=sys.stderr)
+            return 2  # no receipt; ownership is uncertain and must not be replayed
+        try:
             if j['type'] in CONVEYOR:
                 subprocess.run([*PY, helper('proxy-agent-notify.py'), 'stop', '--type', j['type'], '--brief', j['original_brief'],
                                 '--name', j['name'], '--model', j['model'], '--out', str(self.out), '--jsonl', str(self.jsonl), '--rc', str(rc)],
                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, env=env, timeout=45)
+            if env.get('PROXY_QUEUE_DRAIN', '1') != '0':
+                scope = ['--v2-lane', j['name']] if self.stop_reason == 'capacity-stop' else ['--v2-only']
+                subprocess.Popen([*PY, str(SCRIPTS / 'proxy-queue-drain.py'), 'drain', '--trigger', 'stop', '--name', j['name'], *scope],
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, start_new_session=True)
         except (OSError, subprocess.SubprocessError) as exc:
             print('PROXY_AGENT_WARN reason=stop_delivery_' + type(exc).__name__, file=sys.stderr)
-        finally:
-            atomic(Path(j['dir']) / 'receipt.json', {'rc': rc, 'marker': terminal_marker(self.out), 'reason': self.stop_reason})
-            subprocess.run(['tmux', 'wait-for', '-S', j['channel']], check=False, timeout=10)
+        atomic(Path(j['dir']) / 'receipt.json', {'rc': rc, 'marker': terminal_marker(self.out), 'reason': self.stop_reason})
+        return rc
 
 
 def main(jobfile):
     meta = jobfile.lstat()
     if not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.getuid() or meta.st_mode & 0o077:
         return 2
-    lane = Lane(json.loads(jobfile.read_text()), jobfile)
-    for sig in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):
-        signal.signal(sig, lambda _sig, _frame: lane.abort('signal', signal.SIGTERM))
-    rc = 2
-    try:
-        rc = lane.run()
-    except (OSError, ValueError, subprocess.SubprocessError) as exc:
-        print('PROXY_AGENT_FAILED reason=' + type(exc).__name__, file=sys.stderr)
-        lane.abort('worker_failed', signal.SIGTERM)
-    finally:
-        lane.stopping.set()
-        lane.finish(rc)
-    return rc
+    with lock(jobfile.with_name('worker.lock')):
+        if jobfile.with_name('cancelled').exists():
+            return 2
+        lane = Lane(json.loads(jobfile.read_text()), jobfile)
+        for sig in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):
+            signal.signal(sig, lambda _sig, _frame: lane.abort('signal', signal.SIGTERM))
+        rc = 2
+        try:
+            rc = lane.run()
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            print('PROXY_AGENT_FAILED reason=' + type(exc).__name__, file=sys.stderr)
+            lane.abort('worker_failed', signal.SIGTERM)
+        finally:
+            lane.stopping.set()
+        return lane.finish(rc)
 
 
 if __name__ == '__main__':

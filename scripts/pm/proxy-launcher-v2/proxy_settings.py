@@ -11,7 +11,7 @@ from proxy_pools import INK, first_line
 
 PM_PRETOOL = ('block-cto-mention-without-ladder', 'block-invalid-backlog-issue-create',
               'block-status-todo-without-ready-pool', 'block-missing-directive-contract-issue-create',
-              'block-modal-secret-create', 'block-raw-tmux-slot')
+              'block-modal-secret-create')
 COMPANION_ROLES = {'codex-diag-reviewer', 'codex-plan-reviewer', 'codex-code-reviewer', 'codex-qa-reviewer',
                    'codex-arch-reviewer', 'hd-planner', 'hd-builder', 'hd-proof-qa'}
 
@@ -30,8 +30,13 @@ def shared_hooks():
     if not all(any(s in h.get('command', '') for g in hooks for h in g['hooks']) for s in PM_PRETOOL):
         raise ValueError('PM_safety_hooks_incomplete')
     guards = HOME / '.claude/hooks'
+    slot_guard = guards / 'block-raw-tmux-slot.sh'
+    wrapper = guards / 'pretooluse-reason-wrapper.sh'
+    if not all(path.is_file() and os.access(path, os.R_OK) for path in (slot_guard, wrapper)):
+        raise ValueError('PM_slot_guard_missing')
     relay = HOME / '.local/share/master-of-panes/current/scripts/bulk_read_guard.py'
-    hooks += [hook('Bash', shlex.join(['bash', str(guards / 'block-force-push-rebase.sh')])),
+    hooks += [hook('Bash', shlex.join(['bash', str(wrapper), 'bash', str(slot_guard)])),
+              hook('Bash', shlex.join(['bash', str(guards / 'block-force-push-rebase.sh')])),
               hook('Bash', shlex.join(['bash', str(guards / 'pretooluse-reason-wrapper.sh'),
                                         str(guards / 'block-rm-rf-with-clean-next-hint.py')]))]
     bulk_cmd = shlex.join(['bash', '-c', 'if [ -f "$1" ]; then python3 -I "$1"; fi; exit 0', '_', str(relay)])

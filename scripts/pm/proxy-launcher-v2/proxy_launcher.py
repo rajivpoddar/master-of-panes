@@ -164,10 +164,10 @@ def run_root(env):
 
 
 @contextmanager
-def lock(path):
+def lock(path, *, nonblocking=False):
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with path.open('a') as f:
-        fcntl.flock(f, fcntl.LOCK_EX)
+        fcntl.flock(f, fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0))
         yield
 
 
@@ -202,7 +202,8 @@ def live_pools(env, *, exclude='', ps_text=None):
         value = read_json(path)
         if value.get('offer_until', 0) > time.time():
             pm += 1  # a bounded PM offer also consumes the burst estimate
-        if value.get('pool') and any(pid_live(value.get(key)) for key in ('launcher_pid', 'worker_pid')):
+        if value.get('pool') and (value.get('worker_unconfirmed') or any(
+                pid_live(value.get(key)) for key in ('launcher_pid', 'worker_pid'))):
             active = root.parent / path.stem / 'active/token'
             try:
                 if active.read_text().strip() == value.get('token'):
@@ -244,7 +245,8 @@ def review(args, action):
 
 
 def state(args, action, extra=(), *, check=True, capture_out=False):
-    env = {**os.environ, 'PROXY_AGENT_NAME': args.name}
+    env = {**os.environ, 'PROXY_AGENT_NAME': args.name, 'PROXY_LAUNCHER_V2': '1',
+           'PROXY_AGENT_LAUNCHER': str(SCRIPTS / 'proxy-agent-v2.sh')}
     if args.resume:
         env['PROXY_RESUME_ORIGINAL'] = str(args.original)
     else:
@@ -404,7 +406,7 @@ def stage_job(args, req, model, cwd, out, receipt):
            'brief': str(args.brief), 'original_brief': str(args.original), 'out': str(out), 'log': str(out.with_suffix('.log')),
            'jsonl': str(out.with_suffix('.jsonl')), 'model': identity(model), 'model_arg': model_arg(model),
            'nested': nested_models(req, model), 'pm_role': req.pm_role, 'max_turns': args.max_turns, 'token': args.token,
-           'channel': 'proxy-v2-' + args.token, 'review_receipt': receipt, 'agent_doc': str(agent_doc(args.role, cwd)), 'env': context}
+           'review_receipt': receipt, 'agent_doc': str(agent_doc(args.role, cwd)), 'env': context}
     atomic(job_dir / 'job.json', job)
     return job
 
@@ -426,6 +428,37 @@ def check_segment(path):
             raise Refusal(75, 'continuation_capacity ' + str(d.reasons))
         atomic(reservation, {**current, 'worker_pid': os.getppid()})
     return 0
+
+
+def await_worker(pane, job_dir, env):
+    """Return a receipt, definitive pre-runtime exit, or uncertainty. Never kill a lane."""
+    deadline = time.monotonic() + number(env, 'PROXY_AGENT_WORKER_WAIT_S', 11100, lo=0.1, hi=86400)
+    while True:
+        terminal = read_json(job_dir / 'receipt.json')
+        if type(terminal.get('rc')) is int:
+            return terminal, 'receipt'
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return {}, 'worker_wait_deadline'
+        try:
+            listing = capture(['tmux', 'list-panes', '-a', '-F', '#{pane_id} #{pane_dead}'],
+                              timeout=min(remaining, 3), env=env, check=True).stdout.splitlines()
+        except (OSError, subprocess.SubprocessError):
+            return {}, 'worker_pane_unconfirmed'
+        if pane + ' 0' not in listing:
+            try:
+                with lock(job_dir / 'worker.lock', nonblocking=True):
+                    terminal = read_json(job_dir / 'receipt.json')
+                    if type(terminal.get('rc')) is int:
+                        return terminal, 'receipt'
+                    if (job_dir / 'runtime-handoff').exists():
+                        return {}, 'worker_runtime_unconfirmed'
+                    # Fence a late start before the caller retires the run token.
+                    (job_dir / 'cancelled').touch()
+                    return {}, 'worker_exited_before_receipt'
+            except BlockingIOError:
+                return {}, 'worker_still_owns_job'
+        time.sleep(min(0.5, max(0, deadline - time.monotonic())))
 
 
 def start(args, req, argv, handoff):
@@ -471,7 +504,7 @@ def start(args, req, argv, handoff):
     job = stage_job(args, req, model, cwd, out, receipt)
     rung = (3 if req.role == 'hd-builder' else 2) if req.tier == 2 else 1
     state(args, 'start', ['--type', req.role, '--brief', str(args.brief), '--cwd', str(cwd), '--out', str(out),
-                          '--model', identity(model), '--pm-role', str(int(req.pm_role)), '--rung', str(rung),
+                          '--model', job['model'], '--model-arg', job['model_arg'], '--pm-role', str(int(req.pm_role)), '--rung', str(rung),
                           '--lane-started-at', env.get('PROXY_LANE_STARTED_AT', ''), '--predecessor', env.get('PROXY_PREDECESSOR', ''),
                           '--predecessor-out', env.get('PROXY_PREDECESSOR_OUT', ''), '--inherited-head', env.get('PROXY_INHERITED_HEAD', ''),
                           '--escalations', env.get('PROXY_ESCALATIONS', '')])
@@ -479,13 +512,35 @@ def start(args, req, argv, handoff):
         note(f'metering model={model} pool=spark cost_usd=0.00')
     command = shlex.join([*PY, str(SCRIPTS / 'proxy_worker.py'), str(Path(job['dir']) / 'job.json')])
     label = 'px-' + args.name.removeprefix('proxy-')
-    window = capture(['tmux', 'new-window', '-d', '-P', '-F', '#{window_id}', '-t', env.get('PROXY_AGENT_TMUX_SESSION', '0'),
-                      '-n', label, '-c', str(cwd), command], check=True).stdout.strip()
-    handoff.append(window)
-    subprocess.run(['tmux', 'set-option', '-w', '-t', window, '@proxy_name', args.name], check=False)
-    subprocess.run(['tmux', 'wait-for', job['channel']], check=False)
-    terminal = read_json(Path(job['dir']) / 'receipt.json')
-    rc = terminal.get('rc') if type(terminal.get('rc')) is int else 2
+    job_dir = Path(job['dir'])
+    handoff.append(job_dir)  # tmux may create the pane even if its reply is lost
+    try:
+        pane = capture(['tmux', 'new-window', '-d', '-P', '-F', '#{pane_id}', '-t', env.get('PROXY_AGENT_TMUX_SESSION', '0'),
+                        '-n', label, '-c', str(cwd), command], env=env, check=True).stdout.strip()
+        if not re.fullmatch(r'%\d+', pane):
+            raise ValueError('pane_unavailable')
+    except (OSError, ValueError, subprocess.SubprocessError):
+        terminal, outcome = {}, 'worker_handoff_unconfirmed'
+    else:
+        try:
+            capture(['tmux', 'set-option', '-w', '-t', pane, '@proxy_name', args.name], timeout=3, env=env)
+        except (OSError, subprocess.SubprocessError):
+            pass  # the label is observability only; the pane ID owns the wait
+        terminal, outcome = await_worker(pane, job_dir, env)
+    if not terminal:
+        released = False
+        try:
+            if outcome == 'worker_exited_before_receipt':
+                released = state(args, 'abandon', ['--rc', '2'], check=False).returncode == 0
+            with lock(reservation.parent / 'admission.lock', nonblocking=True):
+                current = read_json(reservation)
+                if current.get('token') == args.token:
+                    atomic(reservation, {} if released else {**current, 'worker_unconfirmed': True})
+        except (OSError, subprocess.SubprocessError):
+            note('WARN reason=worker_reconcile_incomplete')
+        note(f'{outcome} lane={args.name} job={job_dir} custody={"released" if released else "retained"}')
+        return 2
+    rc = terminal['rc']
     if rc == 0 and terminal.get('marker') in {'DONE', 'HANDOFF'} and not req.pm_role:
         cleanup(cwd, args.name)
     print(f'PROXY_AGENT_DONE rc={rc} type={req.role} model={identity(model)} window={sizing(model)[0]} out={out} log={job["log"]}', flush=True)

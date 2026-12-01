@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
 # Wrapper-exit completion relay. Fail open; preserve a local delivery receipt.
 set -u
-[[ $# == 4 ]] || exit 0
+[[ $# == 4 || $# == 5 ]] || exit 0
 name=$1 rc=$2 out=$3 receipt=$4
+# V2 passes the run-state helper from its own code bundle and owns its queue wake.
+state_helper=${5:-"$HOME/.claude/scripts/proxy-run-state.py"}
 RESULT_STATUS=''; RESULT_HEAD=''; RESULT_VERDICT=''; RESULT_REASON=''; RESULT_JSON=''; RESULT_MSGJSON=''
 reason=''; stop_why=''; frag=''
 if [[ "$rc" == 75 && "${PROXY_AGENT_STOP_REASON:-}" == capacity-stop ]]; then
   reason=capacity-stop
   result='CAPACITY: Spark capacity admission refused'
+  [[ $# == 4 ]] || result='CAPACITY: proxy segment admission refused'
   display="$result"
   details=''
 else
@@ -46,7 +49,7 @@ case "$RESULT_STATUS" in
     frag="head=${RESULT_HEAD:-UNKNOWN} reason=$RESULT_REASON"
     if [[ "$result" == 'RESULT UNAVAILABLE reason=no_final_result_line' ]]; then display='RESULT UNSTRUCTURED'; else frag="result=UNSTRUCTURED $frag"; fi;;
 esac
-if python3 -I "$HOME/.claude/scripts/proxy-run-state.py" quota --out "$out" --log "${PROXY_AGENT_STOP_LOG:-}" --jsonl "${PROXY_AGENT_STOP_JSONL:-}"; then
+if python3 -I "$state_helper" quota --out "$out" --log "${PROXY_AGENT_STOP_LOG:-}" --jsonl "${PROXY_AGENT_STOP_JSONL:-}"; then
   reason=quota
 fi
 # Disk-watchdog stop (Rajiv C0ALZJHGE49 thread 1795448835.183169). The watchdog writes a tiny marker file next to the lane log;
@@ -96,13 +99,13 @@ if [[ -n "${PROXY_AGENT_RUN_TOKEN:-}" && -n "${PROXY_AGENT_RUN_NAME:-}" ]]; then
   elif [[ "$rc" != 0 ]]; then
     status=failed
   fi
-  python3 -I "$HOME/.claude/scripts/proxy-run-state.py" finish --name "$PROXY_AGENT_RUN_NAME" --token "$PROXY_AGENT_RUN_TOKEN" --model "${PROXY_AGENT_STOP_MODEL:-}" --rc "$rc" --reason "$status" --result "$display" \
+  python3 -I "$state_helper" finish --name "$PROXY_AGENT_RUN_NAME" --token "$PROXY_AGENT_RUN_TOKEN" --model "${PROXY_AGENT_STOP_MODEL:-}" --rc "$rc" --reason "$status" --result "$display" \
     --result-status "$RESULT_STATUS" --result-json "$RESULT_JSON" --head "$RESULT_HEAD" \
-    || printf 'PROXY_AGENT_WARN reason=run_state_finish_failed\n' >&2
+    || { printf 'PROXY_AGENT_WARN reason=run_state_finish_failed\n' >&2; [[ $# == 4 ]] || exit 2; }
 fi
 # Launch queue (Rajiv D0AMF0XE6TS thread 1795760160.752879): every proxy stop frees capacity, so drain the queue. Runs after `finish`, detached,
 # never blocks or fails the stop (rule 50: fail open); the drainer scrubs this lane's run identity from the env it hands to a relaunch.
-if [[ "${PROXY_QUEUE_DRAIN:-1}" != 0 && -f "$HOME/.claude/scripts/proxy-queue-drain.py" ]]; then
+if [[ $# == 4 && "${PROXY_QUEUE_DRAIN:-1}" != 0 && -f "$HOME/.claude/scripts/proxy-queue-drain.py" ]]; then
   ( nohup python3 -I "$HOME/.claude/scripts/proxy-queue-drain.py" drain --trigger stop --name "${PROXY_AGENT_RUN_NAME:-$name}" \
       > /dev/null 2>&1 < /dev/null & ) 2>/dev/null || true
 fi

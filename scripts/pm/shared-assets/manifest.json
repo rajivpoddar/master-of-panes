@@ -1134,7 +1134,7 @@
       "dependency_status": "closed",
       "mode": 493,
       "ownership_class": "shared-claude-proxy-launcher",
-      "sha256": "6ebe22177099f7851de99d430bd177c3f2eed4809ab01791ea762d8d455706db",
+      "sha256": "974fb64c1f6ed23b16094319463fb15a96307167cd2a4d7e93ffbff0d2cf0a17",
       "source_path": "claude/scripts/proxy-agent-stop.sh"
     },
     {
@@ -1233,7 +1233,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-proxy-launcher",
-      "sha256": "129146d7ca04bcbacda462611c70aba1b127b8a63304aebb33fa189da6153b54",
+      "sha256": "b7a9476f259ec0fe65e5f7dacc28823eb9762c5a5b371c77f51cd5afd727ce18",
       "source_path": "claude/scripts/proxy-run-state.py"
     },
     {

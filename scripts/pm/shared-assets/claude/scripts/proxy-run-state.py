@@ -220,13 +220,16 @@ def ref_args(data):
     return extra
 
 def resume_command(name, spec, data):
-    launcher = shlex.quote(os.environ.get('PROXY_AGENT_LAUNCHER') or str(Path.home() / '.claude/scripts/proxy-agent.sh'))
+    launcher = os.environ.get('PROXY_AGENT_LAUNCHER') or str(Path.home() / '.claude/scripts/proxy-agent.sh')
     brief = spec.get('brief') or data.get('brief') or ''
     typ = spec.get('type') or data.get('type') or ''
+    env, model = [], data['model']
+    if data.get('launcher_v2'):
+        env = ['PROXY_LAUNCHER_V2=1']
+        launcher, brief, model = data['launcher_v2'], data['original_brief'], data['model_arg']
     # Expose argv[1] to queue consumers while resuming the manifest-owned lane.
-    prefix = (shlex.quote(typ) + ' ' + shlex.quote(brief) + ' ') if typ and brief else ''
-    return ('env PROXY_AGENT_NAME=' + shlex.quote(name) + ' ' + launcher + ' ' + prefix
-            + '--resume ' + shlex.quote(name) + ' --model ' + shlex.quote(str(data['model'])))
+    prefix = [typ, brief] if typ and brief else []
+    return shlex.join(['env', 'PROXY_AGENT_NAME=' + name, *env, launcher, *prefix, '--resume', name, '--model', str(model)])
 
 
 def relaunch_row(name, spec, data, why, cmd='', low=''):
@@ -238,6 +241,11 @@ def relaunch_row(name, spec, data, why, cmd='', low=''):
     cmd = cmd or spec.get('cmd') or ''
     relaunch = {'state': 'CAPACITY_WAIT', 'name': name, 'type': spec.get('type') or data.get('type') or '', 'brief': spec.get('brief') or data.get('brief') or '',
                 'argv': spec.get('argv') or [], 'env': spec.get('env') or {}, 'model_args': spec.get('model_args') or [], 'cwd': spec.get('cwd') or '', 'cmd': cmd}
+    if data.get('launcher_v2') and '--resume' in shlex.split(cmd):
+        words = shlex.split(cmd)
+        argv = words[words.index(data['launcher_v2']) + 1:]
+        relaunch.update(brief=data['original_brief'], cwd=data['cwd'], argv=argv,
+                        env={**relaunch['env'], 'PROXY_LAUNCHER_V2': '1'}, model_args=model_args(argv))
     if low: relaunch['reason'] = 'disk_low'
     evidence = {'relaunch': relaunch, 'refused_at': data.get('finished_at') or now_iso(), 'refused_rc': data.get('exit_rc') or data.get('rc') or '',
                 'reason': why, 'model': data.get('model') or ''}
@@ -331,6 +339,7 @@ def main():
     p.add_argument('--log', default='')
     p.add_argument('--jsonl', default='')
     p.add_argument('--model', default='')
+    p.add_argument('--model-arg', default='')
     p.add_argument('--rc', default='')
     p.add_argument('--reason', default='')
     p.add_argument('--result', default='RESULT UNSTRUCTURED reason=no_final_result_line')
@@ -540,6 +549,8 @@ def main():
         data = {'name': a.name, 'type': a.type, 'pm_role': a.pm_role, 'brief': a.brief, 'original_brief': str(saved),
                 'cwd': str(cwd), 'cwd_identity': [st.st_dev, st.st_ino], 'git_identity': worktree_identity(cwd), 'out': a.out,
                 'model': a.model, 'started_at': datetime.datetime.now(datetime.timezone.utc).isoformat(), 'token': a.token}
+        if a.model_arg:
+            data.update(model_arg=a.model_arg, launcher_v2=os.environ['PROXY_AGENT_LAUNCHER'])
         deadline = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=minutes)).isoformat()
         data['expected_minutes'] = minutes
         # role/rung/lane_started_at/escalations are read by proxy-escalate.py at stop time.

@@ -280,9 +280,11 @@ sys.exit({helper_rc})
     monkeypatch.setattr(launcher.tempfile, 'mkdtemp', lambda **_: str(jobdir))
 
     def capture(command, **_kw):
-        assert command[:2] == ['tmux', 'new-window']
-        assert json.loads((jobdir / 'job.json').read_text())['review_receipt'] == 'fixture-review-receipt'
-        return SimpleNamespace(stdout='@fixture')
+        if command[:2] == ['tmux', 'new-window']:
+            assert json.loads((jobdir / 'job.json').read_text())['review_receipt'] == 'fixture-review-receipt'
+            return SimpleNamespace(stdout='%7')
+        assert command[:2] == ['tmux', 'set-option']
+        return SimpleNamespace(stdout='')
 
     original_run = subprocess.run
     monkeypatch.setattr(launcher, 'capture', capture)
