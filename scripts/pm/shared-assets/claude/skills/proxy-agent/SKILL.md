@@ -1,6 +1,6 @@
 ---
 name: proxy-agent
-description: Proxy launcher (out-of-process PM agents via CLIProxyAPI) that Skill(launch-agent) calls whenever the live in-process count is at or above env PM_SUBAGENT_CAP (every launch while the cap is 0). Runs a file-based PM agent out of process while the PM stays on direct Claude. Do not use this as the entry point — Skill(launch-agent) comes first. Every due 12b launches here, never in-process, burn-cap exempt (S147; launch-agent step 3). Runs are named peer sessions steerable with native SendMessage; safety hooks stay on.
+description: Proxy launcher (out-of-process PM agents via CLIProxyAPI) that Skill(launch-agent) calls for every launch (burn-only, no cap: Rajiv D0AMF0XE6TS ts 1796094323.538239). Runs a file-based PM agent out of process while the PM stays on direct Claude. Do not use this as the entry point — Skill(launch-agent) comes first. Every due 12b launches here, never in-process, burn-cap exempt (S147; launch-agent step 3). Runs are named peer sessions steerable with native SendMessage; safety hooks stay on.
 ---
 
 # proxy-agent
@@ -10,6 +10,7 @@ Source: Rajiv, DM D0AMF0XE6TS thread 1794087326.732679:
 - ts 1794103421.702049: "create a skill for the proxy subagents and wire it up in buddhi."
 
 Buddhi rule: S120/S154: new work starts at `Skill(launch-agent)`, which reads env `PM_SUBAGENT_CAP` (the single source for the in-process cap; see that skill, the buddhi holds no number) and calls this skill whenever live in-process PM subagents are at or above it (every launch while the cap is 0, per Rajiv ts 1795182584.697179). Every due 12b comes here via proxy-agent.sh, never in-process (S147; launch-agent step 3).
+**[HIGH] Burn-only (Rajiv ts 1796094323.538239; CTO C0ALZJHGE49 ts 1796096849.358499):** PM_SUBAGENT_CAP no longer gates anything. On rc 73 `IN_PROCESS_AVAILABLE type=… burn=… ceiling=…`, launch the same eligible brief once as an in-process Agent (no cap/live/slot check). On rc 74, use the existing queue receipt. Exempt routes are unchanged (12b, hd-proof-qa and other proxy-only types).
 
 ## [HIGH] Model routing = THREE levels (deployed 2026-11-22 22:30 IST; Rajiv C0ALZJHGE49 thread 1795351517.305319, ts 1795354409.166279 / 1795355545.905379; "grok can be used for top whenever it's available")
 Supersedes the PLAN/TOP/REVIEW/MID/LIGHT/BUILD1-3/PROOF1-2 lists below (kept for history).
@@ -86,7 +87,7 @@ Each run is a named peer session (`--name`). Find it with `ListAgents` under "Pe
 
 ## Moving open PRs (the conveyor)
 
-The Who column is the agent type. Launch each role in the table through `Skill(launch-agent)`, which picks the transport from env `PM_SUBAGENT_CAP` (proxy-agent.sh whenever the cap is reached, including cap 0); do not call the Agent tool directly.
+The Who column is the agent type. Launch each role in the table through `Skill(launch-agent)`, which always calls proxy-agent.sh; rc 73 means launch the same brief in-process once (burn-only); do not call the Agent tool directly.
 | PR state | Next action | Who |
 |---|---|---|
 | rework (12b / Codex / CTO block) | `hd-builder` / `PR:` / `PLAN:` | proxy agent; escalate with `--rung N` |

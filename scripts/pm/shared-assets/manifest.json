@@ -33,7 +33,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-builder-agents",
-      "sha256": "11a11cf7ee427f7b040861b2608b14dfed3f13f5dfa21537c53029d50bfb7e2d",
+      "sha256": "f2edc3d15b93ef36b86b33fe3809980d14d089169434a6e32d0471c758ec6ea4",
       "source_path": "claude/agents/hd-builder.md"
     },
     {
@@ -42,7 +42,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-planning-agents",
-      "sha256": "b8781c204b1ab8583fd7b0ca5dfdfab64860c07e0f110b2c364b85fc016c16d7",
+      "sha256": "32af066152f33f8007f4ea46f463153f965df6de07c997069ece831e914961cc",
       "source_path": "claude/agents/hd-planner.md"
     },
     {
@@ -1946,7 +1946,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-proxy-skill",
-      "sha256": "db724b23eea3bed75d5e73d61bbc4c839be60b744e2ead1876299451ddb697c6",
+      "sha256": "5704e7ca8b203895628ae54f4e4a47c9f94bbf1b0a2e1d3ad7bf5ab3837d44b4",
       "source_path": "claude/skills/proxy-agent/SKILL.md"
     },
     {
