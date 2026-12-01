@@ -12,6 +12,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import re
 import subprocess
 import tempfile
 import unittest
@@ -281,6 +282,10 @@ class Stub:
                 blob += "-drifted"
             if ref in w.get("drifted_refs", ()):
                 blob += "-drifted-at-ref"
+            # (path, ref) pairs whose blob differs at that ref only, e.g. the
+            # ci-dummy.yml blob at an old merge base that main has since changed.
+            if (rel, ref) in w.get("drifted_path_refs", ()):
+                blob += "-changed-on-main-since"
             if ref == CONTROL_PLANE_WORKFLOW_SHA and rel in w.get("changed_workflow_paths", ()):
                 blob += "-changed-by-pr"
             content = base64.b64encode(RULES if rel.endswith("rules.json") else b"x").decode()
@@ -540,6 +545,7 @@ class SiteExemptionTests(unittest.TestCase):
         stub = install({
             "pr": fixture_pr,
             "main": ADVANCED_MAIN,
+            "compare_status": "ahead",
             "workflow_parent": ADVANCED_MAIN,
             "workflow_head": SITE_HEAD,
             "site_runs": [site_run_row],
@@ -629,6 +635,7 @@ class ControlPlaneExemptionTests(unittest.TestCase):
         world = {
             "pr": control_plane_pr(),
             "main": CONTROL_PLANE_MAIN,
+            "compare_status": "ahead",
             "site_runs": [control_plane_exemption_run()],
             "control_plane_jobs": control_plane_exemption_jobs(),
             "site_log": control_plane_exemption_log(),
@@ -816,6 +823,85 @@ class ControlPlaneExemptionTests(unittest.TestCase):
             with self.assertRaises(parent.Refusal) as ctx:
                 parent.merge(CONTROL_PLANE_PR, CONTROL_PLANE_HEAD)
             self.assertIn("WORKFLOW_MISSING workflow=ci.yml", str(ctx.exception))
+
+
+CI_DUMMY = ".github/workflows/ci-dummy.yml"
+
+
+class WorkflowChangedOnMainSinceMergeBaseTests(unittest.TestCase):
+    """#15554@0a200f34 / #15541@40d27d35: the executed ci-dummy.yml blob equals the
+    synthetic merge's FIRST PARENT on main, but differs from the logged merge base,
+    which predates main's #15552 workflow repin. The workflow/classifier/rules
+    comparison must use the verified main parent, not the stale merge base."""
+
+    setup_world = ControlPlaneExemptionTests.setup_world
+
+    def assert_falls_through(self, **overrides):
+        # Hermetic: assert on the exemption verifier itself, so a refusal never
+        # reaches the paid-CI lookup or the S173 re-admit path (real git fetch).
+        self.setup_world(**overrides)
+        self.assertIsNone(merge.control_plane_classifier_exemption(control_plane_pr()))
+
+    def stale_world(self, **overrides):
+        world = {"drifted_path_refs": {(CI_DUMMY, CONTROL_PLANE_BASE)}}
+        world.update(overrides)
+        return world
+
+    def test_workflow_blob_changed_on_main_since_merge_base_is_accepted(self):
+        self.setup_world(**self.stale_world())
+        result = merge.merge(CONTROL_PLANE_PR, CONTROL_PLANE_HEAD)
+        self.assertEqual(result["status"], "READY_TO_MERGE")
+        for slot in ("ci.yml", "e2e.yml"):
+            self.assertEqual(result["workflows"][slot]["exempt"], "control_plane_only")
+            self.assertEqual(result["workflows"][slot]["workflow_sha"], CONTROL_PLANE_WORKFLOW_SHA)
+
+    def test_latest_successful_attempt_is_accepted_over_older_failed_run(self):
+        # #15541: run 46697734649 attempt 2 success; run 46660663608 attempt 1 failed.
+        latest = dict(control_plane_exemption_run(), run_attempt=2)
+        older = dict(control_plane_exemption_run(), id=CONTROL_PLANE_RUN_ID - 1000,
+                     conclusion="failure")
+        self.setup_world(**self.stale_world(site_runs=[older, latest]))
+        result = merge.merge(CONTROL_PLANE_PR, CONTROL_PLANE_HEAD)
+        self.assertEqual(result["status"], "READY_TO_MERGE")
+        self.assertEqual(result["workflows"]["ci.yml"]["attempt"], 2)
+
+    def test_tip_ahead_of_parent_on_main_history_is_accepted(self):
+        tip = "d4e5f6a7" + "b" * 32
+        self.setup_world(**self.stale_world(main=tip, compare_statuses={tip: "behind"}))
+        self.assertEqual(merge.merge(CONTROL_PLANE_PR, CONTROL_PLANE_HEAD)["status"],
+                         "READY_TO_MERGE")
+
+    def test_pr_modified_workflow_is_still_refused(self):
+        # The PR itself changed ci-dummy.yml: it differs from the main parent too.
+        self.assert_falls_through(**self.stale_world(changed_workflow_paths=[CI_DUMMY]))
+
+    def test_pr_modified_rules_are_still_refused(self):
+        self.assert_falls_through(**self.stale_world(
+            changed_workflow_paths=["scripts/ci/change-scope-rules.json"]))
+
+    def test_untrusted_parent_is_still_refused(self):
+        tip = "9a8b7c6d" + "e" * 32
+        for status in ("diverged", "ahead", "identical"):
+            with self.subTest(tip_status=status):
+                self.assert_falls_through(**self.stale_world(
+                    main=tip, compare_statuses={tip: status}))
+
+    def test_parent_not_ahead_of_merge_base_is_still_refused(self):
+        for status in ("behind", "diverged", "identical"):
+            with self.subTest(status=status):
+                self.assert_falls_through(**self.stale_world(compare_status=status))
+
+    def test_workflow_drift_at_the_main_parent_is_still_refused(self):
+        self.assert_falls_through(**self.stale_world(
+            drifted_path_refs={(CI_DUMMY, CONTROL_PLANE_BASE),
+                               (CI_DUMMY, CONTROL_PLANE_MAIN)}))
+
+    def test_product_path_and_wrong_head_and_untrusted_digest_still_refuse(self):
+        self.assert_falls_through(**self.stale_world(control_plane_files=[
+            {"filename": "docs/merge-gate.md"}, {"filename": "app/page.tsx"}]))
+        self.assert_falls_through(**self.stale_world(workflow_head="0" * 40))
+        self.assert_falls_through(**self.stale_world(site_log=control_plane_exemption_log(
+            receipt={"rules_sha256": "f" * 64})))
 
 
 class AppTestOnlyCompatibilityTests(unittest.TestCase):
@@ -1111,8 +1197,29 @@ class NativeEventBindingTests(unittest.TestCase):
         run_row, scope, pull = fixture["run"], fixture["scope"], fixture["pr"]
         expected_scope = "site" if fixture["number"] == 10522 else "control_plane_only"
 
+        # The site path now verifies an advanced first parent through
+        # merge_parent_base (compare + main tip). The recorded runs predate that
+        # check, so model main's tip at run time as the recorded first parent.
+        workflow_commit = fixture["responses"][
+            next(key for key in fixture["responses"] if key.startswith("git/commits/"))]
+        first_parent = workflow_commit["parents"][0]["sha"]
+        # Key the derived reads off the PRISTINE recorded base, so fixtures that
+        # corrupt or drop the logged BASE_SHA still hit unrecorded reads (refuse).
+        pristine = next(row for row in self.fixtures if row["number"] == fixture["number"])
+        base_logged = re.search(r"BASE_SHA: *(\w{40})", pristine["log"]).group(1)
+        derived = {}
+        if first_parent != base_logged:
+            derived = {f"compare/{base_logged}...{first_parent}": {"status": "ahead"},
+                       "git/ref/heads/main": {"object": {"sha": first_parent}}}
+
         def api(path):
             calls.append(("GET", path))
+            if path in derived:
+                return copy.deepcopy(derived[path])
+            if path not in fixture["responses"] and first_parent != base_logged:
+                # Recorded runs had identical workflow/classifier/rules blobs at
+                # the merge base and at the advanced first parent.
+                path = path.replace(f"ref={first_parent}", f"ref={base_logged}")
             if path not in fixture["responses"]:
                 raise merge.Refusal("UNRECORDED_READ")
             row = copy.deepcopy(fixture["responses"][path])

@@ -764,18 +764,18 @@ def classifier_exemption(pr, workflow, run, scope, expected_scope="control_plane
         return None
     commit_parent_rows = commit_parents(workflow_sha)
     parents = [parent["sha"] for parent in commit_parent_rows]
-    trusted_base = base_sha
-    if workflow == SITE_EXEMPTION_WORKFLOW and expected_scope in ("site", "control_plane_only"):
-        # BASE_SHA is the common merge base, while GitHub's synthetic merge
-        # commit first parent is the current base-branch tip. Main may advance
-        # between those points; bind the second parent to the exact PR head.
-        if (len(parents) != 2 or not HEX40.match(parents[0])
-                or parents[1] != head_sha):
-            return None
-    else:
-        trusted_base = merge_parent_base(base_sha, head_sha, commit_parent_rows)
-        if trusted_base is None:
-            return None
+    # BASE_SHA is the common merge base, while GitHub's synthetic merge commit is
+    # built on the base-branch tip at build time. Main may advance in between and
+    # change the workflow/classifier/rules blobs (PRs #15554 and #15541: #15552
+    # repinned ci-dummy.yml after both merge bases). The trust reference is
+    # therefore the merge's FIRST PARENT, accepted only when merge_parent_base
+    # verifies it: second parent is the exact PR head, and the first parent is
+    # the merge base itself or a strict descendant that is on the verified main
+    # history. A PR that edits any compared file still differs from that parent.
+    # The same authority serves ci.yml, ci-dummy.yml and every exemption scope.
+    trusted_base = merge_parent_base(base_sha, head_sha, commit_parent_rows)
+    if trusted_base is None:
+        return None
     workflow_path = f".github/workflows/{workflow}"
     control_plane = workflow == SITE_EXEMPTION_WORKFLOW and expected_scope == "control_plane_only"
     classifier_self_edit = False
