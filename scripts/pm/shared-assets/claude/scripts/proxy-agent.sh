@@ -3089,6 +3089,8 @@ fi
 # Resolve once, after selection (including fallback and the default Pi conversion).
 # The dry run and the real Claude/Pi launch use this same policy.
 read -r MODEL_ID WINDOW MAX_OUT < <(resolve_model "$MODEL")
+LAUNCH_HARNESS=claude
+if [[ "$MODEL_ID" == pi/inkling-2-mini ]]; then LAUNCH_HARNESS=pi; fi
 # Rajiv: only Inkling slots are supposed to be fenced (both launch routes).
 FENCE_ON=0
 # Rajiv C0ALZJHGE49 thread 1795941578.477919, ts 1796057406.193279 ("start queued up work with claude code on inkling unfenced") and
@@ -3327,7 +3329,7 @@ if [[ "${PROXY_AGENT_NAME:-}" == *heartbeat* || "${PROXY_AGENT_NAME:-}" == *hour
 # lane-authored text, so it cannot lift the read-only lane's CI admission deny. Read-only helpers stay denied pm-admit-ci.sh; admission runs
 # through the existing trusted owner (the PM pane or its in-process agent), never a read-only proxy lane.
 WRITE_FENCE_PROFILE=$(
-HELPER_READONLY="$_HELPER_READONLY" PROXY_AGENT_TYPE_FOR_SANDBOX="$TYPE" python3 - "/Users/rajiv/Downloads/projects/heydonna-app/.claude/settings.json" "$SAFETY_SETTINGS" "$FENCE_ON" "$MODEL_ID" <<'PY'
+HELPER_READONLY="$_HELPER_READONLY" PROXY_AGENT_TYPE_FOR_SANDBOX="$TYPE" python3 - "/Users/rajiv/Downloads/projects/heydonna-app/.claude/settings.json" "$SAFETY_SETTINGS" "$FENCE_ON" "$MODEL_ID" "$LAUNCH_HARNESS" <<'PY'
 import json, sys
 src, out = sys.argv[1], sys.argv[2]
 want = ("block-cto-mention-without-ladder", "block-invalid-backlog-issue-create",
@@ -3435,7 +3437,7 @@ excluded_commands = [
 # sandbox. Native Inkling uses the same macOS write-only rules as the Pi shim,
 # applied before Claude Code starts and inherited by all its descendants.
 _fence_on = sys.argv[3] == "1"
-_native_fence = _fence_on and sys.argv[4:] == ["inkling-2-mini"]
+_native_fence = _fence_on and sys.argv[4] == "inkling-2-mini"
 if _native_fence:
     roots = sorted({os.path.realpath(path) for path in allow_write})
     if not roots or "/" in roots:
@@ -3444,11 +3446,10 @@ if _native_fence:
           '(allow file-write-data (literal "/dev/null"))', sep="\n")
     for root in roots:
         print(f"(allow file-write* (subpath {json.dumps(root, ensure_ascii=False)}))")
-# Override the user settings in this lane's --settings file. Bash must give the
-# wait helper time to report its receipt before the harness times out (longest
-# documented helper deadline: 7200s). Leave other model routes unchanged.
-claude_timeout_env = ({"env": {"BASH_MAX_TIMEOUT_MS": "7500000", "BASH_DEFAULT_TIMEOUT_MS": "7500000"}}
-                      if sys.argv[4].startswith(("claude-", "ultra/claude-")) else {})
+# Claude Code owns Bash regardless of model. Let an explicit timeout outlive
+# the wait helper's longest documented deadline (7200s); keep the ordinary default.
+claude_timeout_env = ({"env": {"BASH_MAX_TIMEOUT_MS": "7500000"}}
+                      if sys.argv[5] == "claude" else {})
 json.dump({**claude_timeout_env, "hooks": {"PreToolUse": keep},
            "permissions": {"deny": deny},
            "sandbox": {
@@ -3591,7 +3592,7 @@ NAME="${PROXY_AGENT_NAME:-proxy-$TYPE-$STAMP}"
 CLAUDE_BIN="$(command -v claude)"
 # Pi uses the same brief and agent doc, but needs an explicit filesystem-policy flag
 # and explicit skill paths instead of Claude Code's --settings/--plugin-dir behavior.
-if [[ "$MODEL_ID" == pi/inkling-2-mini ]]; then
+if [[ "$LAUNCH_HARNESS" == pi ]]; then
   CLAUDE_BIN="$HOME/.claude/scripts/pi-lane/claude"
   ARGS+=(--proxy-filesystem-fence "$SAFETY_SETTINGS")
   if [[ "$PM_ROLE" == "1" ]]; then

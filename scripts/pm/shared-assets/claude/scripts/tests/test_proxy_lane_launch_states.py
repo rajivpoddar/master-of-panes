@@ -29,6 +29,7 @@ FAKE_CLAUDE = '''#!/usr/bin/env python3
 import json, os, sys, time
 prompt = sys.stdin.read()
 open(os.path.join(os.environ['HOME'], 'prompt-seen.txt'), 'w').write(prompt)
+open(os.path.join(os.environ['HOME'], 'executable-seen.txt'), 'w').write(os.path.realpath(sys.argv[0]))
 with open(sys.argv[sys.argv.index('--settings') + 1]) as settings:
     open(os.path.join(os.environ['HOME'], 'settings-seen.json'), 'w').write(settings.read())
 name = sys.argv[sys.argv.index('--name') + 1]
@@ -74,9 +75,9 @@ def lab(tmp_path):
     subprocess.run(['tmux', 'kill-session', '-t', '=' + session], capture_output=True)
 
 
-def launch(lab, name, *extra, env=None):
+def launch(lab, name, *extra, env=None, lane_type='test'):
     tmp, _home, base = lab
-    return subprocess.run(['bash', str(WRAPPER), 'test', str(tmp / 'brief.md'), '--out', str(tmp / f'{name}.md'), *extra],
+    return subprocess.run(['bash', str(WRAPPER), lane_type, str(tmp / 'brief.md'), '--out', str(tmp / f'{name}.md'), *extra],
                           env={**base, 'PROXY_AGENT_NAME': name, **(env or {})}, capture_output=True, text=True, timeout=240)
 
 
@@ -114,18 +115,38 @@ def test_a_launched_lane_goes_queued_running_done_and_its_result_block_reaches_t
     assert rows(tmp, 'proxy_relaunch') == [] and len(rows(tmp, 'proxy_run', 'obligation-resolve')) == 1
 
 
-@pytest.mark.parametrize('model, expected', [
-    ('claude-haiku-5-5', '7500000'),
-    ('gpt-6.1-terra', None),
+@pytest.mark.parametrize('model, lane_type, uses_pi', [
+    ('claude-haiku-5-5', 'test', False),
+    ('gpt-6.1-terra', 'test', False),
+    ('inkling-2-mini', 'hd-builder', False),
+    ('pi/inkling-2-mini', 'hd-builder', True),
 ])
-def test_wait_bash_ceiling_is_overridden_only_in_claude_lane_settings(lab, model, expected):
-    done = launch(lab, 'proxy-test-wait-ceiling', '--model', model)
+def test_wait_bash_ceiling_follows_the_executed_harness_without_changing_default(lab, model, lane_type, uses_pi):
+    tmp, home, _ = lab
+    (tmp / 'brief.md').write_text('print cwd\n')  # No issue/PR notification for the builder fixture.
+    (home / '.claude/agents/hd-builder.md').write_text('---\ntools: Bash\n---\nTest worker.\n')
+    pi = home / '.claude/scripts/pi-lane/claude'
+    pi.parent.mkdir()
+    shutil.copy2(tmp / 'bin/claude', pi)
+    curl = tmp / 'bin/curl'
+    curl.write_text('''#!/bin/bash
+[[ "${!#}" == "$INKLING_HEALTH_URL" ]] || exit 22
+printf '%s\\n' '{"data":[{"id":"inkling-2-mini"}]}'
+''')
+    curl.chmod(0o755)
+    done = launch(lab, 'proxy-test-wait-ceiling', '--model', model, lane_type=lane_type,
+                  env={'INKLING_HEALTH_URL': 'http://inkling-fixture.invalid/v1/models',
+                       'PROXY_AGENT_PI_DEFAULT': '0', 'PROXY_PI_SERVED_MODEL': 'inkling-2-mini',
+                       'SPARK_PROXY_CAP': '128'})
     assert done.returncode == 0, done.stderr
-    settings = json.loads((lab[1] / 'settings-seen.json').read_text())
+    assert Path((home / 'executable-seen.txt').read_text()) == (pi if uses_pi else tmp / 'bin/claude').resolve()
+    settings = json.loads((home / 'settings-seen.json').read_text())
     env = settings.get('env', {})
-    assert env.get('BASH_MAX_TIMEOUT_MS') == env.get('BASH_DEFAULT_TIMEOUT_MS') == expected
-    if expected:
-        assert int(expected) > 7200 * 1000
+    assert 'BASH_DEFAULT_TIMEOUT_MS' not in env
+    if uses_pi:
+        assert 'BASH_MAX_TIMEOUT_MS' not in env
+    else:
+        assert int(env['BASH_MAX_TIMEOUT_MS']) > 7200 * 1000
 
 
 def test_a_refused_launch_records_refused_and_queues_a_capacity_wait_relaunch_with_its_args(lab):
