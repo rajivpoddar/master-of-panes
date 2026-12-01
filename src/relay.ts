@@ -423,13 +423,7 @@ export class TmuxRelay {
   ) {
     this.pmPaneAddress = config.pmPaneAddress;
     this.pmRuntime = deps.pmRuntime ?? resolvePMRuntime(process.env.MOP_PM_RUNTIME);
-    const baseShell = deps.runShell ?? execShell;
-    // Independent custody proof: any OTHER MoP paste into a pane voids an earlier attempt's custody record, so an opaque
-    // placeholder can never be mistaken for the earlier attempt after a second MoP writer replaced the composer.
-    this.runShell = ((command: string, options?: Parameters<typeof execShell>[1]) => {
-      if (/^tmux paste-buffer\b/.test(command)) this.pmUnsubmittedPaste = null;
-      return baseShell(command, options);
-    }) as typeof execShell;
+    this.runShell = deps.runShell ?? execShell;
     this.pmPaneReadyOverride = deps.pmPaneReady;
     this.pmIdleHandoff = deps.pmIdleHandoff;
     this.waitForExitQuiet = deps.waitForExitQuiet ?? sleep;
@@ -1077,103 +1071,6 @@ export class TmuxRelay {
     }
   }
 
-  /**
-   * The last MoP-originated PM paste whose Enter was not confirmed (Rajiv DM D0AMF0XE6TS thread 1790826771.236229,
-   * 2026-12-01: "any buffered request in pm input causes all other injects to get buffered ... it should trigger enter for
-   * the buffered message first"). Only the exact payload MoP pasted is ever submitted on its behalf: foreign or human
-   * text in the composer is never owned. This is not a gate: it submits MoP's own earlier message, then delivery proceeds.
-   */
-  private pmUnsubmittedPaste: {
-    paneId: string;
-    payload: string;
-    /** Composer exactly as read BEFORE this attempt's paste. Always "": a non-empty or unreadable preimage records nothing. */
-    prePaste: string;
-    /** Composer exactly as read back after this attempt's Enter. Recovery Enter is allowed only while the live composer still equals it. */
-    observed: string;
-  } | null = null;
-
-  private async resolvePMPaneId(target: string): Promise<string | null> {
-    if (/^%\d+$/.test(target)) return target;
-    try {
-      const resolved = await this.runShell(`tmux display-message -t ${target} -p '#{pane_id}'`, { timeout: 5_000 });
-      const id = resolved.stdout.trim();
-      return /^%\d+$/.test(id) ? id : null;
-    } catch { return null; }
-  }
-
-  /** One real capture of the PM pane: the composer text plus whether the TUI shows its "queued messages" hint. */
-  private async readPMPane(paneId: string): Promise<{ composer: string | null; queued: boolean }> {
-    try {
-      const text = (await this.runShell(`tmux capture-pane -p -t ${paneId}`, { timeout: 5_000 })).stdout;
-      return { composer: composerText(text), queued: QUEUED_HINT.test(text) };
-    } catch { return { composer: null, queued: false }; }
-  }
-
-  /**
-   * Record (or retire) custody of ONE Enter-submitted PM paste attempt. Custody needs an attempt-bound observation:
-   * a REAL pre-paste capture that was exactly empty (an unreadable or non-empty preimage is never assumed empty), and
-   * the composer read back after this attempt's Enter. A cleared composer, or a queued acceptance, retires the attempt:
-   * the message was delivered, so recovery can never press another Enter for it. A composer that is neither exactly this
-   * payload nor ONE new placeholder bound to it (placeholder number above the real preimage's, line count matching)
-   * yields no record. Any other MoP paste voids the record (see the constructor), so a replacement never inherits an Enter.
-   */
-  async notePMPasteOutcome(
-    target: string,
-    payload: string,
-    attempt: { prePaste: string | null; composerAfter: string | null; queued: boolean },
-  ): Promise<void> {
-    const paneId = await this.resolvePMPaneId(target);
-    const { prePaste, composerAfter, queued } = attempt;
-    const owned = paneId !== null && prePaste === "" && !queued
-      && composerAfter !== null && composerAfter !== ""
-      && composerOwnsOnlyPayload(composerAfter, payload, { allowOpaquePlaceholder: true, prePasteComposer: prePaste });
-    this.pmUnsubmittedPaste = owned && paneId && composerAfter !== null
-      ? { paneId, payload, prePaste: "", observed: composerAfter }
-      : null;
-  }
-
-  /**
-   * Before the next PM write: if the composer still holds exactly what this attempt read back, press Enter for THAT
-   * message (at most twice, only while it is still exactly that observation and not queued) and confirm the composer
-   * emptied. A queued acceptance or a cleared composer retires the attempt with no key. A changed composer (replacement
-   * paste, edit, human text) also retires it with no key. "unconfirmed" means MoP's own paste is still sitting there:
-   * the caller must not paste over it (the message waits, the composer is left alone, PM input stays available).
-   */
-  async submitOwnedUnsubmittedPMPaste(target: string): Promise<"none" | "submitted" | "unconfirmed"> {
-    const record = this.pmUnsubmittedPaste;
-    if (!record) return "none";
-    const paneId = await this.resolvePMPaneId(target);
-    if (!paneId || paneId !== record.paneId) { this.pmUnsubmittedPaste = null; return "none"; }
-    const squash = (text: string): string => text.replace(/\s+/g, "");
-    const owns = (pane: { composer: string | null; queued: boolean }): boolean => !pane.queued
-      && pane.composer !== null && pane.composer !== ""
-      && squash(pane.composer) === squash(record.observed);
-    let pane = await this.readPMPane(paneId);
-    if (pane.composer === "" || pane.queued) { this.pmUnsubmittedPaste = null; return "none"; }
-    if (!owns(pane)) {
-      // Unreadable: keep the record (nothing proves it moved) but press nothing. Changed: it is no longer MoP's paste.
-      if (pane.composer !== null) this.pmUnsubmittedPaste = null;
-      return pane.composer === null ? "unconfirmed" : "none";
-    }
-    for (let press = 0; press < 2 && owns(pane); press++) {
-      await this.runShell(`tmux send-keys -t ${paneId} Enter`, { timeout: 10_000 });
-      this.pmBusy = null;
-      for (let waited = 0; waited < 5_000; waited += 250) {
-        await sleep(250);
-        pane = await this.readPMPane(paneId);
-        if (pane.composer === "" || pane.queued || !owns(pane)) break;
-      }
-      if (pane.composer === "" || pane.queued) {
-        this.pmUnsubmittedPaste = null;
-        this.db?.logEvent(0, "pm_buffered_paste_submitted", null, null, { pane_id: paneId, presses: press + 1, queued: pane.queued });
-        return "submitted";
-      }
-    }
-    if (!owns(pane) && pane.composer !== null) this.pmUnsubmittedPaste = null;
-    this.db?.logEvent(0, "pm_buffered_paste_unconfirmed", null, null, { pane_id: paneId, composer_owned: owns(pane) });
-    return owns(pane) || pane.composer === null ? "unconfirmed" : "none";
-  }
-
   private injectDirectWithSubmitKey(message: string, submitKey: PMSubmitKey, guard?: PasteGuard, readyPaneId?: string): Promise<DirectSubmitResult> {
     ++this.pmInboundGeneration;
     ++this.pmInboundPending;
@@ -1308,12 +1205,6 @@ export class TmuxRelay {
       // injected, PM received only the last 483 chars). Buffer paste is the
       // same path sendToSlot uses and never loses the head.
       {
-        // A previous MoP paste whose Enter never landed would otherwise be concatenated with this one. Submit its own
-        // Enter first; if it still will not settle, this message WAITS (notReady: the caller's durable queue or retained
-        // row retries) and the existing composer is left exactly as it is. Nothing is appended to an unconfirmed paste.
-        if (await this.submitOwnedUnsubmittedPMPaste(target) === "unconfirmed") {
-          return { ok: false, ambiguous: false, notReady: true };
-        }
         const seq = ++this.directInjectSeq;
         const tmpFile = `/tmp/mop-pm-inject-${Date.now()}-${process.pid}-${seq}.txt`;
         const bufName = `mop-pm-inject-${process.pid}-${seq}`;
@@ -1344,8 +1235,6 @@ export class TmuxRelay {
           // lets the same single Enter submit the complete message.
           // Once invoked, tmux may have accepted the paste even if its ACK is lost.
           // Conservatively retain an ambiguous attempt instead of replaying it.
-          // Real, attempt-bound preimage: the composer as it is right now. Never assumed empty.
-          const prePane = await this.readPMPane(target);
           pasted = true;
           await this.runShell(`tmux paste-buffer -p -b ${bufName} -t ${target} -d`, { timeout: 10_000 });
           await sleep(PM_INJECT_ENTER_DELAY_MS);
@@ -1371,10 +1260,6 @@ export class TmuxRelay {
           }
           await this.runShell(`tmux send-keys -t ${target} ${effectiveSubmitKey}`, { timeout: 10_000 });
           await sleep(500);
-          if (effectiveSubmitKey === "Enter") {
-            const after = await this.readPMPane(target);
-            await this.notePMPasteOutcome(target, message, { prePaste: prePane.composer, composerAfter: after.composer, queued: after.queued });
-          }
         } finally {
           await fs.unlink(tmpFile).catch(() => undefined);
         }
