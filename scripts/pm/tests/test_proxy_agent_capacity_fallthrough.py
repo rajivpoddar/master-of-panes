@@ -83,7 +83,7 @@ printf "OK ts=123.456 channel=D0AMF0XE6TS\\n"
         with model_probe() as base:
             env = dict(HOME=str(tmp_path), PATH=f"{bindir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
                        PROXY_AGENT_SANDBOX='0', PROXY_AGENT_NAME='proxy-fixture', PROXY_AGENT_STUB_POOL_LIVE='1',
-                       PROXY_AGENT_OUT_DIR=str(tmp_path / 'out'), PROXY_BURN_GATE='shadow', PM_SUBAGENT_CAP='1',
+                       PROXY_AGENT_OUT_DIR=str(tmp_path / 'out'), PROXY_BURN_GATE='shadow', PM_SUBAGENT_CAP='0',
                        CLAUDE_PROXY_CAP='1', ULTRA_PROXY_CAP='1', HY4_PROXY_CAP='1', CODEX_PROXY_CAP='1',
                        CLIPROXY_API_KEY='fixture-only', PROXY_AGENT_GROK_BASE=base,
                        INKLING_HEALTH_URL='http://127.0.0.1:9/v1/models')  # closed port: the tier walk never meets the real LAN Spark relay
@@ -157,15 +157,17 @@ def _no_queue_row(tmp_path):
     return 'agent_launch_queued' not in text and 'proxy_relaunch' not in text and not (tmp_path / 'dm.log').exists()
 
 
-# Rajiv D0AMF0XE6TS thread 1795929741.230159, ts 1795930538.777379 ("ok. also check burn rate before returning"): a short housekeeping launch that would
-# queue returns rc 73 (IN_PROCESS_AVAILABLE, no queue row) only while a PM slot is free AND the live PM burn is at or below its ceiling.
+# Rajiv D0AMF0XE6TS thread 1795929741.230159, ts 1795930538.777379 ("ok. also check burn rate before returning"), then thread 1796094207.884389, ts 1796094323.538239
+# ("drop the cap. suggestion should be based on pm burn rate rather than cap."): a short housekeeping launch that would queue returns rc 73 (IN_PROCESS_AVAILABLE,
+# no queue row) whenever the live PM burn is at or below its ceiling. The fixture sets PM_SUBAGENT_CAP=0 (the former "never in-process"), which must not matter.
 @pytest.mark.parametrize('typ,brief', (('growth', None), ('pm-triage-agent', None), ('cleanup-pr-runner', None),
                                        ('claude', 'MODE: hourly heartbeat\nPost the hourly report.\n'),
                                        ('claude', '\nMODE: pm-escalation-ladder\nDecide.\n')))
 def test_housekeeping_with_room_and_burn_ok_returns_in_process_without_queuing(launch, tmp_path, typ, brief):
     run = launch('auto', pm_live=0, typ=typ, brief_text=brief, **_burn_helper(tmp_path, 'status=ok burn=0.31 ceiling=0.59'))
     assert run.returncode == 73, run.stderr
-    assert f'IN_PROCESS_AVAILABLE type={typ} cap=1 live=0 burn=0.31 ceiling=0.59' in run.stdout
+    assert f'IN_PROCESS_AVAILABLE type={typ} burn=0.31 ceiling=0.59' in run.stdout
+    assert 'cap=' not in run.stdout and 'live=' not in run.stdout
     assert 'QUEUED_AWAITING_OVERRIDE' not in run.stderr
     assert _no_queue_row(tmp_path)
 
@@ -224,7 +226,7 @@ def test_housekeeping_with_fresh_sample_below_ceiling_exits_73_without_a_queue_r
     brief = 'MODE: hourly heartbeat\nPost the hourly report.\n'
     run = launch('auto', pm_live=0, typ='claude', brief_text=brief, **_live_burn(tmp_path, refresh_rc=0, sample_age=0))
     assert run.returncode == 73, run.stderr
-    assert 'IN_PROCESS_AVAILABLE type=claude cap=1 live=0 burn=0.20 ceiling=0.59' in run.stdout
+    assert 'IN_PROCESS_AVAILABLE type=claude burn=0.20 ceiling=0.59' in run.stdout
     assert 'QUEUED_AWAITING_OVERRIDE' not in run.stderr
     assert _no_queue_row(tmp_path)
 
@@ -238,10 +240,20 @@ def test_same_housekeeping_brief_tagged_p0_queues_and_is_never_offered(launch, t
     assert 'QUEUED_AWAITING_OVERRIDE' in run.stderr
 
 
-def test_housekeeping_with_no_free_pm_slot_queues_without_reading_burn(launch, tmp_path):
-    run = launch('auto', pm_live=1, typ='growth', **_burn_helper(tmp_path, 'status=ok burn=0.10 ceiling=0.59'))
+@pytest.mark.parametrize('cap', ('0', '1', 'garbage', ''))
+def test_busy_pm_pool_and_any_cap_still_offers_in_process_when_burn_is_ok(launch, tmp_path, cap):
+    # Used to queue: pm_live=1 at PM_SUBAGENT_CAP=1 (no free PM slot) and cap 0 both skipped the offer. Burn is the only gate now.
+    run = launch('auto', pm_live=3, typ='claude', brief_text='MODE: hourly heartbeat\nPost the hourly report.\n', PM_SUBAGENT_CAP=cap,
+                 **_burn_helper(tmp_path, 'status=ok burn=0.10 ceiling=0.59'))
+    assert run.returncode == 73, run.stderr
+    assert 'IN_PROCESS_AVAILABLE type=claude burn=0.10 ceiling=0.59' in run.stdout
+    assert _no_queue_row(tmp_path)
+
+
+def test_busy_pm_pool_with_burn_over_still_queues(launch, tmp_path):
+    run = launch('auto', pm_live=0, typ='claude', brief_text='MODE: hourly heartbeat\nPost the hourly report.\n', **_burn_helper(tmp_path, 'status=over burn=1.02 ceiling=0.59'))
     assert run.returncode == 74, run.stderr
-    assert 'IN_PROCESS_AVAILABLE' not in run.stdout + run.stderr and 'IN_PROCESS_REFUSED' not in run.stderr
+    assert 'IN_PROCESS_REFUSED reason=burn' in run.stderr and 'QUEUED_AWAITING_OVERRIDE' in run.stderr
 
 
 @pytest.mark.parametrize('typ', ['hd-builder', 'hd-planner', 'pm-admission-reviewer', 'hd-investigator'])

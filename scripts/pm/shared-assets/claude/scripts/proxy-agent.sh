@@ -2903,10 +2903,11 @@ proxy_agent_inprocess_housekeeping() {
 }
 
 # Rajiv D0AMF0XE6TS ts 1795748164.173209: after exhausting the eligible tier, queue an override request. A short housekeeping brief is first offered to
-# the PM pane in-process (rc 73, NO queue row) when a PM slot is free AND the PM-pane Claude burn is live-checked at or below its ceiling.
+# the PM pane in-process (rc 73, NO queue row) when the PM-pane Claude burn is live-checked at or below its ceiling.
+# Rajiv D0AMF0XE6TS thread 1796094207.884389, ts 1796094323.538239: "drop the cap. suggestion should be based on pm burn rate rather than cap." There is no
+# PM_SUBAGENT_CAP and no live-count gate any more: the offer turns on the existing guards plus status=ok from proxy-pm-burn.py.
 proxy_agent_no_capacity() {
-  local name="${PROXY_AGENT_NAME:-proxy-$TYPE-$$}" cap="${PM_SUBAGENT_CAP:-0}" live="" arg rc=0
-  [[ "$cap" =~ ^[0-9]+$ ]] || cap=0
+  local name="${PROXY_AGENT_NAME:-proxy-$TYPE-$$}" arg rc=0
   local -a args=()
   # QA, deletion/cleanup and resume must not move to an in-process session. cleanup-pr-runner (a housekeeping type that finalizes merged PRs)
   # is the one cleanup-named type allowed; the brief guard below still refuses any brief that deletes or prunes files.
@@ -2918,36 +2919,21 @@ proxy_agent_no_capacity() {
     proxy_only=1
   fi
   # A P0 identity (PA_P0_REF) is never offered in-process: P0 keeps the existing queue/preempt path (CTO C0ALZJHGE49 thread 1795922902.074579, ts 1795931186.348889).
-  if [[ "$proxy_only" == 0 && "$cap" -gt 0 && -z "${PA_P0_REF:-}" ]] && proxy_agent_inprocess_housekeeping; then
-    live="$(python3 -I - "$HOME/.claude/state/pm-subagents.json" <<'PYCOUNT'
-import json, pathlib, sys
-try:
-    state = json.loads(pathlib.Path(sys.argv[1]).read_text())
-except FileNotFoundError:
-    state = {"agents": []}
-except (OSError, ValueError):
-    sys.exit(1)
-if not isinstance(state, dict) or not isinstance(state.get("agents"), list):
-    sys.exit(1)
-print(sum(1 for a in state["agents"] if isinstance(a, dict) and a.get("status") == "running" and a.get("capExempt") is not True))
-PYCOUNT
-)" || live=""
-    if [[ "$live" =~ ^[0-9]+$ && "$live" -lt "$cap" ]]; then
-      # Live burn check, never cached: the same keychain usage source proxy-burn-dial.py reads. Only status=ok returns the offer; over or
-      # unreadable queues exactly as before (the helper always exits 0, so an absent or crashing helper reads as unreadable).
-      local burn_line burn_status burn_val ceil_val
-      burn_line="$(python3 -I "${PROXY_PM_BURN_HELPER:-$(dirname "$0")/proxy-pm-burn.py}" 2>/dev/null | head -1)" || burn_line=""
-      burn_status="$(sed -n 's/.*status=\([a-z]*\).*/\1/p' <<<"$burn_line")"
-      burn_val="$(sed -n 's/.*burn=\([0-9.]*\).*/\1/p' <<<"$burn_line")"
-      ceil_val="$(sed -n 's/.*ceiling=\([0-9.]*\).*/\1/p' <<<"$burn_line")"
-      if [[ "$burn_status" == ok && -n "$burn_val" && -n "$ceil_val" ]]; then
-        PA_IN_PROCESS_OFFERED=1
-        printf 'IN_PROCESS_AVAILABLE type=%s cap=%s live=%s burn=%s ceiling=%s\n' "$TYPE" "$cap" "$live" "$burn_val" "$ceil_val"
-        printf 'proxy-agent: IN_PROCESS_AVAILABLE type=%s cap=%s live=%s burn=%s ceiling=%s -> launch this brief in-process via the Agent tool (Skill launch-agent step 4); no queue row created\n' "$TYPE" "$cap" "$live" "$burn_val" "$ceil_val" >&2
-        return 73
-      fi
-      printf 'proxy-agent: IN_PROCESS_REFUSED reason=%s burn=%s ceiling=%s; queueing\n' "$([[ "$burn_status" == over ]] && echo burn || echo unreadable)" "${burn_val:-na}" "${ceil_val:-na}" >&2
+  if [[ "$proxy_only" == 0 && -z "${PA_P0_REF:-}" ]] && proxy_agent_inprocess_housekeeping; then
+    # Live burn check, never cached: the same keychain usage source proxy-burn-dial.py reads. Only status=ok returns the offer; over or
+    # unreadable queues exactly as before (the helper always exits 0, so an absent or crashing helper reads as unreadable).
+    local burn_line burn_status burn_val ceil_val
+    burn_line="$(python3 -I "${PROXY_PM_BURN_HELPER:-$(dirname "$0")/proxy-pm-burn.py}" 2>/dev/null | head -1)" || burn_line=""
+    burn_status="$(sed -n 's/.*status=\([a-z]*\).*/\1/p' <<<"$burn_line")"
+    burn_val="$(sed -n 's/.*burn=\([0-9.]*\).*/\1/p' <<<"$burn_line")"
+    ceil_val="$(sed -n 's/.*ceiling=\([0-9.]*\).*/\1/p' <<<"$burn_line")"
+    if [[ "$burn_status" == ok && -n "$burn_val" && -n "$ceil_val" ]]; then
+      PA_IN_PROCESS_OFFERED=1
+      printf 'IN_PROCESS_AVAILABLE type=%s burn=%s ceiling=%s\n' "$TYPE" "$burn_val" "$ceil_val"
+      printf 'proxy-agent: IN_PROCESS_AVAILABLE type=%s burn=%s ceiling=%s -> launch this brief in-process via the Agent tool (Skill launch-agent step 4); no queue row created\n' "$TYPE" "$burn_val" "$ceil_val" >&2
+      return 73
     fi
+    printf 'proxy-agent: IN_PROCESS_REFUSED reason=%s burn=%s ceiling=%s; queueing\n' "$([[ "$burn_status" == over ]] && echo burn || echo unreadable)" "${burn_val:-na}" "${ceil_val:-na}" >&2
   fi
   for arg in ${PA_ORIG_ARGV[@]+"${PA_ORIG_ARGV[@]}"}; do args+=("--orig-arg=$arg"); done
   if [[ "${PROXY_AGENT_DRY_RUN:-}" == 1 ]]; then args+=(--dry-run); fi
