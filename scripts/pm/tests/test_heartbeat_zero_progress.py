@@ -1,0 +1,143 @@
+"""Hourly zero-progress watchdog in the heartbeat composer (ACTIONS (PM)).
+
+Rajiv C0ALZJHGE49 thread 1796064272.166239, ts 1796149516.867269 item 1: a running builder/rework lane (name
+proxy-bld-/proxy-rw- or type hd-builder) 45m+ old with 0 commits pushed since launch is STALLED_ZERO_PROGRESS.
+Unknown inputs print UNKNOWN, never 0. qa/inv/plan/proof lanes are skipped. Pure tests: no network, no gh.
+"""
+import importlib.util
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+COMPOSER = Path(__file__).resolve().parents[1] / "shared-assets/claude/scripts/pm/heartbeat/heartbeat-compose.py"
+
+
+def _composer():
+    spec = importlib.util.spec_from_file_location("heartbeat_compose_zero_progress", COMPOSER)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+NOW = datetime(2026, 12, 2, 12, 0, tzinfo=timezone.utc)
+
+
+def row(name, minutes, lane_type="hd-builder", pr="15444", issue=None, state="running", model="inkling-2-mini"):
+    started = NOW - timedelta(minutes=minutes)
+    return {"name": name, "state": state, "model": model, "runtime_minutes": minutes, "lane_type": lane_type,
+            "pr_ref": pr, "issue_ref": issue, "cwd": None, "started_at": started.isoformat(), "display_refs": []}
+
+
+def lines_for(rows, counts):
+    """Run enrich with a stub commit counter (name -> int|None) then render the ACTIONS lines."""
+    mod = _composer()
+    doc = {"rows": rows}
+    mod.zero_progress_enrich(doc, NOW, count=lambda r, started: counts[r["name"]])
+    return mod.zero_progress_actions(doc)
+
+
+class ZeroProgressWatchdog(unittest.TestCase):
+    def test_50m_zero_commit_builder_is_flagged(self):
+        out = lines_for([row("proxy-fix-15444b", 50)], {"proxy-fix-15444b": 0})
+        self.assertEqual(len(out), 1)
+        self.assertTrue(out[0].startswith("STALLED_ZERO_PROGRESS proxy-fix-15444b inkling-2-mini PR#15444 elapsed=50m commits=0"))
+        self.assertIn("steer push WIP 10-15m, then stop + per-issue model ban + hand off one tier up", out[0])
+
+    def test_name_prefix_lanes_are_flagged_and_issue_ref_used(self):
+        rows = [row("proxy-bld-15133p", 61, lane_type="", pr=None, issue="15133"),
+                row("proxy-rw-15200", 46, lane_type="", pr="15200")]
+        out = lines_for(rows, {"proxy-bld-15133p": 0, "proxy-rw-15200": 0})
+        self.assertEqual(len(out), 2)
+        self.assertIn("proxy-bld-15133p inkling-2-mini #15133 elapsed=61m commits=0", out[0])
+        self.assertIn("proxy-rw-15200 inkling-2-mini PR#15200 elapsed=46m commits=0", out[1])
+
+    def test_50m_lane_with_one_commit_is_not_flagged(self):
+        self.assertEqual(lines_for([row("proxy-fix-15444b", 50)], {"proxy-fix-15444b": 1}), [])
+
+    def test_30m_zero_commit_lane_is_not_flagged_and_not_probed(self):
+        mod = _composer()
+        probed = []
+        doc = {"rows": [row("proxy-fix-15444b", 30)]}
+        mod.zero_progress_enrich(doc, NOW, count=lambda r, s: probed.append(r["name"]) or 0)
+        self.assertEqual(probed, [])
+        self.assertEqual(mod.zero_progress_actions(doc), [])
+
+    def test_exactly_45m_is_flagged(self):
+        self.assertEqual(len(lines_for([row("proxy-fix-1", 45)], {"proxy-fix-1": 0})), 1)
+
+    def test_qa_inv_plan_proof_lanes_are_skipped(self):
+        rows = [row("proxy-15513-box", 90, lane_type="hd-proof-qa"), row("proxy-inv-15522", 90, lane_type="hd-investigator"),
+                row("proxy-plan-1", 90, lane_type="hd-planner"), row("proxy-bld-qa", 90, lane_type="hd-proof-qa")]
+        counts = {r["name"]: 0 for r in rows}
+        self.assertEqual(lines_for(rows, counts), [])
+
+    def test_non_running_lane_is_skipped(self):
+        self.assertEqual(lines_for([row("proxy-fix-1", 90, state="uncertain")], {"proxy-fix-1": 0}), [])
+
+    def test_unknown_commit_count_prints_unknown_never_zero(self):
+        out = lines_for([row("proxy-fix-15444b", 80)], {"proxy-fix-15444b": None})
+        self.assertEqual(len(out), 1)
+        self.assertTrue(out[0].startswith("ZERO_PROGRESS_UNKNOWN proxy-fix-15444b"))
+        self.assertIn("commits=UNKNOWN", out[0])
+        self.assertNotIn("commits=0", out[0])
+        self.assertNotIn("STALLED_ZERO_PROGRESS", out[0])
+
+    def test_probe_exception_is_unknown(self):
+        mod = _composer()
+        doc = {"rows": [row("proxy-fix-1", 80)]}
+        mod.zero_progress_enrich(doc, NOW, count=lambda r, s: (_ for _ in ()).throw(RuntimeError("boom")))
+        self.assertIn("commits=UNKNOWN", mod.zero_progress_actions(doc)[0])
+
+    def test_missing_refs_print_unknown_ref(self):
+        out = lines_for([row("proxy-bld-x", 70, lane_type="hd-builder", pr=None, issue=None)], {"proxy-bld-x": 0})
+        self.assertIn("issue/PR UNKNOWN", out[0])
+
+    def test_unavailable_doc_yields_no_lines(self):
+        mod = _composer()
+        self.assertEqual(mod.zero_progress_actions(None), [])
+        self.assertEqual(mod.zero_progress_actions({"budget_exhausted": True}), [])
+        self.assertIsNone(mod.zero_progress_enrich(None, NOW))
+
+
+class CommitCounter(unittest.TestCase):
+    def test_pr_commits_counted_since_launch_only(self):
+        mod = _composer()
+        started = NOW - timedelta(minutes=50)
+        dates = "\n".join([(started - timedelta(minutes=5)).isoformat(), (started + timedelta(minutes=5)).isoformat()])
+        got = mod.pushed_commits_since({"pr_ref": "15444"}, started, text=lambda cmd, timeout=20: dates)
+        self.assertEqual(got, 1)
+
+    def test_pr_probe_failure_is_none(self):
+        mod = _composer()
+        self.assertIsNone(mod.pushed_commits_since({"pr_ref": "1"}, NOW, text=lambda cmd, timeout=20: None))
+
+    def test_unpushed_branch_is_zero_and_unreadable_branch_is_none(self):
+        mod = _composer()
+        calls = {"rev-parse": "lane/x\n", "ls-remote": ""}
+        text = lambda cmd, timeout=20: calls[cmd[3]] if cmd[0] == "git" else None
+        self.assertEqual(mod.pushed_commits_since({"cwd": "/w"}, NOW, text=text), 0)
+        self.assertIsNone(mod.pushed_commits_since({"cwd": "/w"}, NOW, text=lambda cmd, timeout=20: "main\n"))
+        self.assertIsNone(mod.pushed_commits_since({}, NOW, text=lambda cmd, timeout=20: ""))
+
+
+class RenderWiring(unittest.TestCase):
+    def test_actions_line_lists_stalled_lane_only_in_1h(self):
+        mod = _composer()
+        doc = {"rows": [row("proxy-fix-15444b", 50)]}
+        mod.zero_progress_enrich(doc, NOW, count=lambda r, s: 0)
+        text1 = mod.compose("1h", NOW, None, {}, [], decisions={"items": [], "stale": 0}, proxies=doc)
+        self.assertIn("*ACTIONS (PM):*", text1)
+        self.assertIn("STALLED_ZERO_PROGRESS proxy-fix-15444b inkling-2-mini PR#15444 elapsed=50m commits=0", text1)
+        text3 = mod.compose("3h", NOW, None, {}, [], decisions={"items": [], "stale": 0}, proxies=doc)
+        self.assertNotIn("STALLED_ZERO_PROGRESS", text3)
+
+    def test_healthy_lanes_add_no_actions_line(self):
+        mod = _composer()
+        doc = {"rows": [row("proxy-fix-15444b", 50), row("proxy-qa-1", 80, lane_type="hd-proof-qa")]}
+        mod.zero_progress_enrich(doc, NOW, count=lambda r, s: 2)
+        text = mod.compose("1h", NOW, None, {}, [], decisions={"items": [], "stale": 0}, proxies=doc)
+        self.assertNotIn("ZERO_PROGRESS", text)
+
+
+if __name__ == "__main__":
+    unittest.main()

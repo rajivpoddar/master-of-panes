@@ -2545,7 +2545,12 @@ def _read_proxies(now: datetime, path: Path | None = None, liveness: dict | None
         candidates_by_row.append(candidates)
         rows.append({'name': name, 'state': 'uncertain', 'model': model,
                      'runtime_minutes': minutes, 'model_source': 'model missing in PM ledger',
-                     'display_refs': list(dict.fromkeys(refs))})
+                     'display_refs': list(dict.fromkeys(refs)),
+                     'lane_type': str(evidence.get('type') or evidence.get('role') or ''),
+                     'issue_ref': str(record['issue']) if str(record['issue'] or '').isdigit() else None,
+                     'pr_ref': str(record['pr']) if str(record['pr'] or '').isdigit() else None,
+                     'cwd': evidence.get('cwd') if isinstance(evidence.get('cwd'), str) else None,
+                     'started_at': started.isoformat() if started else None})
     # A PID may certify one and only one row; duplicate tokens/rows and shared
     # candidate processes are ambiguous, even when each row has one candidate.
     claims = {}
@@ -2574,6 +2579,107 @@ def read_proxies(now: datetime, cache_path: Path | None = None, collect=None, bu
     if worker.is_alive():
         return {"budget_exhausted": True}
     return result[0] if result else None
+
+
+# Hourly zero-progress watchdog (Rajiv C0ALZJHGE49 thread 1796064272.166239, ts 1796149516.867269 item 1): a running
+# builder/rework lane 45m+ old with no commit pushed since launch is flagged in ACTIONS (PM). Lives in the composer,
+# not a daemon. Unknown inputs print UNKNOWN, never 0.
+ZERO_PROGRESS_MINUTES = 45
+ZERO_PROGRESS_NAME_PREFIXES = ("proxy-bld-", "proxy-rw-")
+ZERO_PROGRESS_SKIP_TYPES = ("hd-proof-qa", "hd-investigator", "hd-planner", "qa-tester", "remote-qa-runner",
+                            "pm-proof-qa", "codex-qa-reviewer", "plan-agent")
+ZERO_PROGRESS_ENRICH_BUDGET = 60  # seconds for all gh/git probes together
+
+
+def zero_progress_in_scope(row: dict) -> bool:
+    if row.get("state") != "running":
+        return False
+    lane_type = row.get("lane_type") or ""
+    if lane_type == "hd-builder":
+        return True
+    return str(row.get("name", "")).startswith(ZERO_PROGRESS_NAME_PREFIXES) and lane_type not in ZERO_PROGRESS_SKIP_TYPES
+
+
+def _zp_text(cmd: list[str], timeout: int = 20) -> str | None:
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return proc.stdout if proc.returncode == 0 else None
+
+
+def pushed_commits_since(row: dict, started: datetime, text=_zp_text, repo: str | None = None) -> int | None:
+    """Commits on the lane's PR branch dated at/after launch; None when it cannot be read (never 0 for unknown)."""
+    repo = repo or UNBLOCK_REPO
+    def count(out: str | None) -> int | None:
+        if out is None:
+            return None
+        dates = [_parse_ts(line.strip()) for line in out.splitlines() if line.strip()]
+        if any(d is None for d in dates):
+            return None
+        return sum(d >= started for d in dates)
+
+    if row.get("pr_ref"):
+        return count(text(["gh", "api", "--paginate", f"repos/{repo}/pulls/{row['pr_ref']}/commits",
+                           "--jq", ".[].commit.committer.date"]))
+    cwd = row.get("cwd")
+    if not cwd:
+        return None
+    branch = (text(["git", "-C", cwd, "rev-parse", "--abbrev-ref", "HEAD"]) or "").strip()
+    if not branch or branch in ("HEAD", "main"):
+        return None
+    remote = text(["git", "-C", cwd, "ls-remote", "--heads", "origin", branch])
+    if remote is None:
+        return None
+    if not remote.strip():
+        return 0  # branch never pushed: nothing pushed since launch
+    return count(text(["gh", "api", "--paginate", f"repos/{repo}/compare/main...{branch}",
+                       "--jq", ".commits[].commit.committer.date"]))
+
+
+def zero_progress_enrich(doc: dict | None, now: datetime, count=pushed_commits_since, budget: float = ZERO_PROGRESS_ENRICH_BUDGET) -> dict | None:
+    """Annotate in-scope running rows 45m+ old with commits_since_launch (int or None). Mutates and returns doc."""
+    if not isinstance(doc, dict) or not doc.get("rows"):
+        return doc
+    deadline = monotonic() + budget
+    for row in doc["rows"]:
+        minutes = row.get("runtime_minutes")
+        if not zero_progress_in_scope(row) or not isinstance(minutes, int) or minutes < ZERO_PROGRESS_MINUTES:
+            continue
+        started = _parse_ts(row.get("started_at"))
+        if started is None or monotonic() > deadline:
+            row["commits_since_launch"] = None
+            continue
+        try:
+            row["commits_since_launch"] = count(row, started)
+        except Exception:
+            row["commits_since_launch"] = None
+    return doc
+
+
+def zero_progress_actions(doc: dict | None) -> list[str]:
+    """ACTIONS (PM) lines for stalled builder/rework lanes. Pure: reads only what zero_progress_enrich annotated."""
+    if not isinstance(doc, dict):
+        return []
+    out = []
+    for row in doc.get("rows") or []:
+        if not zero_progress_in_scope(row):
+            continue
+        minutes = row.get("runtime_minutes")
+        elapsed = minutes if isinstance(minutes, int) and minutes >= 0 else None
+        if elapsed is not None and elapsed < ZERO_PROGRESS_MINUTES:
+            continue
+        if "commits_since_launch" not in row and elapsed is not None:
+            continue  # not enriched: a young lane or the probe was not run
+        commits = row.get("commits_since_launch")
+        ref = f"PR#{row['pr_ref']}" if row.get("pr_ref") else f"#{row['issue_ref']}" if row.get("issue_ref") else "issue/PR UNKNOWN"
+        name = row["name"].removeprefix("px-") if row["name"].startswith("px-px-") else row["name"]
+        head = f"{name} {row.get('model') or 'UNKNOWN'} {ref} elapsed={elapsed if elapsed is not None else 'UNKNOWN'}{'m' if elapsed is not None else ''}"
+        if commits is None or elapsed is None:
+            out.append(f"ZERO_PROGRESS_UNKNOWN {head} commits=UNKNOWN -> count its pushed commits by hand; if 0, treat as stalled")
+        elif commits == 0:
+            out.append(f"STALLED_ZERO_PROGRESS {head} commits=0 -> steer push WIP 10-15m, then stop + per-issue model ban + hand off one tier up")
+    return out
 
 
 def proxies_block(doc: dict | None) -> list[str]:
@@ -4360,6 +4466,8 @@ def compose(
     denied = [label for label, _, _ in BURN_MODELS if (burn_modes or {}).get(label) == "P0-ONLY"]
     if denied:
         pm_actions = [burn_action(denied), *pm_actions]
+    if mode == "1h":
+        pm_actions += zero_progress_actions(proxies)
     if pm_actions:
         lines += ["", "*ACTIONS (PM):* " + "; ".join(pm_actions)]
     if cleanup_alert:
@@ -4856,7 +4964,7 @@ def collect_hourly(args, py, hours, now, failures):
         "remote-boxes": lambda: remote_boxes_line(timeout=COLLECTOR_TIMEOUTS["remote-boxes"]),
         "mac-box": mac_box_stats,
         "pending-github": lambda: pending_github(timeout=COLLECTOR_TIMEOUTS["pending-github"]),
-        "proxies": lambda: read_proxies(now),
+        "proxies": lambda: zero_progress_enrich(read_proxies(now), now),
         "ci-selection": lambda: ci_selection_line(timeout=COLLECTOR_TIMEOUTS["ci-selection"]),
         "reminders": lambda: expired_reminders_line(timeout=COLLECTOR_TIMEOUTS["reminders"]),
     }
