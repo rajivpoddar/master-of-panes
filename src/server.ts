@@ -79,7 +79,7 @@ import {
   registerAlertReminderRoutes,
   SlackAlertsPoster,
 } from "./alertReminders.js";
-import { ProcessHealthChecker, RESTART_COMMANDS, SHELL_COMMANDS, AGENT_COMMANDS, pmLaunchPlan, PM_LAUNCHER_CONFIG_KEY, PM_MODEL_CONFIG_KEY,
+import { ProcessHealthChecker, RESTART_COMMANDS, SHELL_COMMANDS, SLOT_AGENT_COMMANDS, pmLaunchPlan, PM_LAUNCHER_CONFIG_KEY, PM_MODEL_CONFIG_KEY,
   pmFreshLaunchCommand, pmConfiguredModel, pmConfiguredLauncher } from "./health.js";
 import { execShell, execShellOk, sleep } from "./asyncCommand.js";
 import {
@@ -137,7 +137,9 @@ import { SendCustodyJournal } from "./sendCustody.js";
 import { registerSendCustody, currentSendGuard, type PmPin } from "./sendCustodyRoutes.js";
 import { AcceptanceLedger } from "./pmAcceptance.js";
 import { CtoTurnTracker, registerCtoRoutes, tmuxCapture, tmuxEnter, tmuxPasteBuffer } from "./ctoRoutes.js";
-import { loadCtoPaneConfig, verifyCtoPane } from "./ctoPane.js";
+import { CTO_SLACK_USER_ID, loadCtoPaneConfig, verifyCtoPane } from "./ctoPane.js";
+import { agyProfileFromEnv } from "./agyAdapter.js";
+import { ctoSlackRoute } from "./ctoSlackRoute.js";
 
 // ─── Config ──────────────────────────────────────────────
 
@@ -293,7 +295,8 @@ processor.setStuckDetector(stuckDetector);
 stuckDetector.start();
 
 // ─── Process Health (Phase 4) ───────────────────────────
-const healthChecker = new ProcessHealthChecker(db, relay);
+export const ctoTurnTracker = new CtoTurnTracker();
+const healthChecker = new ProcessHealthChecker(db, relay, ctoTurnTracker);
 healthChecker.start();
 // PM-only /exit -> zsh prompt -> fresh configured-model launcher -> one continuation.
 processor.pmExitRestartHandler = (episode, delivery) => healthChecker.onPmExitDispatched(episode, delivery);
@@ -1726,7 +1729,7 @@ app.post("/exit-pending", async (c) => {
   if (withDevs) {
     for (const slot of devSlots(DEFAULT_DEV_SLOT_COUNT)) {
       const command = await healthChecker.getPaneCommandPublic(slot).catch(() => null);
-      running.set(slot, !!command && (AGENT_COMMANDS.has(command) || /^\d+\.\d+\.\d+$/.test(command)));
+      running.set(slot, !!command && (SLOT_AGENT_COMMANDS.has(command) || /^\d+\.\d+\.\d+$/.test(command)));
     }
   }
   const previousEpisode = db.getExitStatus();
@@ -2517,7 +2520,7 @@ app.post("/slots/:slotNum/respawn", async (c) => {
     while (Date.now() < bootDeadline) {
       await sleep(500);
       const cmd = await readPinnedCommand();
-      if (cmd && AGENT_COMMANDS.has(cmd)) {
+      if (cmd && SLOT_AGENT_COMMANDS.has(cmd)) {
         booted = true;
         bootCommand = cmd;
         recordStep("agent_booted", `cmd=${cmd}`);
@@ -3257,10 +3260,10 @@ registerSendCustody(app, {
 
 // CTO (agy) pane: separate pseudo-slot, routes and custody scope. Additive only (rule 50): nothing
 // above or below changes the PM send path, the PM hook chain or any /slots/:n route.
-export const ctoTurnTracker = new CtoTurnTracker();
-registerCtoRoutes(app, {
+const sendToCto = registerCtoRoutes(app, {
   journal: sendCustody,
   tracker: ctoTurnTracker,
+  profile: agyProfileFromEnv(),
   config: () => loadCtoPaneConfig(),
   verify: () => verifyCtoPane(loadCtoPaneConfig()),
   capture: tmuxCapture,
@@ -4007,6 +4010,7 @@ app.post("/slots/:slotNum/approve-plan", async (c) => {
 
 /** Bot user ID → tmux pane address mapping */
 const SLOT_BOT_MAP: Record<string, string> = {
+  [CTO_SLACK_USER_ID]: "cto", // Dedicated managed target; never a broadcast target.
   "U0ALEAYCAUT": "0:0.0",  // Dhruva PM
   "U0AMETSAHC0": "0:0.1",  // Rohini SD
   "U0ALE8Z8X2P": "0:0.2",  // Hasta QA
@@ -4022,7 +4026,7 @@ const SLOT_BOT_MAP: Record<string, string> = {
  * - If message @mentions a specific slot bot → send to that slot's pane
  * - If message @mentions multiple bots → send to all mentioned panes
  * - If no slot mention → send to PM pane (0:0.0) as default
- * - Always send to PM pane regardless (PM sees everything)
+ * - Preserve the legacy PM copy except for explicitly CTO-addressed events
  */
 app.post("/api/slack-route", async (c) => {
   const body = await c.req.json();
@@ -4030,6 +4034,16 @@ app.post("/api/slack-route", async (c) => {
 
   if (!text || !formatted) {
     return c.json({ error: "Missing text or formatted" }, 400);
+  }
+
+  const cto = typeof text === "string" ? ctoSlackRoute(text, user) : "legacy";
+  if (cto === "ignore_self") return c.json({ success: true, routed: [], targets: [] });
+  if (cto === "cto") {
+    if (typeof channel !== "string" || !/^[CDG][A-Z0-9]+$/.test(channel)
+      || typeof ts !== "string" || !/^\d+\.\d+$/.test(ts)) {
+      return c.json({ success: false, reason: "slack_source_required", targets: [SLOT_BOT_MAP[CTO_SLACK_USER_ID]] }, 400);
+    }
+    return sendToCto(`slack-event:${channel}/${ts}`, formatted);
   }
 
   // Find all @mentioned bot user IDs in the message text
@@ -4044,15 +4058,15 @@ app.post("/api/slack-route", async (c) => {
 
   // @channel or @here → broadcast to ALL panes
   if (text.includes("<!channel>") || text.includes("<!here>")) {
-    for (const pane of Object.values(SLOT_BOT_MAP)) {
-      targetPanes.add(pane);
+    for (const [bot, pane] of Object.entries(SLOT_BOT_MAP)) {
+      if (bot !== CTO_SLACK_USER_ID) targetPanes.add(pane);
     }
   }
 
   // Route to mentioned slot panes
   for (const userId of mentions) {
     const pane = SLOT_BOT_MAP[userId];
-    if (pane && pane !== "0:0.0") {
+    if (pane && pane !== "0:0.0" && userId !== CTO_SLACK_USER_ID) {
       targetPanes.add(pane);
     }
   }

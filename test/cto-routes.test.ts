@@ -44,9 +44,10 @@ function harness(overrides: Partial<CtoRouteDeps> = {}, opts: { screen?: string;
   registerCtoRoutes(app, {
     journal: new SendCustodyJournal(memoryStore()),
     tracker,
-    config: () => ({ paneId: "%7", session: "heydonna-app", windowName: "cto-agy", agyHome: "/x", launchCommand: "" }),
+    config: () => ({ paneId: "%7", session: "heydonna-app", windowName: "cto-agy", agyHome: "/x", launchCommand: "", executable: "/x/agy" }),
+    readHookToken: async () => "fixture-token",
     verify: async () => fake.verifyOk
-      ? { ok: true, snapshot: { paneId: "%7", session: "heydonna-app", windowName: "cto-agy", currentPath: "/x", currentCommand: "agy" } }
+      ? { ok: true, snapshot: { paneId: "%7", session: "heydonna-app", windowName: "cto-agy", currentPath: "/x", currentCommand: "agy", pid: "100", dead: false } }
       : { ok: false, reason: "pane_unavailable", detail: "gone" },
     capture: async () => fake.screen,
     paste: async (_pane, text) => { fake.pastes.push(text); fake.screen = typed(text); return true; },
@@ -160,10 +161,18 @@ test("send: concurrent sends are serialized (never interleave pastes)", async ()
   assert.deepEqual(h.fake.pastes, ["first"]);
 });
 
-test("hooks: tracks open turn, Stop closes it, a new conversation resets; always 200", async () => {
+test("hooks: only the authenticated pane generation can open a turn; fully idle Stop closes it", async () => {
   const h = harness();
-  const post = (b: unknown) => h.app.request("/hooks/cto", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(b) });
-  assert.equal((await post({ hookEventName: "SessionStart", conversationId: "c1", lastUserInput: "hello" })).status, 200);
+  const post = (b: object, token = "fixture-token") => h.app.request("/hooks/cto", { method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
+    body: JSON.stringify({ cwd: "/x", paneId: "%7", agentPid: "100", ...b }) });
+  const start = { hookEventName: "PreInvocation", conversationId: "c1", lastUserInput: "hello", invocationNum: 0 };
+  await post(start, "wrong-token");
+  await post({ ...start, agentPid: "stale" });
+  assert.equal(h.tracker.openAgeMs(), null);
+  assert.equal((await post(start)).status, 200);
+  assert.notEqual(h.tracker.openAgeMs(), null);
+  await post({ hookEventName: "Stop", conversationId: "c1", fullyIdle: false });
   assert.notEqual(h.tracker.openAgeMs(), null);
   await post({ hookEventName: "Stop", conversationId: "c1", fullyIdle: true, terminationReason: "NO_TOOL_CALL" });
   assert.equal(h.tracker.openAgeMs(), null);

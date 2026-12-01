@@ -92,7 +92,7 @@ export function agyComposerHolds(composer: AgyComposer, payload: string): boolea
   if (composer.kind !== "text") return false;
   if (/\[Pasted text/i.test(composer.text)) return false;
   const squash = (s: string) => s.replace(/\s+/g, " ").trim();
-  return squash(composer.text).includes(squash(payload));
+  return squash(composer.text) === squash(payload);
 }
 
 function textOf(value: unknown): string[] {

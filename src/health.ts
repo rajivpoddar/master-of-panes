@@ -36,6 +36,10 @@ import { paneAddress, paneAddress as resolvePaneAddress, verifyPaneIdentity, typ
 import { pinFrom, pinDrift } from "./interruptBeforeClear.js";
 import { latestSessionStartEventId } from "./sessionStartClearWait.js";
 import { composerText } from "./composer.js";
+import { CtoHealthChecker } from "./ctoHealth.js";
+import { CTO_AGENT_COMMAND, CTO_SLOT_ID, loadCtoPaneConfig, verifyCtoPane } from "./ctoPane.js";
+import { tmuxCapture, type CtoTurnTracker } from "./ctoRoutes.js";
+import { agyProfileFromEnv } from "./agyAdapter.js";
 import { withSlotSendLock } from "./slotSendLock.js";
 import { pmExitStallReason } from "./pmHandoffExit.js";
 
@@ -235,8 +239,10 @@ export const SHELL_COMMANDS = new Set(["zsh", "bash", "sh", "fish"]);
 
 // Pane current-commands that indicate an agent TUI is booted (Claude Code or
 // omp/oh-my-pi). The respawn endpoint uses this to know when a launch succeeded.
-export const AGENT_COMMANDS = new Set(["claude", "omp"]);
+export const SLOT_AGENT_COMMANDS = new Set(["claude", "omp"]);
+export const AGENT_COMMANDS = new Set([...SLOT_AGENT_COMMANDS, CTO_AGENT_COMMAND]);
 
+// Claude/OMP only. CTO activity is supplied by its agy lifecycle hooks and terminal, not this watcher.
 const SLOT_JSONL_DIRS: Record<number, string> = {
   0: "/Users/rajiv/.claude/projects/-Users-rajiv-Downloads-projects-heydonna-app",
   ...Object.fromEntries(DEV_SLOT_NUMBERS.map((slot) => [slot, SLOT_RUNTIME_IDENTITIES[slot].jsonlPath])),
@@ -333,10 +339,24 @@ export class ProcessHealthChecker {
     replacedHandoff: { requestedAt: string; obligationId: string | null } | null,
   ) => void;
 
+  private readonly ctoHealth?: CtoHealthChecker;
+
   constructor(
     private db: MoPDatabase,
     private relay: TmuxRelay,
-  ) {}
+    ctoTracker?: CtoTurnTracker,
+  ) {
+    if (ctoTracker) this.ctoHealth = new CtoHealthChecker({
+      config: loadCtoPaneConfig,
+      verify: (config) => verifyCtoPane(config, this.runShell, undefined, true),
+      owns: async (pane, config) => ProcessHealthChecker.ownedAgent(await this.processImagePath(pane.pid), config.executable),
+      capture: tmuxCapture,
+      run: (command, options) => this.runShell(command, options),
+      tracker: ctoTracker,
+      profile: agyProfileFromEnv(),
+      log: (event, payload) => db.logEvent(CTO_SLOT_ID, event, null, null, payload),
+    });
+  }
 
   /** PM is always provisioned; a dev slot is provisioned once its checkout exists. */
   private isSlotProvisioned(slot: number): boolean {
@@ -766,8 +786,12 @@ export class ProcessHealthChecker {
     }
   }
 
-  /** A known identity with exactly one live Claude child. */
-  private static ownedAgent(identity: string | null): boolean {
+  /** PM has a pane/child tuple; CTO's launcher execs the configured agy image directly. */
+  private static ownedAgent(identity: string | null, expectedAgyImage?: string): boolean {
+    if (expectedAgyImage !== undefined) {
+      if (identity === null) return false;
+      try { return identity === realpathSync(expectedAgyImage); } catch { return false; }
+    }
     return identity !== null && /^\d+:\d+$/.test(identity);
   }
 
@@ -1066,7 +1090,7 @@ export class ProcessHealthChecker {
   }
 
   private isAgentCommand(slotNum: number, command: string | null): boolean {
-    return command !== null && (AGENT_COMMANDS.has(command)
+    return command !== null && (SLOT_AGENT_COMMANDS.has(command)
       || (slotNum === 0 && /^\d+\.\d+\.\d+$/.test(command)));
   }
 
@@ -1430,6 +1454,8 @@ export class ProcessHealthChecker {
 
     // After periodic dead-process checks, scan for exit_pending on idle slots.
     if (!pmOnly) await this.checkExitPending();
+    // Independent budget, identity and lock; never delay or gate a PM health check.
+    void this.ctoHealth?.check().catch((error) => console.error("[health][cto] check failed:", error));
   }
 
   // ─── Exit Pending: process receipts only, never timer-driven /exit ───

@@ -34,6 +34,8 @@ export type CtoPaneConfig = {
   agyHome: string;
   /** Shell command that (re)launches agy in the pane. */
   launchCommand: string;
+  /** Exact executable path used for process ownership, never inferred from the command label. */
+  executable: string;
 };
 
 export type CtoPaneSnapshot = {
@@ -42,6 +44,8 @@ export type CtoPaneSnapshot = {
   windowName: string;
   currentPath: string;
   currentCommand: string;
+  pid: string;
+  dead: boolean;
 };
 
 export type CtoPaneResult =
@@ -82,18 +86,20 @@ export function loadCtoPaneConfig(
     // Not provisioned yet: every CTO surface reports cto_not_configured.
   }
   const agyHome = resolve(env.AGY_HOME || file.AGY_HOME || resolve(home, ".local/share/heydonna-cto-agy"));
+  const executable = resolve(env.AGY_BIN || file.AGY_BIN || resolve(home, ".local/bin/agy"));
   return {
+    executable,
     paneId: (env.CTO_TMUX_PANE || file.CTO_TMUX_PANE || "").trim(),
     session: (env.CTO_TMUX_SESSION || file.CTO_TMUX_SESSION || "").trim(),
     windowName: CTO_WINDOW_NAME,
     agyHome,
     launchCommand: env.MOP_CTO_LAUNCH_COMMAND || file.MOP_CTO_LAUNCH_COMMAND
-      || `bash ${resolve(home, ".local/bin/launch-cto-agy.sh")}`,
+      || `env AGY_BIN=${ctoShellQuote(executable)} /bin/bash ${ctoShellQuote(resolve(agyHome, ".mop/launch-cto-agy.sh"))} --continue`,
   };
 }
 
-function shellEscape(value: string): string {
-  return `'${value.replace(/'/g, "'\\\\''")}'`;
+export function ctoShellQuote(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
 /**
@@ -105,6 +111,7 @@ export async function verifyCtoPane(
   config: CtoPaneConfig,
   runShell: PaneCommandRunner = execShell,
   deadline?: number,
+  includeDead = false,
 ): Promise<CtoPaneResult> {
   if (!/^%\d+$/.test(config.paneId) || !config.session) {
     return { ok: false, reason: "cto_not_configured", detail: "CTO_TMUX_PANE/CTO_TMUX_SESSION are not set" };
@@ -114,7 +121,7 @@ export async function verifyCtoPane(
   let line: string;
   try {
     const result = await runShell(
-      `tmux display-message -t ${shellEscape(config.paneId)} -p '#{pane_id}|#{session_name}|#{window_name}|#{pane_dead}|#{pane_current_command}|#{pane_current_path}'`,
+      `tmux display-message -t ${ctoShellQuote(config.paneId)} -p '#{pane_id}|#{session_id}|#{session_name}|#{window_index}|#{window_name}|#{pane_dead}|#{pane_pid}|#{pane_current_command}|#{pane_current_path}'`,
       { timeout },
     );
     line = result.stdout.trimEnd().split(/\r?\n/, 1)[0] ?? "";
@@ -126,24 +133,30 @@ export async function verifyCtoPane(
     };
   }
   const fields = line.split("|");
-  if (fields.length < 6) {
+  if (fields.length < 9) {
     return { ok: false, reason: "pane_unavailable", detail: `CTO pane ${config.paneId} returned a malformed identity` };
   }
-  const [paneId, session, windowName, dead, command] = fields;
-  const currentPath = fields.slice(5).join("|");
+  const [paneId, sessionId, session, windowIndex, windowName, dead, pid, command] = fields;
+  const currentPath = fields.slice(8).join("|");
   if (paneId !== config.paneId) {
     return { ok: false, reason: "identity_mismatch", detail: `pane id ${paneId} != pinned ${config.paneId}` };
   }
-  if (session !== config.session) {
+  if (session !== config.session && sessionId !== config.session) {
     return { ok: false, reason: "identity_mismatch", detail: `session ${session} != pinned ${config.session}` };
+  }
+  if (windowIndex === "0" && session === "0") {
+    return { ok: false, reason: "identity_mismatch", detail: "CTO cannot occupy the PM window" };
   }
   if (windowName !== config.windowName) {
     return { ok: false, reason: "identity_mismatch", detail: `window ${windowName} != ${config.windowName}` };
   }
-  if (dead === "1") return { ok: false, reason: "pane_unavailable", detail: `CTO pane ${config.paneId} is dead` };
+  if (!/^[01]$/.test(dead) || !/^\d+$/.test(pid) || !/^\d+$/.test(windowIndex)) {
+    return { ok: false, reason: "pane_unavailable", detail: "CTO pane process state is unreadable" };
+  }
+  if (dead === "1" && !includeDead) return { ok: false, reason: "pane_unavailable", detail: `CTO pane ${config.paneId} is dead` };
   const normalized = currentPath.trim() ? resolve(currentPath.trim()) : "";
   if (normalized !== resolve(config.agyHome)) {
     return { ok: false, reason: "identity_mismatch", detail: `cwd ${normalized || "empty"} != ${resolve(config.agyHome)}` };
   }
-  return { ok: true, snapshot: { paneId, session, windowName, currentPath: normalized, currentCommand: command } };
+  return { ok: true, snapshot: { paneId, session, windowName, currentPath: normalized, currentCommand: command, pid, dead: dead === "1" } };
 }

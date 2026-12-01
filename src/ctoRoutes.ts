@@ -16,8 +16,8 @@
  *   - 200 only when agy's own hook reported a turn whose prompt equals the pasted text.
  *   - A paste with no such proof is UNKNOWN (502): never auto-resent, never reported delivered.
  */
-import { randomBytes } from "node:crypto";
-import { unlink, writeFile } from "node:fs/promises";
+import { randomBytes, timingSafeEqual } from "node:crypto";
+import { readFile, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Hono } from "hono";
@@ -26,12 +26,16 @@ import {
   CTO_MAX_OPEN_TURN_MS, agyComposer, agyComposerHolds, agyIsBusy, confirmAgyAcceptance,
   type AgyHookPromptEvent, type AgyProfile, DEFAULT_AGY_PROFILE,
 } from "./agyAdapter.js";
-import { CTO_SLOT_ID, type CtoPaneConfig, type CtoPaneResult } from "./ctoPane.js";
+import { CTO_AGENT_COMMAND, CTO_SLOT_ID, type CtoPaneConfig, type CtoPaneResult } from "./ctoPane.js";
+import { withSlotSendLock } from "./slotSendLock.js";
 import { execShell } from "./asyncCommand.js";
 import { sha256Hex, type SendCustodyJournal, parseIdempotencyKey, type SendOutcome } from "./sendCustody.js";
 
 export type CtoHookPayload = {
   hookEventName?: string;
+  cwd?: string;
+  paneId?: string;
+  agentPid?: string;
   conversationId?: string;
   transcriptPath?: string;
   lastUserInput?: string;
@@ -43,7 +47,8 @@ export type CtoHookPayload = {
 
 /** In-memory view of the agy session built from hooks. Rebuilt from the next hook after a MoP restart. */
 export class CtoTurnTracker {
-  private prompts: AgyHookPromptEvent[] = [];
+  private prompts: Array<AgyHookPromptEvent & { seq: number }> = [];
+  private seq = 0;
   private openSinceMs: number | null = null;
   private lastHookMs: number | null = null;
   conversationId: string | null = null;
@@ -57,6 +62,7 @@ export class CtoTurnTracker {
   record(p: CtoHookPayload): void {
     const at = this.now();
     this.lastHookMs = at;
+    this.seq++;
     if (typeof p.conversationId === "string") {
       if (this.conversationId && this.conversationId !== p.conversationId) {
         this.prompts = [];
@@ -67,21 +73,25 @@ export class CtoTurnTracker {
     if (typeof p.transcriptPath === "string") this.transcriptPath = p.transcriptPath;
     const event = p.hookEventName;
     const prompt = typeof p.lastUserInput === "string" ? p.lastUserInput : null;
-    if (event === "SessionStart" || event === "PreInvocation") {
-      if (prompt !== null) this.prompts.push({ prompt, atMs: at });
+    if (event === "PreInvocation") {
+      if (prompt !== null && (p.invocationNum === 0 || this.openSinceMs === null)) this.prompts.push({ prompt, atMs: at, seq: this.seq });
       if (this.openSinceMs === null) this.openSinceMs = at;
       if (this.prompts.length > 64) this.prompts.splice(0, this.prompts.length - 64);
     } else if (event === "Stop") {
-      this.openSinceMs = null;
+      if (p.fullyIdle === true) this.openSinceMs = null;
       this.lastStop = { atMs: at, fullyIdle: p.fullyIdle === true, reason: String(p.terminationReason ?? "") };
     }
   }
 
-  promptEvents(): AgyHookPromptEvent[] { return this.prompts.slice(); }
+  activitySequence(): number { return this.seq; }
+  promptEvents(after: number): AgyHookPromptEvent[] { return this.prompts.filter((event) => event.seq > after); }
   openAgeMs(): number | null { return this.openSinceMs === null ? null : this.now() - this.openSinceMs; }
   lastHookAgeMs(): number | null { return this.lastHookMs === null ? null : this.now() - this.lastHookMs; }
   /** The pane was (re)started: any open turn belongs to the dead process. */
-  reset(): void { this.prompts = []; this.openSinceMs = null; this.lastStop = null; this.pendingSinceMs = null; }
+  reset(): void {
+    this.seq++; this.prompts = []; this.openSinceMs = null; this.lastStop = null; this.pendingSinceMs = null;
+    this.lastHookMs = null; this.conversationId = null; this.transcriptPath = null;
+  }
   markPending(): void { if (this.pendingSinceMs === null) this.pendingSinceMs = this.now(); }
   clearPending(): void { this.pendingSinceMs = null; }
   pendingAgeMs(): number | null { return this.pendingSinceMs === null ? null : this.now() - this.pendingSinceMs; }
@@ -110,6 +120,7 @@ export type CtoRouteDeps = {
   paste: (paneId: string, text: string) => Promise<boolean>;
   submit: (paneId: string) => Promise<boolean>;
   profile?: AgyProfile;
+  readHookToken?: (home: string) => Promise<string>;
   logEvent: (slot: number, type: string, payload: Record<string, unknown>) => void;
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
@@ -127,36 +138,37 @@ const refusal = (reason: string, status: number, detail?: string): SendOutcome =
   body: { success: false, reason, zero_effect: true, safe_to_retry: true, ...(detail ? { detail } : {}) },
 });
 
-export function registerCtoRoutes(app: Hono, deps: CtoRouteDeps): void {
+export function registerCtoRoutes(app: Hono, deps: CtoRouteDeps) {
   const now = deps.now ?? Date.now;
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const profile = deps.profile ?? DEFAULT_AGY_PROFILE;
   const waitIdleMs = deps.waitIdleMs ?? 20_000;
   const acceptanceTimeoutMs = deps.acceptanceTimeoutMs ?? 15_000;
   const dwellMs = deps.pasteDwellMs ?? 400;
-  // One writer into the pane at a time: two keyed sends must never interleave their pastes.
-  let tail: Promise<unknown> = Promise.resolve();
-  const serialized = <T>(fn: () => Promise<T>): Promise<T> => {
-    const next = tail.then(fn, fn);
-    tail = next.catch(() => undefined);
-    return next;
-  };
-
+  const readHookToken = deps.readHookToken ?? ((home: string) => readFile(join(home, ".mop/hook-token"), "utf8"));
   app.post("/hooks/cto", async (c) => {
+    // Observer only: agy must proceed even if MoP or its journal is down.
     const body = (await c.req.json().catch(() => null)) as CtoHookPayload | null;
-    // Fail open: agy hooks are synchronous, so this must be quick and never an error.
-    if (body && typeof body === "object") {
-      deps.tracker.record(body);
-      const prompt = typeof body.lastUserInput === "string" ? body.lastUserInput : null;
+    const config = deps.config();
+    const token = (await readHookToken(config.agyHome).catch(() => "")).trim();
+    const expected = Buffer.from(`Bearer ${token}`);
+    const provided = Buffer.from(c.req.header("authorization") ?? "");
+    if (!token || expected.length !== provided.length || !timingSafeEqual(expected, provided)
+      || !body || body.cwd !== config.agyHome || body.paneId !== config.paneId
+      || !["PreInvocation", "PostInvocation", "Stop"].includes(body.hookEventName ?? "")) return c.json({});
+    const pane = await deps.verify();
+    if (!pane.ok || pane.snapshot.dead || pane.snapshot.currentCommand !== CTO_AGENT_COMMAND
+      || body.paneId !== pane.snapshot.paneId || pane.snapshot.pid !== body.agentPid) return c.json({});
+    deps.tracker.record(body);
+    const prompt = typeof body.lastUserInput === "string" ? body.lastUserInput : null;
+    try {
       deps.logEvent(CTO_SLOT_ID, "cto_hook", {
-        hook: body.hookEventName ?? null,
-        conversationId: body.conversationId ?? null,
+        hook: body.hookEventName, conversationId: body.conversationId ?? null,
         promptSha: prompt === null ? null : sha256Hex(prompt).slice(0, 16),
         promptChars: prompt === null ? null : prompt.length,
-        fullyIdle: body.fullyIdle ?? null,
-        terminationReason: body.terminationReason ?? null,
+        fullyIdle: body.fullyIdle ?? null, terminationReason: body.terminationReason ?? null,
       });
-    }
+    } catch (error) { console.error("[cto] hook event log unavailable", error); }
     return c.json({});
   });
 
@@ -189,30 +201,35 @@ export function registerCtoRoutes(app: Hono, deps: CtoRouteDeps): void {
     if (!key) return c.json({ error: "Missing or invalid 'key'" }, 400);
     const row = deps.journal.lookup(`${CTO_SLOT_ID}:${key}`);
     if (!row) return c.json({ found: false, state: null }, 404);
-    return c.json({ found: true, state: row.state, reason: row.reason, attempts: row.attempts, updated_at: row.updated_at });
+    const digest = c.req.query("command_digest");
+    return c.json({ found: true, state: row.state, reason: row.reason, attempts: row.attempts,
+      updated_at: row.updated_at, command_digest_match: !!digest && digest === row.command_digest });
   });
 
-  app.post("/cto/send", async (c) => {
-    const key = parseIdempotencyKey(c.req.header("idempotency-key"));
-    if (!key) return c.json({ success: false, reason: "idempotency_key_required", zero_effect: true, safe_to_retry: false }, 400);
-    const body = (await c.req.json().catch(() => null)) as { text?: unknown } | null;
-    const text = typeof body?.text === "string" ? body.text.replace(/\r\n/g, "\n").trim() : "";
-    if (!text) return c.json({ success: false, reason: "empty_text", zero_effect: true, safe_to_retry: false }, 400);
+  const send = async (rawKey: string | null | undefined, rawText: unknown): Promise<Response> => {
+    const key = parseIdempotencyKey(rawKey);
+    if (!key) return json({ success: false, reason: "idempotency_key_required", zero_effect: true, safe_to_retry: false }, 400);
+    const text = typeof rawText === "string" ? rawText.replace(/\r\n/g, "\n").trim() : "";
+    if (!text) return json({ success: false, reason: "empty_text", zero_effect: true, safe_to_retry: false }, 400);
+    // Bracketed paste cannot safely represent embedded terminal controls.
+    if (/[\x00-\x08\x0b-\x1f\x7f-\x9f]/.test(text)) {
+      return json({ success: false, reason: "unsafe_control_character", zero_effect: true, safe_to_retry: false }, 400);
+    }
 
     const first = await deps.verify();
-    if (!first.ok) {
-      // Nothing recorded, nothing written.
-      return c.json({ success: false, reason: first.reason, detail: first.detail, zero_effect: true, safe_to_retry: true, idempotency_key: key }, 409);
+    if (!first.ok || first.snapshot.dead || first.snapshot.currentCommand !== CTO_AGENT_COMMAND) {
+      return json({ success: false, reason: first.ok ? "cto_agent_unavailable" : first.reason, zero_effect: true, safe_to_retry: true, idempotency_key: key }, 409);
     }
-    const paneId = first.snapshot.paneId;
+    const { paneId, pid } = first.snapshot;
     const recipientIntact = async (): Promise<boolean> => {
       const again = await deps.verify();
-      return again.ok && again.snapshot.paneId === paneId;
+      return again.ok && !again.snapshot.dead && again.snapshot.currentCommand === CTO_AGENT_COMMAND
+        && again.snapshot.paneId === paneId && again.snapshot.pid === pid;
     };
 
     const run = await deps.journal.run(
-      { scope: `${CTO_SLOT_ID}:${key}`, slot: CTO_SLOT_ID, key, digest: sha256Hex(text), commandDigest: sha256Hex(text), destination: paneId },
-      () => serialized(async (): Promise<SendOutcome> => {
+      { scope: `${CTO_SLOT_ID}:${key}`, slot: CTO_SLOT_ID, key, digest: sha256Hex(text), commandDigest: sha256Hex(text), destination: `${paneId}:${pid}` },
+      () => withSlotSendLock(CTO_SLOT_ID, async (): Promise<SendOutcome> => {
         // 1. Wait (bounded) for the current turn to end, then require an idle, EMPTY composer.
         const deadline = now() + waitIdleMs;
         let screen = await deps.capture(paneId).catch(() => "");
@@ -228,11 +245,10 @@ export function registerCtoRoutes(app: Hono, deps: CtoRouteDeps): void {
         if (!(await recipientIntact())) return refusal("recipient_changed", 409);
 
         // 2. Paste as one bracketed paste and prove it landed before submitting.
-        const pastedAt = now();
-        if (!(await deps.paste(paneId, text))) return refusal("cto_paste_failed", 502);
+        if (!(await deps.paste(paneId, text))) return { status: 502, body: { success: false, reason: "cto_paste_outcome_unknown" } };
         await sleep(dwellMs);
         const after = agyComposer(await deps.capture(paneId).catch(() => ""), profile);
-        const landed = after.kind === "text" && (agyComposerHolds(after, text) || after.text.includes("[Pasted text"));
+        const landed = agyComposerHolds(after, text);
         if (!landed) {
           // Not visible in the composer: nothing was submitted. Safe to retry unless the paste is unreadable.
           return after.kind === "empty" ? refusal("cto_paste_not_visible", 502) : { status: 502, body: { success: false, reason: "cto_paste_unverified" } };
@@ -240,11 +256,12 @@ export function registerCtoRoutes(app: Hono, deps: CtoRouteDeps): void {
         if (!(await recipientIntact())) return { status: 502, body: { success: false, reason: "recipient_changed_after_paste" } };
 
         // 3. Submit, then require agy's own record of THIS prompt.
+        const hookCursor = deps.tracker.activitySequence();
         if (!(await deps.submit(paneId))) return { status: 502, body: { success: false, reason: "cto_submit_failed" } };
         const proof = await confirmAgyAcceptance({
           sentText: text,
-          hookEvents: () => deps.tracker.promptEvents(),
-          notBeforeMs: pastedAt,
+          hookEvents: () => deps.tracker.promptEvents(hookCursor),
+          notBeforeMs: 0,
           recipientIntact,
           timeoutMs: acceptanceTimeoutMs,
           now,
@@ -255,7 +272,6 @@ export function registerCtoRoutes(app: Hono, deps: CtoRouteDeps): void {
           deps.logEvent(CTO_SLOT_ID, "cto_send_accepted", { key, via: proof.via ?? null });
           return { status: 200, body: { success: true, accepted: true, acceptance: proof.reason, idempotency_key: key } };
         }
-        deps.tracker.markPending();
         return { status: 502, body: { success: false, reason: proof.reason, idempotency_key: key } };
       }),
     );
@@ -268,7 +284,12 @@ export function registerCtoRoutes(app: Hono, deps: CtoRouteDeps): void {
       { success: accepted, duplicate: true, accepted: run.row.state === "accepted", state: run.row.state, reason: run.row.reason, idempotency_key: key },
       accepted ? 200 : 409,
     );
+  };
+  app.post("/cto/send", async (c) => {
+    const body = (await c.req.json().catch(() => null)) as { text?: unknown } | null;
+    return send(c.req.header("idempotency-key"), body?.text);
   });
+  return send;
 }
 
 // ─── tmux primitives (default deps) ────────────────────────────────────────
