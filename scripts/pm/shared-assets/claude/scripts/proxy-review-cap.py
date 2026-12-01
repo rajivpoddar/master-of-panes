@@ -23,13 +23,16 @@ left REVIEW_CAP_2 with zero reviews). A 12b reservation made by the launcher is 
 runner writes its completion file, no receipt carries the token, and its output is readable-or-absent, has no verdict
 marker and has not been written in the last 15 minutes. For completed rc 73/74/75 refusals, scan immediately instead.
 Launcher death does not prove a detached runner ended; age is never proof of termination. Missing or unreadable evidence
-and legacy reservations remain counted. A receipt carrying a released token still counts as its own round. An untagged PM
-copy pairs only when its exact review text, full head, completion, timestamps and unique output identity agree.
+and legacy reservations remain counted. A receipt carrying a released token still counts as its own round.
+A posted verdict pairs with its launch ONLY through the original `REVIEW_ROUND_RECEIPT: <token>` line it carries.
+Text, prefix, head or timestamp similarity never pairs: a PM copy without that line is its own round, and PM adds the
+original line from the completed review's output file (CTO ruling on #15492, 1 Dec).
+A launcher that exits non-zero before it ever starts the runner records its own completion file, so only that launch
+is released (pre-spawn release, proxy-agent.sh trap).
 A PM cap disposition posted as a plain `PM 12b: PASS at <sha>` whose own line starts `S153 disposition at REVIEW_CAP_2`
 (or S159) attests the existing round two; it is not a new review (#15485, CTO REVISE at 2c33d16a).
 """
 import json
-from datetime import datetime
 import os
 from pathlib import Path
 import re
@@ -130,44 +133,7 @@ def is_verdict(stage, lines, tokens):
     return bool(QA.fullmatch(first) or QA.fullmatch(last) or QA_PASS.fullmatch(last))
 
 
-def copied_review_token(comment, reservations):
-    """Pair only an unambiguous, substantial exact copy of a completed review at the same full head."""
-    body = comment["body"]
-    first = body.splitlines()[0]
-    if not re.match(rf"^#{{0,6}} ?PM 12b(?: delta)?: (?:PASS|REVISE|BLOCK|FAIL) at {FULL_SHA}(?=$|[\s.,;)])", first):
-        return None
-    try:
-        posted = datetime.fromisoformat(comment.get("created_at", "").replace("Z", "+00:00")).timestamp()
-    except (ValueError, AttributeError, OverflowError):
-        return None
-    matches = []
-    for entry in reservations:
-        if not isinstance(entry, dict):
-            continue
-        try:
-            token = reservation_token(entry)
-            path = Path(entry["out_file"])
-            completion = Path(entry["completion_file"])
-            created = entry["created_at"]
-            info = path.stat()
-            if (not path.is_absolute() or not completion.is_absolute() or type(created) not in (int, float)
-                    or created > posted or info.st_mtime > posted + 1 or info.st_size > OUT_SCAN_MAX_BYTES
-                    or not re.fullmatch(r"[0-9]{1,3}\n", completion.read_text(encoding="utf-8"))):
-                continue
-            text = path.read_text(encoding="utf-8")
-        except (OSError, UnicodeError, KeyError, TypeError, ValueError):
-            continue
-        if not text or text.splitlines()[0] != first:
-            continue
-        # GitHub copies may be truncated or followed by a PM note, but a short shared header is not identity.
-        common = os.path.commonprefix([body, text])
-        source_tokens = set(TOKEN.findall(text))
-        if len(common) >= 512 and (not source_tokens or source_tokens == {token}):
-            matches.append(token)
-    return matches[0] if len(matches) == 1 else None
-
-
-def read_receipts(stage, pages, reservations=()):
+def read_receipts(stage, pages):
     if not isinstance(pages, list) or not pages or any(not isinstance(page, list) for page in pages):
         raise ValueError("unexpected comment pages")
     receipts = {}
@@ -194,8 +160,7 @@ def read_receipts(stage, pages, reservations=()):
             key = str(comment["id"])
             if findings_all_other(lines):
                 key = WAIVED + key
-            receipts[key] = (tokens.pop() if len(tokens) == 1 else
-                             copied_review_token(comment, reservations) if stage == "12b" and not tokens else None)
+            receipts[key] = tokens.pop() if len(tokens) == 1 else None
     return receipts
 
 
@@ -260,13 +225,13 @@ def merge_receipts(saved, current):
     return saved
 
 
-def fetch_receipts(stage, pr, reservations=()):
+def fetch_receipts(stage, pr):
     response = subprocess.run(
         ["gh", "api", "--hostname", "github.com", "--paginate", "--slurp",
          f"repos/Scribie/heydonna-app/issues/{pr}/comments?per_page=100"],
         check=True, capture_output=True, timeout=12,
     )
-    return read_receipts(stage, json.loads(response.stdout), reservations)
+    return read_receipts(stage, json.loads(response.stdout))
 
 
 def is_debug_brief(brief):
@@ -402,7 +367,7 @@ def check(conn, stage, pr, reserve, debug=False, environ=None):
     try:
         # The transaction spans lookup, decision and reservation: another launcher
         # cannot reuse this snapshot while we're claiming a slot.
-        current = fetch_receipts(stage, pr, reservations)
+        current = fetch_receipts(stage, pr)
     except (OSError, subprocess.SubprocessError, ValueError):
         return 76, f"REVIEW_CAP_UNKNOWN {label} reason=github_history_unavailable", ""
     receipts = merge_receipts(receipts, current)
