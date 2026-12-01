@@ -2877,7 +2877,7 @@ proxy_agent_select() {
   # Rajiv D0AMF0XE6TS thread 1795816379.294849, ts 1795828139.744679 ("B" = use pi for any builder/QA lane under the Inkling cap), with the pi
   # wrapper command guard in place (option C, pi-lane/claude.bak-20261128-piguard). A tier-picked inkling-2-mini builder/QA lane runs under pi.
   # PROXY_AGENT_PI_DEFAULT=0 opts out.
-  if [[ "$MODEL" == inkling-2-mini && "${PROXY_AGENT_PI_DEFAULT:-1}" != 0 ]]; then
+  if [[ "$MODEL" == inkling-2-mini && "${PROXY_AGENT_PI_DEFAULT:-0}" != 0 ]]; then  # default OFF: Claude Code harness on ftA (Rajiv C0ALZJHGE49 ts 1796091683.145999)
     case "$TYPE" in hd-builder|hd-proof-qa) MODEL=pi/inkling-2-mini; MODEL_EXPLICIT=1; SELECT_REASON="${SELECT_REASON}:pi_default";; esac
   fi
   if [[ "$MODEL" == inkling-2-mini || "$MODEL" == pi/inkling-2-mini ]]; then
