@@ -24,6 +24,8 @@ runner writes its completion file, no receipt carries the token, and its output 
 marker and has not been written in the last 15 minutes. Launcher death does not prove a detached runner ended; age is
 never proof of termination. Missing or unreadable evidence and legacy reservations remain counted. A receipt carrying a
 released token still counts as its own round, so pairing with REVIEW_ROUND_RECEIPT holds.
+A PM cap disposition posted as a plain `PM 12b: PASS at <sha>` whose own line starts `S153 disposition at REVIEW_CAP_2`
+(or S159) attests the existing round two; it is not a new review (#15485, CTO REVISE at 2c33d16a).
 """
 import json
 import os
@@ -52,6 +54,9 @@ TOKEN = re.compile(r"^REVIEW_ROUND_RECEIPT: ([0-9a-f]{32})$", re.M)
 S153_ROUND_TWO = "s153:round-2"  # Cached history evidence, not a receipt ID.
 S153_DISPOSITION = re.compile(rf"^PM 12b: PASS at {SHA} \(S153 disposition\)$")
 S153_REVISE = "Reviewer verdict at this head was REVISE with REVIEW_CAP_2 (round 2)"
+# A PM cap disposition posted as a plain "PM 12b: PASS at <sha>" first line (CTO REVISE on #15485 at 2c33d16a, C0ALZJHGE49
+# thread 1796109360.879769): its own line says it dispositions REVIEW_CAP_2, so it attests round two instead of being a new review.
+S153_ATTESTATION = re.compile(r"^S1(?:53|59) disposition at REVIEW_CAP_2\b", re.M)
 WAIVED = "other:"  # Receipt key prefix for an all-`other` verdict; the rest of the key is the comment id.
 _TAGS = "data-loss/security|data-loss|security|behavior-regression|behavior|product|other"
 FINDING_TAG = re.compile(
@@ -142,6 +147,9 @@ def read_receipts(stage, pages):
                     receipts[S153_ROUND_TWO] = None
                 continue
             tokens = set(TOKEN.findall(body))
+            if stage == "12b" and PM.match(first) and PM.match(first)[2] == "PASS" and not tokens and S153_ATTESTATION.search(body):
+                receipts[S153_ROUND_TWO] = None  # attests the existing round two; the PASS and earlier verdicts stay as posted
+                continue
             if not is_verdict(stage, lines, tokens):
                 continue
             key = str(comment["id"])

@@ -1,0 +1,12 @@
+PM 12b: PASS at d9a61aa1420c9c9de23149c2c21edd7e7ea268bc
+
+S153 disposition at REVIEW_CAP_2 (two real REVISE rounds: ad548c8c, 03e8c49d; ladder pel-mx4cwhou-b4eb6f79, pm_act). Scope: audit + proofread → gemini-3.1-flash-lite (Rajiv ts 1796090085.058079; narrowing OK ts 1796104426.044409).
+Findings:
+1. data-loss/security, paid chat replay across deploy: OUT of this diff (convex/chatActions.ts untouched; chat behavior byte-identical to main). Rule 59 follow-up, carried as a must-fix AC into the backend chat/format remap child of #15479.
+2. other, preview seed 5.5 cache rates: moot (no default path reaches 5.5).
+3. other, audit settled-debit proof: CLOSED (real route + real ledger test: one settle, held 0, priced usage row on google/gemini-3.1-flash-lite).
+4. other, S133 mutations: CLOSED (RED→GREEN on all 6 rows, 8/8 killed, typechecks rc=0, 135 affected files 5,784 passed).
+5. other, prod pricing readback: post-deploy readback, with #15488 as follow-up.
+6. other, Closes-scope tracking: #15478 scope note posted (audit + proofread only); chat/format/SC/review under the #15479 backend child.
+7. other, S109 re-pins (5.5 explicit selection, 200 credits, cache_control undefined): re-pin authority Rajiv ts 1796090085.058079.
+Next: one exact-head CI+E2E round; rule-62 ci_input_changed main merge as a separate box step after it.

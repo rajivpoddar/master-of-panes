@@ -1224,7 +1224,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-proxy-launcher",
-      "sha256": "60e03684279f6bda8a4172a5165cf67582c75f5d73189aa1f4b3ecd16cc08c61",
+      "sha256": "ef58f7161334a1d47df713db05b09df585bbe379a1d55e9503791db2065a9205",
       "source_path": "claude/scripts/proxy-review-cap.py"
     },
     {
