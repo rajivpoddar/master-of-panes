@@ -585,8 +585,15 @@ def pane_live(pane, env):
     return pane + ' 0' in listing
 
 
+UNKNOWN_CUSTODY_RC = 76  # worker started but neither its receipt nor a live worker could be proven: do not replay
+
+
 def worker_alive(job_dir, pane, env):
-    """Evidence string when the handed-off worker is demonstrably running, else ''. Never touches the lane."""
+    """Evidence string only from THIS job's own worker, else ''. Never touches the lane.
+
+    worker.lock lives in this job's private dir and the kernel drops the flock when its holder exits, so a held lock is a live
+    worker of this job. The pane id was returned by this launch's own tmux new-window. A recently-modified stream file is NOT
+    evidence: a worker that already exited leaves one behind and would be reported STARTED while its lane is stranded."""
     try:
         with lock(job_dir / 'worker.lock', nonblocking=True):
             pass  # nobody holds it: the worker is not running (or has not started yet)
@@ -596,13 +603,24 @@ def worker_alive(job_dir, pane, env):
         pass
     if pane and pane_live(pane, env):
         return f'pane={pane}'
-    jsonl = read_json(job_dir / 'job.json').get('jsonl')
-    try:
-        if jsonl and time.time() - Path(jsonl).stat().st_mtime <= number(env, 'PROXY_AGENT_ALIVE_FRESH_S', 120, lo=1, hi=3600):
-            return 'stream_growing'
-    except OSError:
-        pass
     return ''
+
+
+def late_verdict(job_dir, pane, env):
+    """('receipt', terminal) | ('alive', evidence) | ('unknown', '') for a worker whose outcome the wait could not settle.
+
+    The worker writes receipt.json inside its worker.lock, so an unheld lock means any receipt is already on disk: reading the
+    receipt after the lock probe closes the exit-between-reads race."""
+    terminal = read_json(job_dir / 'receipt.json')
+    if type(terminal.get('rc')) is int:
+        return 'receipt', terminal
+    evidence = worker_alive(job_dir, pane, env)
+    if evidence:
+        return 'alive', evidence
+    terminal = read_json(job_dir / 'receipt.json')
+    if type(terminal.get('rc')) is int:
+        return 'receipt', terminal
+    return 'unknown', ''
 
 
 def lane_running(name, env):
@@ -639,17 +657,23 @@ def lane_running(name, env):
         for key in ('worker_pid', 'launcher_pid'):
             if pid_live(admission.get(key)):
                 return f'{key}={admission[key]}'
+        # A worker we left behind with unproven custody keeps the name occupied until its receipt lands (or the run is abandoned).
+        if admission.get('worker_unconfirmed') and admission.get('job_dir'):
+            job_dir = Path(admission['job_dir'])
+            if type(read_json(job_dir / 'receipt.json').get('rc')) is not int:
+                return worker_alive(job_dir, '', env) or f'unknown_custody job={job_dir}'
     return ''
 
 
-def reconcile_reservation(reservation, token, released):
+def reconcile_reservation(reservation, token, released, job_dir=None):
     """Record custody for a worker we are leaving behind; ride out a busy admission lock instead of giving up on it."""
     for attempt in range(20):
         try:
             with lock(reservation.parent / 'admission.lock', nonblocking=True):
                 current = read_json(reservation)
                 if current.get('token') == token:
-                    atomic(reservation, {} if released else {**current, 'worker_unconfirmed': True})
+                    atomic(reservation, {} if released else {**current, 'worker_unconfirmed': True,
+                                                             **({'job_dir': str(job_dir)} if job_dir else {})})
             return True
         except BlockingIOError:
             time.sleep(0.25)
@@ -733,8 +757,15 @@ def start(args, req, argv, handoff):
         except (OSError, subprocess.SubprocessError):
             pass  # the label is observability only; the pane ID owns the wait
         terminal, outcome = await_worker(pane, job_dir, env)
+    evidence = ''
+    if not terminal and outcome in LATE_OUTCOMES:
+        # Re-read the receipt before reporting any late outcome; STARTED needs positive evidence from this job's worker.
+        kind, found = late_verdict(job_dir, pane, env)
+        if kind == 'receipt':
+            terminal = found
+        elif kind == 'alive':
+            evidence = found
     if not terminal:
-        evidence = worker_alive(job_dir, pane, env) if outcome in LATE_OUTCOMES else ''
         released = False
         if not evidence:
             try:
@@ -742,14 +773,18 @@ def start(args, req, argv, handoff):
                     released = state(args, 'abandon', ['--rc', '2'], check=False).returncode == 0
             except (OSError, subprocess.SubprocessError):
                 note('WARN reason=worker_reconcile_incomplete')
-        if not reconcile_reservation(reservation, args.token, released):
+        if not reconcile_reservation(reservation, args.token, released, None if released else job_dir):
             note('WARN reason=worker_reconcile_incomplete')
         if evidence:
             # A worker that is running is a started lane, not a failed launch; a false failure invites a duplicate relaunch.
             report_started(args, job_dir, evidence, outcome, type=req.role, model=identity(model), out=out, log=job['log'])
             return 0
         note(f'{outcome} lane={args.name} job={job_dir} custody={"released" if released else "retained"}')
-        return 2
+        if released:
+            return 2
+        note(f'PROXY_AGENT_UNKNOWN_CUSTODY lane={args.name} job={job_dir} (no receipt, no live worker proven; the name stays '
+             'occupied until the receipt lands or the run is abandoned; do not relaunch)')
+        return UNKNOWN_CUSTODY_RC
     rc = terminal['rc']
     if rc == 0 and terminal.get('marker') in {'DONE', 'HANDOFF'} and not req.pm_role:
         cleanup(cwd, args.name)
@@ -776,10 +811,18 @@ def main(argv=None):
         rc, reason = exc.rc, exc.reason
         note(reason)
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
-        evidence = worker_alive(handoff[0], '', env) if handoff else ''
-        if evidence:
+        kind, found = late_verdict(handoff[0], '', env) if handoff else ('none', '')
+        if kind == 'receipt':
+            rc = found['rc']
+            note(f'PROXY_AGENT_TERMINAL rc={rc} lane={args.name} job={handoff[0]} (receipt found after {type(exc).__name__})')
+        elif kind == 'alive':
             rc = 0
-            report_started(args, handoff[0], evidence, type(exc).__name__)
+            report_started(args, handoff[0], found, type(exc).__name__)
+        elif kind == 'unknown':
+            rc = UNKNOWN_CUSTODY_RC
+            reconcile_reservation(run_root(env) / '.v2-admission' / (args.name + '.json'), args.token, False, handoff[0])
+            note(f'PROXY_AGENT_UNKNOWN_CUSTODY lane={args.name} job={handoff[0]} reason={type(exc).__name__} (no receipt, no live worker '
+                 'proven; the name stays occupied until the receipt lands or the run is abandoned; do not relaunch)')
         else:
             note(f'PROXY_AGENT_FAILED reason={type(exc).__name__}')
     finally:

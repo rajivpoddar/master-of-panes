@@ -1,4 +1,4 @@
-"""Focused tests: a live worker is a started lane (never exit 2); a dead one still fails; a duplicate lane name is refused."""
+"""Focused tests: STARTED needs positive evidence from this job's worker; a terminal receipt wins; unknown custody exits 76 and blocks replay; a duplicate lane name is refused."""
 import json
 import os
 from pathlib import Path
@@ -91,11 +91,62 @@ def test_alive_but_pane_unconfirmed_is_started_not_failed(h, worker, capsys):
     assert json.loads(h.reservation().read_text())['worker_unconfirmed'] is True
 
 
-def test_alive_by_fresh_stream_when_lock_probe_is_blind(h, capsys):
-    h.panes = None
+def test_dead_worker_with_fresh_stream_is_unknown_custody_not_started(h, capsys):
+    """CTO REVISE: a worker that already exited leaves a fresh stream file; that alone must never report STARTED rc 0."""
+    h.panes = None  # tmux blind, worker.lock unheld (dead), no receipt
     (h.tmp / 'result.jsonl').write_text('{}\n')  # stage_job records out.with_suffix('.jsonl') as the lane's stream
+    h.reservation().write_text(json.dumps({'token': h.args.token}))
+    rc = launcher.start(h.args, h.req, [], [])
+    out = capsys.readouterr()
+    assert rc == launcher.UNKNOWN_CUSTODY_RC == 76
+    assert 'PROXY_AGENT_STARTED' not in out.out and 'PROXY_AGENT_UNKNOWN_CUSTODY lane=proxy-lane-a' in out.err
+    assert 'abandon' not in h.states  # custody retained, not released
+    res = json.loads(h.reservation().read_text())
+    assert res['worker_unconfirmed'] is True and res['job_dir'] == str(h.jobdir)
+
+
+def test_unknown_custody_keeps_the_name_occupied_until_receipt(h, monkeypatch):
+    """No replay: the same-name guard treats an unproven worker as running until its receipt lands."""
+    _custody(h.tmp, token='t5')
+    h.reservation().write_text(json.dumps({'token': 't5', 'worker_unconfirmed': True, 'job_dir': str(h.jobdir)}))
+    monkeypatch.setattr(launcher, 'capture', lambda c, **k: SimpleNamespace(stdout=''))
+    assert launcher.lane_running('proxy-lane-a', h.env) == f'unknown_custody job={h.jobdir}'
+    (h.jobdir / 'receipt.json').write_text(json.dumps({'rc': 0, 'marker': 'DONE'}))
+    assert launcher.lane_running('proxy-lane-a', h.env) == ''  # resolved by the terminal receipt
+
+
+def test_unknown_custody_name_shows_live_lock_as_worker_lock_held(h, worker, monkeypatch):
+    _custody(h.tmp, token='t6')
+    h.reservation().write_text(json.dumps({'token': 't6', 'worker_unconfirmed': True, 'job_dir': str(h.jobdir)}))
+    monkeypatch.setattr(launcher, 'capture', lambda c, **k: SimpleNamespace(stdout=''))
+    assert launcher.lane_running('proxy-lane-a', h.env) == 'worker_lock_held'
+
+
+def _late(h, monkeypatch, receipt):
+    monkeypatch.setattr(launcher, 'await_worker', lambda *_a: ({}, 'worker_pane_unconfirmed'))
+    h.panes = None
+    (h.jobdir / 'receipt.json').write_text(json.dumps(receipt))
+
+
+def test_late_outcome_with_terminal_receipt_returns_that_outcome(h, monkeypatch, capsys):
+    _late(h, monkeypatch, {'rc': 0, 'marker': 'DONE'})
     assert launcher.start(h.args, h.req, [], []) == 0
-    assert 'evidence=stream_growing' in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert 'PROXY_AGENT_DONE rc=0' in out and 'PROXY_AGENT_STARTED' not in out
+
+
+def test_late_outcome_with_failing_receipt_returns_its_rc(h, monkeypatch, capsys):
+    _late(h, monkeypatch, {'rc': 3, 'marker': 'BLOCKED'})
+    assert launcher.start(h.args, h.req, [], []) == 3
+    out = capsys.readouterr().out
+    assert 'PROXY_AGENT_DONE rc=3' in out and 'PROXY_AGENT_STARTED' not in out
+
+
+def test_exception_after_handoff_with_receipt_returns_receipt_rc(h, capsys, monkeypatch):
+    (h.jobdir / 'receipt.json').write_text(json.dumps({'rc': 0, 'marker': 'DONE'}))
+    assert _main_with_failure_after_handoff(h, monkeypatch) == 0
+    out = capsys.readouterr()
+    assert 'PROXY_AGENT_TERMINAL rc=0' in out.err and 'PROXY_AGENT_STARTED' not in out.out
 
 
 def test_truly_dead_worker_still_exits_2(h, capsys):
@@ -106,11 +157,11 @@ def test_truly_dead_worker_still_exits_2(h, capsys):
     assert 'abandon' in h.states
 
 
-def test_unconfirmed_and_nothing_alive_still_exits_2(h, capsys):
+def test_unconfirmed_and_nothing_alive_is_unknown_custody(h, capsys):
     h.panes = None  # tmux blind AND no lock holder AND no fresh stream
     rc = launcher.start(h.args, h.req, [], [])
     out = capsys.readouterr()
-    assert rc == 2 and 'PROXY_AGENT_STARTED' not in out.out
+    assert rc == 76 and 'PROXY_AGENT_STARTED' not in out.out
     assert 'worker_pane_unconfirmed' in out.err and 'custody=retained' in out.err
 
 
@@ -149,9 +200,10 @@ def test_exception_after_handoff_with_live_worker_is_started(h, worker, capsys, 
     assert 'abandon' not in h.states
 
 
-def test_exception_after_handoff_with_dead_worker_is_failed(h, capsys, monkeypatch):
-    assert _main_with_failure_after_handoff(h, monkeypatch) == 2
-    assert 'PROXY_AGENT_FAILED reason=TimeoutExpired' in capsys.readouterr().err
+def test_exception_after_handoff_with_dead_worker_is_unknown_custody(h, capsys, monkeypatch):
+    assert _main_with_failure_after_handoff(h, monkeypatch) == 76
+    err = capsys.readouterr().err
+    assert 'PROXY_AGENT_UNKNOWN_CUSTODY' in err and 'reason=TimeoutExpired' in err
 
 
 def _custody(tmp_path, token='t1', **manifest):
