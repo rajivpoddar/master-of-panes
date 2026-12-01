@@ -15,7 +15,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-review-agents",
-      "sha256": "021f3a476d296dba4db41cee687dd210acbb6416c3a66326e5bc9cc0083dd5a7",
+      "sha256": "89653fb2b8dc4e7e5de2eee51f45005691abe6407aff1b9cd4d4d0c075fbfdec",
       "source_path": "claude/agents/codex-code-reviewer.md"
     },
     {
@@ -24,7 +24,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-review-agents",
-      "sha256": "800cd0e974847edebadbb414b4f2c2a082af5a4ca9b9e87d0cca4d8d51b0a192",
+      "sha256": "316dc03f7dcdcfb1dc02b7a10f86abbc9c3adfa7fe13f3a6b2157d7945700401",
       "source_path": "claude/agents/codex-plan-reviewer.md"
     },
     {
@@ -33,7 +33,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-builder-agents",
-      "sha256": "f2edc3d15b93ef36b86b33fe3809980d14d089169434a6e32d0471c758ec6ea4",
+      "sha256": "8a976849c60f76f46228be35c581fccb2a936c0229fe4168ad6cfe5fe6e3c209",
       "source_path": "claude/agents/hd-builder.md"
     },
     {
@@ -42,7 +42,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-planning-agents",
-      "sha256": "32af066152f33f8007f4ea46f463153f965df6de07c997069ece831e914961cc",
+      "sha256": "49fd704661f8a78fc941b62faa47851754dec6fa63b00b7ce038e09eab0a3f68",
       "source_path": "claude/agents/hd-planner.md"
     },
     {
@@ -51,7 +51,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-planning-agents",
-      "sha256": "a64dee45ebcdbbaec2f6be32f6ef2a2869871af67535c0e32b39cbfe9d2fe473",
+      "sha256": "d86d59bf21ed35f3cdeaa7faa8e747639be2e1db43d598c8373191524be4a171",
       "source_path": "claude/agents/plan-agent.md"
     },
     {
@@ -60,7 +60,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-review-agents",
-      "sha256": "49b1aa032f1f1623e51067532f01cb8a421ddc3df367788dc8aba46fb8076871",
+      "sha256": "d94b56f1631dd0c7276022d66df7faeac71d424610d2edb409dca52c4cd58b9e",
       "source_path": "claude/agents/pm-admission-reviewer.md"
     },
     {
@@ -69,7 +69,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-qa-tooling",
-      "sha256": "2e5138474ee9357b6f07980b25d0860483b70acb83b0ee0452d8bc6582846007",
+      "sha256": "8acaf437ac8e4d01b6a173d2d307791dd1094661f1ab8ff98fc9b446ce201ac1",
       "source_path": "claude/agents/remote-qa-runner.md"
     },
     {
@@ -384,7 +384,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-pm-review-agents",
-      "sha256": "4dcf835927d875a933dc41ad64ba3aa8dc153769ddb705ea4afeb1ae0ab91ae6",
+      "sha256": "8a8c3f66d9d4c7a0738f1693a60d100fcff54e09d674723d722954c60d39e1df",
       "source_path": "claude/project-agents/pm-code-reviewer.md"
     },
     {
@@ -393,7 +393,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-pm-review-agents",
-      "sha256": "fb5ae7a7e53262a079a5ddb15ac661c80127126bb42680598a1f2a3348b0c56a",
+      "sha256": "6387b763e1e49a12c7ced9aa111ce2eeee7726a954e7f7d107acfc1435f7b29b",
       "source_path": "claude/project-agents/pm-plan-reviewer.md"
     },
     {
@@ -402,7 +402,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-pm-buddhi",
-      "sha256": "283e10cf055f8f0d6df4d37540e73bbf04d13d547ce6da4e013017266b59344b",
+      "sha256": "db1b6e632a6d117e392b442b159e4730978bbd21f76516c232db31b3bce80eaf",
       "source_path": "claude/rules/20-buddhi-pm.md"
     },
     {
@@ -1748,7 +1748,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-issue-intake",
-      "sha256": "e2d33e0fcd92d497f38adff6518f2b77644f12201a40a3404e006166d28ab6ef",
+      "sha256": "1f6ffd8b0e13f457395512031b74d6d228b30f4778694c7ba09bb797075ffad8",
       "source_path": "claude/skills/explore-issue/SKILL.md"
     },
     {

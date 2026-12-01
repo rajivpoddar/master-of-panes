@@ -230,7 +230,7 @@ launch_agent(   # Skill(launch-agent) → proxy-agent.sh explore-issue-agent <br
 ```
 
 The detailed prompt below is retained as the agent's operating contract. The
-agent definition at `~/.claude/agents/explore-issue-agent.md` is authoritative
+agent definition at `/Users/rajiv/Downloads/projects/heydonna-app/.claude/agent-guides/explore-issue-agent.md` is authoritative
 for boundaries and completion output.
 
 ```
