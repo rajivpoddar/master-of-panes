@@ -1071,7 +1071,7 @@
       "dependency_status": "closed",
       "mode": 493,
       "ownership_class": "shared-claude-hourly-heartbeat",
-      "sha256": "7dcda93d817e9c303e0b3cb39e024415feb1dfba84de3031215a7d624959e6f2",
+      "sha256": "03cd7e88b7a1b686df9545ebfa8ed5c45154cc77b88e9d9691e596d0d4f2603c",
       "source_path": "claude/scripts/pm/heartbeat/heartbeat-compose.py"
     },
     {
@@ -1820,7 +1820,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-hourly-heartbeat",
-      "sha256": "15dc1fae4268b01d4c497c177ccd2b94a6f5b3106828f6c19bd3c5621bb5e26e",
+      "sha256": "558c1a8352f0ea5cd211adfd6fe9e4c994b057aa46cf5268e45a806d036a424e",
       "source_path": "claude/skills/hourly-report-processing/SKILL.md"
     },
     {
