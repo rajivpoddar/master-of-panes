@@ -2936,6 +2936,9 @@ async function pastePayloadWithTmuxBuffer(
       };
     }
 
+    // PM only: submit MoP's own earlier paste whose Enter never landed BEFORE this send, so one stuck buffer
+    // cannot make every later send refuse as "composer not empty" (Rajiv 2026-12-01, DM D0AMF0XE6TS 1790826771.236229).
+    if (slotNum === 0) await relay.submitOwnedUnsubmittedPMPaste(paneAddress);
     const submitDwellMs = meta.requireEmptyComposerBeforePaste
       ? resolveAssignmentInjectEnterDelayMs()
       : INJECT_ENTER_DELAY_MS;
@@ -3059,6 +3062,7 @@ async function pastePayloadWithTmuxBuffer(
       prePasteComposer,
       dwellMs: submitDwellMs,
     });
+    if (slotNum === 0) await relay.notePMPasteOutcome(paneAddress, payloadText, submit.enterPresses > 0 ? lastObservedComposer : null);
     // Enter pressed but the composer still holds the paste = never submitted.
     const unsubmitted = submit.enterPresses === 0
       || (submit.cleared === false && submit.queued !== true);

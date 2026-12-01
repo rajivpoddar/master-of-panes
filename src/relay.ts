@@ -1071,6 +1071,68 @@ export class TmuxRelay {
     }
   }
 
+  /**
+   * The last MoP-originated PM paste whose Enter was not confirmed (Rajiv DM D0AMF0XE6TS thread 1790826771.236229,
+   * 2026-12-01: "any buffered request in pm input causes all other injects to get buffered ... it should trigger enter for
+   * the buffered message first"). Only the exact payload MoP pasted is ever submitted on its behalf: foreign or human
+   * text in the composer is never owned. This is not a gate: it submits MoP's own earlier message, then delivery proceeds.
+   */
+  private pmUnsubmittedPaste: { paneId: string; payload: string } | null = null;
+
+  private async resolvePMPaneId(target: string): Promise<string | null> {
+    if (/^%\d+$/.test(target)) return target;
+    try {
+      const resolved = await this.runShell(`tmux display-message -t ${target} -p '#{pane_id}'`, { timeout: 5_000 });
+      const id = resolved.stdout.trim();
+      return /^%\d+$/.test(id) ? id : null;
+    } catch { return null; }
+  }
+
+  private async readPMComposer(paneId: string): Promise<string | null> {
+    try {
+      return composerText((await this.runShell(`tmux capture-pane -p -t ${paneId}`, { timeout: 5_000 })).stdout);
+    } catch { return null; }
+  }
+
+  /** Remember (or forget) an Enter-submitted PM paste by what the composer shows after it. */
+  async notePMPasteOutcome(target: string, payload: string, composerAfter: string | null): Promise<void> {
+    const paneId = await this.resolvePMPaneId(target);
+    const owned = paneId !== null && composerAfter !== null && composerAfter !== ""
+      && composerOwnsOnlyPayload(composerAfter, payload, { allowOpaquePlaceholder: true, prePasteComposer: "" });
+    this.pmUnsubmittedPaste = owned && paneId ? { paneId, payload } : null;
+  }
+
+  /**
+   * Before the next PM write: if the composer still holds exactly the previous MoP paste, press Enter for THAT message
+   * (at most twice, only while it is still exactly ours) and confirm the composer emptied. Anything else changes nothing.
+   */
+  async submitOwnedUnsubmittedPMPaste(target: string): Promise<"none" | "submitted" | "unconfirmed"> {
+    const record = this.pmUnsubmittedPaste;
+    if (!record) return "none";
+    const paneId = await this.resolvePMPaneId(target);
+    if (!paneId || paneId !== record.paneId) { this.pmUnsubmittedPaste = null; return "none"; }
+    const owns = (composer: string | null): boolean => composer !== null && composer !== ""
+      && composerOwnsOnlyPayload(composer, record.payload, { allowOpaquePlaceholder: true, prePasteComposer: "" });
+    let composer = await this.readPMComposer(paneId);
+    if (composer === "") { this.pmUnsubmittedPaste = null; return "none"; }
+    for (let press = 0; press < 2 && owns(composer); press++) {
+      await this.runShell(`tmux send-keys -t ${paneId} Enter`, { timeout: 10_000 });
+      this.pmBusy = null;
+      for (let waited = 0; waited < 5_000; waited += 250) {
+        await sleep(250);
+        composer = await this.readPMComposer(paneId);
+        if (composer === "" || !owns(composer)) break;
+      }
+      if (composer === "") {
+        this.pmUnsubmittedPaste = null;
+        this.db?.logEvent(0, "pm_buffered_paste_submitted", null, null, { pane_id: paneId, presses: press + 1 });
+        return "submitted";
+      }
+    }
+    this.db?.logEvent(0, "pm_buffered_paste_unconfirmed", null, null, { pane_id: paneId, composer_owned: owns(composer) });
+    return "unconfirmed";
+  }
+
   private injectDirectWithSubmitKey(message: string, submitKey: PMSubmitKey, guard?: PasteGuard, readyPaneId?: string): Promise<DirectSubmitResult> {
     ++this.pmInboundGeneration;
     ++this.pmInboundPending;
@@ -1205,6 +1267,8 @@ export class TmuxRelay {
       // injected, PM received only the last 483 chars). Buffer paste is the
       // same path sendToSlot uses and never loses the head.
       {
+        // A previous MoP paste whose Enter never landed would otherwise be concatenated with this one.
+        await this.submitOwnedUnsubmittedPMPaste(target);
         const seq = ++this.directInjectSeq;
         const tmpFile = `/tmp/mop-pm-inject-${Date.now()}-${process.pid}-${seq}.txt`;
         const bufName = `mop-pm-inject-${process.pid}-${seq}`;
@@ -1260,6 +1324,7 @@ export class TmuxRelay {
           }
           await this.runShell(`tmux send-keys -t ${target} ${effectiveSubmitKey}`, { timeout: 10_000 });
           await sleep(500);
+          if (effectiveSubmitKey === "Enter") await this.notePMPasteOutcome(target, message, await this.readPMComposer(target));
         } finally {
           await fs.unlink(tmpFile).catch(() => undefined);
         }
