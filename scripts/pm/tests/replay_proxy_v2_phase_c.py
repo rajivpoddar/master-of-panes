@@ -58,7 +58,7 @@ def prepare(out):
     pools = {'codex': {'model': 'gpt-6.1-terra', 'per_lane_rate': .025},
              'claude': {'model': 'claude-sonnet-5-5', 'per_lane_rate': .08},
              'ultra': {'per_lane_rate': .08}, 'pm': {'per_lane_rate': .05},
-             'opencode': {'per_lane_rate': .025}, 'grok': {'per_lane_rate': .025},
+             'opencode': {'per_lane_rate': .025}, 'grok': {},  # No noninteractive weekly meter.
              'sarvam': {'credit_seed': None, 'kimi_k3_capacity_cost': None}}
     if pm:
         pools['pm']['session_key'] = f'claude:keychain-{pm}:session'

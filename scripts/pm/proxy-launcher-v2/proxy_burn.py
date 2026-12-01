@@ -12,7 +12,7 @@ policy (per_lane_rate is illustrative, not a default, in percentage points/h):
     "claude": {"model": "<bound model>", "per_lane_rate": 0.1},
     "ultra": {"weekly_key": "<snapshot key>", "session_key": "<snapshot key>", "per_lane_rate": 0.1},
     "pm": {"session_key": "<snapshot key>", "per_lane_rate": 0.1},
-    "grok": {"per_lane_rate": 0.1},
+    "grok": {},
     "opencode": {"per_lane_rate": 0.1},
     "sarvam": {"credit_seed": null, "kimi_k3_capacity_cost": null}}}
 Sarvam's seed, when set by PM, is the estimated available credit at that time:
@@ -34,15 +34,14 @@ import io
 import json
 import math
 import os
-import re
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import time
-from datetime import datetime, timezone
 
 POOLS = ("codex", "claude", "ultra", "pm", "grok", "sarvam", "opencode")
+GROK_UNAVAILABLE = 'grok_weekly_usage_unavailable'
 LEGACY_SLOTS = {"grok-4.7": "grok", "gpt-6-luna": "luna",
                 "gpt-6.1-terra": "terra", "gpt-6.1-sol": "sol",
                 "gpt-6-astra": "astra"}
@@ -169,51 +168,6 @@ def _opencode(dial, mod, now, age):
         result[name] = _pace(ts, pct, reset, 0 if idle else w.get('burn'), now, age)
     return {'observed_at': min(w['observed_at'] for w in result.values()),
             'valid_until': min(w['valid_until'] for w in result.values()), 'windows': result}
-
-
-def _grok_reset(data, now):
-    reset = data.get('reset_epoch')
-    if not _number(reset):
-        stamp = data.get('resets')
-        if not isinstance(stamp, str):
-            raise MeterUnavailable('grok_weekly_reset_unknown')
-        stamp = stamp.strip()
-        try:
-            parsed = datetime.fromisoformat(stamp.replace('Z', '+00:00'))
-            if parsed.tzinfo is None:
-                raise ValueError('ambiguous zone')
-            reset = parsed.timestamp()
-        except ValueError:
-            relative = re.fullmatch(r'(?:in\s+)?(?:(\d+)\s*d\s*)?(?:(\d+)\s*h\s*)?(?:(\d+)\s*m\s*)?(?:(\d+)\s*s)?',
-                                    stamp, re.I)
-            # A day/hour-only countdown is too coarse to identify the same
-            # weekly window across repeated samples. Do not guess its reset.
-            if not relative or not (relative[3] or relative[4]):
-                raise MeterUnavailable('grok_weekly_reset_unknown') from None
-            reset = now + sum(int(n or 0) * unit for n, unit in zip(relative.groups(), (86400, 3600, 60, 1)))
-    if not now < reset <= now + 7 * 86400:
-        raise MeterUnavailable('grok_weekly_reset_unknown')
-    return reset
-
-
-def _grok(env, log_path, age):
-    path = _path(env, 'PROXY_GROK_WEEKLY_USAGE', '~/.claude/scripts/grok-weekly-usage.sh')
-    try:
-        data = json.loads(subprocess.check_output(['/bin/bash', str(path)], env=env,
-                          stderr=subprocess.DEVNULL, timeout=20))
-    except (ValueError, OSError, subprocess.SubprocessError):
-        raise MeterUnavailable('grok_weekly_probe_unavailable') from None
-    now = time.time()
-    pct = data.get('used_pct') if isinstance(data, dict) and 'error' not in data else None
-    if not _number(pct) or not 0 <= pct <= 100:
-        raise MeterUnavailable('grok_weekly_probe_unavailable')
-    reset = _grok_reset(data, now)
-    key = 'grok:subscription:weekly'
-    sample = {'key': key, 'ts': now, 'pct': pct, 'reset': reset}
-    with open(log_path, 'a', encoding='utf-8') as f:
-        f.write(json.dumps(sample, separators=(',', ':')) + '\n')
-    history = _history(log_path, (key,))[key]
-    return _pace(now, pct, reset, _measured(history, sample, 3600), now, age)
 
 
 def _team_key(pin):
@@ -380,6 +334,9 @@ def refresh(env=None):
     cache["generated_at"] = now
     for pool in POOLS:
         try:
+            if pool == 'grok':
+                # The installed weekly helper opens a TUI. No verified read-only source exists.
+                raise MeterUnavailable(GROK_UNAVAILABLE)
             item = configs.get(pool)
             if not isinstance(item, dict):
                 raise MeterUnavailable('pool_config_missing')
@@ -387,19 +344,15 @@ def refresh(env=None):
                 data = _sarvam(item, env, time.time())
             else:
                 per_lane = _rate(item)
-                if pool == 'grok':
-                    usage_path = _path(env, 'PROXY_BURN_SNAPSHOT', '~/.claude/state/usage-snapshots.jsonl')
-                    data = _grok(env, usage_path, age)
+                if not snapshot_ok:
+                    raise MeterUnavailable('snapshot_refresh_failed')
+                if pool == 'claude':
+                    data = _team(item, mod, dial, rows, now, age, refreshed, env)
                 else:
-                    if not snapshot_ok:
-                        raise MeterUnavailable('snapshot_refresh_failed')
-                    if pool == 'claude':
-                        data = _team(item, mod, dial, rows, now, age, refreshed, env)
-                    else:
-                        data = (_opencode(dial, mod, now, age) if pool == 'opencode'
-                                else _subscription(pool, item, mod, dial, rows, now, age))
-                        if data['observed_at'] < refreshed:
-                            raise MeterUnavailable('snapshot_not_refreshed')
+                    data = (_opencode(dial, mod, now, age) if pool == 'opencode'
+                            else _subscription(pool, item, mod, dial, rows, now, age))
+                    if data['observed_at'] < refreshed:
+                        raise MeterUnavailable('snapshot_not_refreshed')
                 data['per_lane_rate'] = per_lane
             cache['pools'][pool] = data
         except MeterUnavailable as exc:
@@ -473,6 +426,8 @@ class Burn:
     def check(self, pool: str, live: int) -> tuple[bool, str]:
         if pool not in POOLS or isinstance(live, bool) or not isinstance(live, int) or live < 0:
             return False, 'invalid_pool_or_live'
+        if pool == 'grok':
+            return False, GROK_UNAVAILABLE  # A pre-fix cache may still contain TUI readings.
         try:
             now = self._now()
             d, age = self._cached(pool, now)
@@ -502,8 +457,6 @@ class Burn:
                 detail = f'window={name} burn={effective:.4f} ceiling={budget:.4f}'
                 return (False, 'over_budget ' + detail) if effective > budget else (True, detail)
             else:
-                if pool == 'grok' and not _number(d.get('pct')):
-                    return False, 'grok_weekly_usage_unavailable'
                 effective, budget = self._pressure(d, d.get('per_lane_rate'), live, now, age)
             detail = f'burn={effective:.4f} ceiling={budget:.4f}'
             return (False, 'over_budget ' + detail) if effective > budget else (True, detail)

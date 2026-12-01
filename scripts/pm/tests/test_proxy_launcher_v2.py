@@ -109,15 +109,15 @@ def test_pm_offer_never_for_reviews_queue_replay_pins_or_p0():
 def test_damping_includes_pending_candidate_and_rejects_stale(tmp_path):
     cache = tmp_path / 'meters.json'
     cache.write_text(json.dumps({'version': 1, 'generated_at': 1000, 'max_age_seconds': 600, 'pools': {
-        'grok': {'observed_at': 1000, 'pct': 90, 'burn': 2.0, 'budget': 3.0, 'per_lane_rate': 0.5, 'valid_until': 3000}}}))
+        'codex': {'observed_at': 1000, 'pct': 90, 'burn': 2.0, 'budget': 3.0, 'per_lane_rate': 0.5, 'valid_until': 3000}}}))
     env = {'PROXY_BURN_V2_CACHE': str(cache), 'PROXY_AGENT_STATE_DIR': str(tmp_path)}
     burn = Burn(env, now=1000)
-    assert burn.check('grok', 0) == (True, 'burn=2.5000 ceiling=3.0000')
-    assert burn.check('grok', 1) == (True, 'burn=3.0000 ceiling=3.0000')
-    assert burn.check('grok', 2) == (False, 'over_budget burn=3.5000 ceiling=3.0000')
-    assert Burn(env, now=1601).check('grok', 0) == (False, 'cache_missing_or_stale')
+    assert burn.check('codex', 0) == (True, 'burn=2.5000 ceiling=3.0000')
+    assert burn.check('codex', 1) == (True, 'burn=3.0000 ceiling=3.0000')
+    assert burn.check('codex', 2) == (False, 'over_budget burn=3.5000 ceiling=3.0000')
+    assert Burn(env, now=1601).check('codex', 0) == (False, 'cache_missing_or_stale')
     cache.write_text('{malformed')
-    assert burn.check('grok', 0) == (False, 'cache_unavailable')
+    assert burn.check('codex', 0) == (False, 'cache_unavailable')
 
 
 @pytest.mark.parametrize('pct', [89.99, 90, 100])
@@ -217,7 +217,8 @@ def test_return_codes_keep_offer_queue_and_refusal_distinct(tmp_path, monkeypatc
         assert f'--orig-arg={model}' in actions[-2][1]
 
 
-def test_drain_loads_shared_policy_and_replays_a_strict_request(tmp_path, monkeypatch):
+@pytest.mark.parametrize('missing_monthly', [False, True])
+def test_drain_loads_shared_policy_and_replays_a_strict_request(tmp_path, monkeypatch, missing_monthly):
     spec = importlib.util.spec_from_file_location('proxy_v2_test_drain', SCRIPT_DIR / 'proxy-queue-drain.py')
     drain = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(drain)
@@ -231,12 +232,22 @@ def test_drain_loads_shared_policy_and_replays_a_strict_request(tmp_path, monkey
     assert (req.role, req.model, req.rung) == ('hd-planner', 'opencode-go', 2)
     meter = tmp_path / 'burn.json'
     now = time.time()
+    # A strict pin still needs OpenCode's own measured windows, not an aggregate quota.
+    windows = {name: {'observed_at': now, 'pct': pct, 'valid_until': now + hours * 3600,
+                      'burn': 0.1, 'budget': (100 - pct) / hours}
+               for name, pct, hours in [('rolling', 30, 3), ('weekly', 40, 120), ('monthly', 50, 200)]}
+    if missing_monthly:
+        del windows['monthly']
     meter.write_text(json.dumps({'version': 1, 'generated_at': now, 'max_age_seconds': 600, 'pools': {
-        'opencode': {'observed_at': now, 'burn': 1, 'budget': 10, 'per_lane_rate': 0.1},
+        'opencode': {'windows': windows, 'per_lane_rate': 0.1},
     }}))
     decision = shared.evaluate(req, env={'PROXY_BURN_V2_CACHE': str(meter), 'PROXY_AGENT_STATE_DIR': str(tmp_path),
                                        'PROXY_AGENT_RUN_STATE_DIR': str(tmp_path)}, ps_text='', offer=False)
-    assert decision.model == 'opencode-go'
+    if missing_monthly:
+        assert decision.model is None
+        assert decision.reasons == (('opencode-go', 'opencode_windows_missing'),)
+    else:
+        assert decision.model == 'opencode-go'
 
 
 @pytest.mark.parametrize('change', ['clean', 'dirty', 'unpushed'])
@@ -362,8 +373,9 @@ def replay(tmp_path):
         observed = time.time()
         pools = {p: {'observed_at': observed, 'valid_until': observed + 600, 'budget': 10, 'burn': 1, 'per_lane_rate': .1}
                  for p in ('codex', 'ultra', 'pm')}
-        pools['grok'] = {**pools['codex'], 'pct': 10}
-        pools['opencode'] = {**pools['codex'], 'windows': {k: pools['grok'] for k in ('rolling', 'weekly', 'monthly')}}
+        pools['grok'] = {'error': 'grok_weekly_usage_unavailable'}
+        pools['opencode'] = {**pools['codex'], 'windows': {
+            k: {**pools['codex'], 'pct': 10} for k in ('rolling', 'weekly', 'monthly')}}
         cache = tmp_path / 'meter.json'
         cache.write_text(json.dumps({'version': 1, 'generated_at': observed, 'max_age_seconds': 600, 'pools': pools}))
         env = dict(HOME=str(home), PATH=f'{stubs}:{os.environ["PATH"]}', PROXY_AGENT_DRY_RUN='1',
@@ -421,6 +433,6 @@ def test_recorded_launch_shapes_with_controlled_availability(record, replay, tmp
         assert not policy_reason(req, v2_model)
         if v2_model != v1_model:
             # Controlled fixture deliberately excludes an unbound team meter and local availability.
-            assert pool_of(v2_model) in {'codex', 'ultra', 'opencode', 'sarvam', 'grok'}
+            assert pool_of(v2_model) in {'codex', 'ultra', 'opencode', 'sarvam'}
     else:
         assert v2_rc in {73, 74, 75, 76}

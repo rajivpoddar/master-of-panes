@@ -18,7 +18,7 @@ A bare `auto` or no model uses the table. An exact model or a recognized alias r
 | --- | --- |
 | Codex | Weekly only: `(100 − used %) / hours to reset` against measured weekly rate plus the in-flight/new-lane estimate. There is no 5h prerequisite. |
 | OpenCode Go | Provider `/usage`: independent 5h, weekly and monthly percentage paces; the tightest margin wins. A genuinely idle window with no published reset uses the full period until the provider publishes its reset. |
-| Grok | Existing Grok weekly-usage probe, with measured same-window history. Missing or ambiguous usage is not headroom. No dollar ceiling. |
+| Grok | Unavailable until a verified noninteractive, read-only weekly usage source exists. Refresh and replay never invoke the installed TUI probe, and old TUI samples do not admit a lane. No dollar ceiling. |
 | Claude team | Only the currently pinned account's 5h pace. When it cannot take the next lane, real admission can switch to the eligible account with the most remaining 5h pace, using the existing switcher, shared lock and verified readback. Account exhaustion and weekly hard limits exclude individual accounts, not the entire pool. Preview never switches. |
 | Ultra / PM | Unchanged: weekly pace and 5h guard. |
 | Sarvam serverless | Unset `credit_seed` means no admission. A PM-set seed is a dated estimate in INR; subtract deduplicated per-completion charges at the published token rates. Require metered output and refreshed usage before spending again. A 402 sets balance to zero and starts the pool cooldown; only a newer seed revives the estimate. |

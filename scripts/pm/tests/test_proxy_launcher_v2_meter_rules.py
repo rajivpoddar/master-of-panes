@@ -28,25 +28,33 @@ def route(burn, pin):
                   spark_throughput=lambda _: (False, 'disabled'))
 
 
-def test_grok_reads_its_weekly_meter_and_cooldown_wins(tmp_path, monkeypatch):
-    log = tmp_path / 'usage.jsonl'
-    reset = NOW + 100 * 3600
-    log.write_text(json.dumps({'key': 'grok:subscription:weekly', 'ts': NOW - 7200, 'pct': 45, 'reset': reset}) + '\n')
+def test_refresh_does_not_run_installed_grok_tui_and_cooldown_still_wins(tmp_path, monkeypatch):
+    monkeypatch.setenv('HOME', str(tmp_path))
     monkeypatch.setattr(meter.time, 'time', lambda: NOW)
-    monkeypatch.setattr(meter.subprocess, 'check_output', lambda *a, **kw: json.dumps({'used_pct': 46, 'reset_epoch': reset}))
-    data = meter._grok({}, log, 600)
-    assert (data['burn'], data['budget']) == (0.5, 0.54)
-    burn = fixture_burn(tmp_path, grok={**data, 'per_lane_rate': .02})
-    assert route(burn, GROK).model == GROK
-    assert burn.check('grok', 2)[1].startswith('over_budget')
+    log = tmp_path / 'usage.jsonl'
+    log.touch()
+    probe = tmp_path / '.claude/scripts/grok-weekly-usage.sh'
+    probe.parent.mkdir(parents=True)
+    probe.write_text('#!/bin/bash\nprintf called > "$HOME/grok-tui-started"\n')
+    probe.chmod(0o755)
+    snapshotter = tmp_path / 'snapshot.py'
+    snapshotter.write_text('raise SystemExit(0)\n')
+    config = tmp_path / 'policy.json'
+    config.write_text(json.dumps({'pools': {'grok': {'per_lane_rate': .02}}}))
+    # An otherwise admissible reading from the retired TUI may still be fresh.
+    burn = fixture_burn(tmp_path, grok={'observed_at': NOW, 'valid_until': NOW + 3600,
+                                       'pct': 42, 'burn': .5, 'budget': 58, 'per_lane_rate': .02})
+    unavailable = ((GROK, 'grok_weekly_usage_unavailable'),)
+    assert route(burn, GROK).reasons == unavailable
+    meter.refresh({**burn.env, 'HOME': str(tmp_path), 'PROXY_BURN_V2_CONFIG': str(config),
+                   'PM_BURN_SNAPSHOTTER': str(snapshotter), 'PROXY_BURN_DIAL': str(tmp_path / 'no-dial.py'),
+                   'PROXY_BURN_SNAPSHOT': str(log)})
+    assert not (tmp_path / 'grok-tui-started').exists()
+    assert log.read_text() == ''
+    assert json.loads(burn.cache.read_text())['pools']['grok'] == {'error': 'grok_weekly_usage_unavailable'}
+    assert route(burn, GROK).reasons == unavailable
     burn.record_cooldown('*', 'grok', 30)
     assert route(burn, GROK).reasons == ((GROK, f'cooldown_until={NOW + 30}'),)
-    assert meter._grok_reset({'resets': 'in 3d 4h 5m'}, NOW) == NOW + 3 * 86400 + 4 * 3600 + 300
-    with pytest.raises(meter.MeterUnavailable, match='grok_weekly_reset_unknown'):
-        meter._grok_reset({'resets': 'in 3 days'}, NOW)
-    monkeypatch.setattr(meter.subprocess, 'check_output', lambda *a, **kw: '{"error":"unavailable"}')
-    with pytest.raises(meter.MeterUnavailable, match='grok_weekly_probe_unavailable'):
-        meter._grok({}, log, 600)
 
 
 def test_opencode_requires_all_three_and_uses_tightest_measured_window(tmp_path):
