@@ -186,7 +186,7 @@ if [[ "${PROXY_AGENT_DRY_RUN:-}" != 1 ]]; then
   export PROXY_AGENT_RUN_TOKEN="$(date -u +%Y%m%dT%H%M%SZ)-$$-$RANDOM"
   python3 -I "$STATE_HELPER" acquire --name "$PROXY_AGENT_RUN_NAME" --token "$PROXY_AGENT_RUN_TOKEN" || exit 2
   RUN_LOCK_PARENT=1
-  trap 'pa_exit_rc=$?; if [[ "${RUN_LOCK_PARENT:-0}" == 1 ]]; then python3 -I "$STATE_HELPER" abandon --name "$PROXY_AGENT_RUN_NAME" --token "$PROXY_AGENT_RUN_TOKEN" --rc "$pa_exit_rc" --disk-low "${PA_DISK_LOW:-0}" --in-process "${PA_IN_PROCESS_OFFERED:-0}" || true; fi; exit "$pa_exit_rc"' EXIT
+  trap 'pa_exit_rc=$?; if [[ "$pa_exit_rc" != 0 && -n "${REVIEW_ROUND_TOKEN:-}" && -n "${JOB_DIR:-}" && "${PA_RUNNER_ATTEMPTED:-0}" == 0 && ! -e "$JOB_DIR/rc" ]]; then printf "%s\n" "$pa_exit_rc" > "$JOB_DIR/rc"; fi; if [[ "${RUN_LOCK_PARENT:-0}" == 1 ]]; then python3 -I "$STATE_HELPER" abandon --name "$PROXY_AGENT_RUN_NAME" --token "$PROXY_AGENT_RUN_TOKEN" --rc "$pa_exit_rc" --disk-low "${PA_DISK_LOW:-0}" --in-process "${PA_IN_PROCESS_OFFERED:-0}" || true; fi; exit "$pa_exit_rc"' EXIT
   if [[ -n "$RESUME_NAME" ]]; then
     RESUME_ASSIGNMENTS="$(python3 -I "$STATE_HELPER" resume --name "$PROXY_AGENT_RUN_NAME" --token "$PROXY_AGENT_RUN_TOKEN")" || exit 2
     eval "$RESUME_ASSIGNMENTS"
@@ -3951,6 +3951,8 @@ case "$TYPE" in
         --type "$TYPE" --brief "$PROMPT_FILE" --name "$NAME" --model "$MODEL_ID" \
         </dev/null >/dev/null 2>>"$LOG" & ) 2>/dev/null || true;;
 esac
+# After this point a failed tmux call can have an uncertain detached child; only that runner may record completion.
+PA_RUNNER_ATTEMPTED=1
 if tmux has-session -t "=$VISIBLE_SESSION" 2>/dev/null; then
   WINDOW_ID="$(tmux new-window -d -P -F '#{window_id}' -t "$VISIBLE_SESSION:" -n "$WINDOW_NAME" -c "$CWD" "bash $(printf '%q' "$JOB_DIR/run.sh")")"
 else

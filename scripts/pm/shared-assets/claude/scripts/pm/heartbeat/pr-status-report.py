@@ -393,8 +393,8 @@ def annotate_review_caps(prs):
             if stage == 'qa' and qa_verdict(pr, head) == 'PASS':
                 continue
             receipts, reserved = saved.get((pr['number'], stage), ({}, []))
-            current = _CAP.read_receipts(stage, [comments])
-            if _CAP.round_counts(stage, {**receipts, **current}, reserved)[0] >= 2:
+            current = _CAP.read_receipts(stage, [comments], reserved)
+            if _CAP.round_counts(stage, _CAP.merge_receipts(receipts, current), reserved)[0] >= 2:
                 pr['review_cap'] = stage
     except (sqlite3.Error, OSError, ValueError, TypeError) as exc:
         print(f'WARN review-cap lookup failed: {exc}', file=sys.stderr)
