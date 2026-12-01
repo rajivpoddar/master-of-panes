@@ -71,8 +71,16 @@ class ZeroProgressWatchdog(unittest.TestCase):
         counts = {r["name"]: 0 for r in rows}
         self.assertEqual(lines_for(rows, counts), [])
 
-    def test_non_running_lane_is_skipped(self):
-        self.assertEqual(lines_for([row("proxy-fix-1", 90, state="uncertain")], {"proxy-fix-1": 0}), [])
+    def test_terminal_states_are_skipped(self):
+        for st in ("dead", "finished", "stale"):
+            self.assertEqual(lines_for([row("proxy-fix-1", 90, state=st)], {"proxy-fix-1": 0}), [])
+
+    def test_uncertain_liveness_lane_is_flagged_with_marker(self):
+        out = lines_for([row("proxy-fix-1", 90, state="uncertain")], {"proxy-fix-1": 0})
+        self.assertEqual(len(out), 1)
+        self.assertIn("elapsed=90m liveness=UNVERIFIED commits=0", out[0])
+        self.assertTrue(out[0].startswith("STALLED_ZERO_PROGRESS proxy-fix-1"))
+        self.assertNotIn("liveness=UNVERIFIED", lines_for([row("proxy-fix-1", 90)], {"proxy-fix-1": 0})[0])
 
     def test_unknown_commit_count_prints_unknown_never_zero(self):
         out = lines_for([row("proxy-fix-15444b", 80)], {"proxy-fix-15444b": None})

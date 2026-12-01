@@ -2592,7 +2592,9 @@ ZERO_PROGRESS_ENRICH_BUDGET = 60  # seconds for all gh/git probes together
 
 
 def zero_progress_in_scope(row: dict) -> bool:
-    if row.get("state") != "running":
+    # The PM ledger is authoritative for "open lane"; the composer's strict pid/token binding often leaves live lanes
+    # 'uncertain' (all 16 on 2 Dec), which would keep this watchdog dormant. Uncertain lanes stay in scope and the line says so.
+    if row.get("state") not in ("running", "uncertain"):
         return False
     lane_type = row.get("lane_type") or ""
     if lane_type == "hd-builder":
@@ -2675,6 +2677,8 @@ def zero_progress_actions(doc: dict | None) -> list[str]:
         ref = f"PR#{row['pr_ref']}" if row.get("pr_ref") else f"#{row['issue_ref']}" if row.get("issue_ref") else "issue/PR UNKNOWN"
         name = row["name"].removeprefix("px-") if row["name"].startswith("px-px-") else row["name"]
         head = f"{name} {row.get('model') or 'UNKNOWN'} {ref} elapsed={elapsed if elapsed is not None else 'UNKNOWN'}{'m' if elapsed is not None else ''}"
+        if row.get("state") != "running":
+            head += " liveness=UNVERIFIED"
         if commits is None or elapsed is None:
             out.append(f"ZERO_PROGRESS_UNKNOWN {head} commits=UNKNOWN -> count its pushed commits by hand; if 0, treat as stalled")
         elif commits == 0:
