@@ -132,6 +132,27 @@ def _paid(config, now, age):
     return {"observed_at": ts, "burn": burn, "budget": budget, "valid_until": end}
 
 
+def _opencode(dial, mod, now, age):
+    # OpenCode reports percent-used windows, not a dollar balance.  Preserve
+    # each window's pace so the launch check can apply the tightest one.
+    windows = dial.opencode_status(mod, now).get('windows') or []
+    if {w.get('window') for w in windows} != {'rolling', 'weekly', 'monthly'}:
+        raise ValueError('opencode_windows_missing')
+    result = []
+    for w in windows:
+        ts, reset, pct = w.get('ts'), w.get('reset'), w.get('pct')
+        if (not _fresh(ts, now, age) or not _number(reset) or reset <= now
+                or not _number(pct) or not 0 <= pct < 100
+                or w.get('decision') not in ('idle', 'allow', 'over_budget')):
+            raise ValueError('opencode_window_unavailable')
+        burn = 0 if w['decision'] == 'idle' else w.get('burn')
+        if not _number(burn) or burn < 0:
+            raise ValueError('opencode_pace_unavailable')
+        result.append({'burn': burn, 'budget': (100 - pct) / ((reset - now) / 3600)})
+    return {'observed_at': min(w['ts'] for w in windows),
+            'valid_until': min(w['reset'] for w in windows), 'windows': result}
+
+
 def _team_pin():
     value = (Path.home() / '.claude/state/proxy-claude-account-pin').read_text().strip().lower()
     if not value:
@@ -177,10 +198,12 @@ def _subscription(pool, config, mod, dial, rows, now, age):
             if [a.lower() for a in accounts] != [pin]:
                 raise ValueError('team_binding_unverified')
             binding['team_pin'] = hashlib.sha256(pin.encode()).hexdigest()
-        session_name = 'session' if pool == 'claude' else '5h'
-        sessions = [_session(rows, f'{pool}:{a}:{session_name}', now, age) for a in accounts]
-        session_ts = min(s[0] for s in sessions)
-        session_reset = min(s[1] for s in sessions)
+        # Codex publishes a weekly window, not a 5h window. Its absence must
+        # not make an otherwise measured weekly subscription unavailable.
+        if pool == 'claude':
+            sessions = [_session(rows, f'claude:{a}:session', now, age) for a in accounts]
+            session_ts = min(s[0] for s in sessions)
+            session_reset = min(s[1] for s in sessions)
         d = mod.pool_status(pool, accounts, rows, now, mod.load_horizons())
         if d.get("decision") not in ("allow", "over_budget") or not d.get("accounts"):
             raise ValueError("weekly_pace_unavailable")
@@ -238,8 +261,14 @@ def refresh(env=None):
             if not isinstance(item, dict):
                 raise ValueError("pool_config_missing")
             per_lane = _rate(item)
-            if pool in ("grok", "sarvam", "opencode"):
+            if pool in ("grok", "sarvam"):
                 data = _paid(item, now, age)
+            elif pool == 'opencode':
+                if not snapshot_ok:
+                    raise ValueError('snapshot_refresh_failed')
+                data = _opencode(dial, mod, now, age)
+                if data['observed_at'] < refreshed:
+                    raise ValueError('snapshot_not_refreshed')
             else:
                 if not snapshot_ok:
                     raise ValueError("snapshot_refresh_failed")
@@ -279,6 +308,18 @@ class Burn:
                 return False, "usage_missing_or_stale"
             if pool == 'claude' and d.get('team_pin') != hashlib.sha256(_team_pin().encode()).hexdigest():
                 return False, 'awaiting_new_team_account_snapshot'
+            if pool == 'opencode' and isinstance(d.get('windows'), list):
+                rate, end = d.get('per_lane_rate'), d.get('valid_until')
+                if not _number(rate) or rate <= 0 or not _number(end) or end <= now or len(d['windows']) != 3:
+                    return False, 'budget_unavailable'
+                for window in d['windows']:
+                    burn, budget = window.get('burn'), window.get('budget')
+                    if not _number(burn) or burn < 0 or not _number(budget) or budget <= 0:
+                        return False, 'budget_unavailable'
+                    effective = burn + (live + 1) * rate
+                    if effective > budget:
+                        return False, f'over_budget burn={effective:.4f} ceiling={budget:.4f}'
+                return True, 'all_windows_within_pace'
             burn, budget, rate, end = (d.get(k) for k in ("burn", "budget", "per_lane_rate", "valid_until"))
             if not all(_number(v) for v in (burn, budget, rate)) or burn < 0 or budget <= 0 or rate <= 0:
                 return False, "budget_unavailable"
