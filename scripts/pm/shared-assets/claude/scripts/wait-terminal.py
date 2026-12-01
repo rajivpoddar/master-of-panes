@@ -10,9 +10,11 @@ Only a COMPLETE line "TERMINAL run_id=<run-id> rc=<int>" for this exact run id e
 TERMINAL line never does.
 
   exit 0    the terminal receipt was seen; the line is printed on stdout (its rc= is the run's own result).
-  exit 124  the deadline passed first. stderr names ONLY the run id and the receipt state (missing, incomplete or unreadable); it never prints
-            receipt or log text, which can carry credentials or customer text. The run is NOT cancelled: report the run id and the state to PM
-            and never resubmit it.
+  exit 124  the deadline passed first. stderr names ONLY the run id and the receipt state; it never prints receipt or log text, which can
+            carry credentials or customer text. The run is NOT cancelled: report the run id and the state to PM and never resubmit it.
+            States: missing (the file was never created), incomplete (file exists, no STATE or TERMINAL for this run), unreadable,
+            or the last progress line "STATE run_id=<id> state=<STARTED|QUEUED|PREEMPTED|LEASED|RUNNING>". QUEUED, LEASED, RUNNING and
+            STARTED mean the command is still in flight, not dead. PREEMPTED means the lease was taken or the lane was fenced.
   exit 2    usage error.
 """
 import argparse
@@ -36,9 +38,12 @@ def main(argv=None):
         parser.error('run id must be 1-128 characters of [A-Za-z0-9._-]')
     if not (math.isfinite(args.deadline) and 0 < args.deadline <= MAX_DEADLINE_S and math.isfinite(args.poll) and 0 < args.poll <= 60):
         parser.error(f'--deadline must be 0 < n <= {MAX_DEADLINE_S} and --poll 0 < n <= 60')
-    terminal = re.compile(rb'TERMINAL run_id=' + re.escape(args.run_id.encode()) + rb' rc=-?[0-9]+')
+    run_id = re.escape(args.run_id.encode())
+    terminal = re.compile(rb'TERMINAL run_id=' + run_id + rb' rc=-?[0-9]+')
+    # Progress is written while the command is still running, so a deadline can tell queued from dead.
+    progress = re.compile(rb'STATE run_id=' + run_id + rb' state=(STARTED|QUEUED|PREEMPTED|LEASED|RUNNING)')
     end = time.monotonic() + args.deadline
-    offset, partial, state = 0, b'', 'missing'
+    offset, partial, state, seen = 0, b'', 'missing', None
     while True:
         try:
             with open(args.receipt, 'rb') as f:
@@ -47,14 +52,20 @@ def main(argv=None):
                 f.seek(offset)
                 chunk = f.read()
                 offset += len(chunk)
-            state = 'incomplete'  # the file exists but holds no complete line for this run yet
+            state = seen or 'incomplete'  # file exists; keep the last progress state until a TERMINAL line
             *lines, partial = (partial + chunk).split(b'\n')
             for line in lines:
-                if terminal.fullmatch(line.rstrip(b'\r')):
-                    print(line.rstrip(b'\r').decode('ascii'))
+                line = line.rstrip(b'\r')
+                if terminal.fullmatch(line):
+                    print(line.decode('ascii'))
                     return 0
+                match = progress.fullmatch(line)
+                if match:
+                    seen = match.group(1).decode('ascii')
+                    state = seen
         except FileNotFoundError:
-            state = 'missing'
+            state = seen or 'missing'
+            offset, partial = 0, b''
         except OSError:
             state = 'unreadable'
         remaining = end - time.monotonic()
