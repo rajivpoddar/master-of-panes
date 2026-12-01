@@ -19,14 +19,11 @@ An older verdict, an older head, or a verdict superseded by any newer one (block
 nothing; unreadable GitHub state renders nothing. PM publishes the candidate through the existing review path.
 Abandoned 12b launches (PM, 1 Dec; phantom rounds on #15486 and #15389: two reviewer lanes killed before any verdict
 left REVIEW_CAP_2 with zero reviews). A 12b reservation made by the launcher is stored as a record
-{token, created_at, pid, out_file}; a bare uuid string is a legacy row. A new-format reservation stops counting only when
-NOTHING can still produce or hold a verdict for it: no receipt carries its token, its out file (when one is recorded) is
-readable-or-absent, holds no verdict marker (a `PM 12b: <verdict>` line, a REVIEW_ROUND_RECEIPT line, or the token itself)
-and was not written in the last 15 minutes, and either its launcher pid is gone or it is older than 6 hours. A record with
-no out file (the in-process 12b path) is released only by the 6 hour age. Anything unreadable, oversized or unknown keeps
-counting. A legacy bare-uuid row has no age, pid or out file, so nothing proves its launch died: it ALWAYS keeps counting
-and is released only by hand, by exact token, after the PM has read the lane's out file. Release never drops a posted
-verdict: a receipt carrying a released token still counts as its own round, so pairing with REVIEW_ROUND_RECEIPT holds.
+{token, created_at, pid, out_file, completion_file}; a bare uuid string is a legacy row. Release only after the exact
+runner writes its completion file, no receipt carries the token, and its output is readable-or-absent, has no verdict
+marker and has not been written in the last 15 minutes. Launcher death does not prove a detached runner ended; age is
+never proof of termination. Missing or unreadable evidence and legacy reservations remain counted. A receipt carrying a
+released token still counts as its own round, so pairing with REVIEW_ROUND_RECEIPT holds.
 """
 import json
 import os
@@ -39,7 +36,6 @@ import time
 import uuid
 
 STAGES = {"pm-admission-reviewer": "12b", "hd-proof-qa": "qa"}
-RESERVATION_STALE_S = 6 * 3600  # a 12b lane's wall clock is 3 h (PROXY_AGENT_MAX_WALL_S); 6 h with no receipt is abandoned
 OUT_ACTIVE_S = 15 * 60  # an out file written this recently may still belong to a running lane
 OUT_SCAN_MAX_BYTES = 16 * 1024 * 1024  # a larger out file is not scanned, so its reservation keeps counting
 OUT_VERDICT = re.compile(r"PM 12b(?: delta)?: (?:PASS|REVISE|BLOCK|FAIL)|REVIEW_ROUND_RECEIPT: [0-9a-f]{32}")
@@ -251,6 +247,9 @@ def new_reservation(token, environ, now):
     out_file = environ.get("PROXY_REVIEW_CAP_OUT", "")
     if out_file.startswith("/"):
         entry["out_file"] = out_file
+    completion_file = environ.get("PROXY_REVIEW_CAP_COMPLETION", "")
+    if completion_file.startswith("/"):
+        entry["completion_file"] = completion_file
     return entry
 
 
@@ -300,13 +299,17 @@ def reservation_abandoned(entry, posted, now):
     created = entry.get("created_at")
     if token in posted or type(created) not in (int, float):
         return False
-    stale = now - created >= RESERVATION_STALE_S
+    completion = entry.get("completion_file")
     out_file = entry.get("out_file")
-    if not isinstance(out_file, str) or not out_file:
-        return stale  # in-process 12b path: no out file to read, only the age decides
-    if out_state(out_file, token, now) != "none":
+    if not isinstance(completion, str) or not completion.startswith("/") or not isinstance(out_file, str) or not out_file.startswith("/"):
         return False
-    return stale or pid_alive(entry.get("pid")) is False
+    try:
+        # The runner writes this only after its stop handler has finished; its launcher can die earlier.
+        if not re.fullmatch(r"[0-9]{1,3}\n", Path(completion).read_text(encoding="utf-8")):
+            return False
+    except (OSError, UnicodeError):
+        return False
+    return out_state(out_file, token, now) == "none"
 
 
 def split_reservations(stage, receipts, reservations, now=None):

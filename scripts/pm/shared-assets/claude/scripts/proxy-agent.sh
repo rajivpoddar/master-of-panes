@@ -3087,7 +3087,7 @@ proxy_agent_review_cap() {
       if [[ -r "$REVIEW_CAP_HELPER" ]]; then
         # The launcher's own pid ($$ outlives the lane: it waits on the tmux channel) and out file let the helper tell a
         # launch that died before any verdict from a running or finished one (phantom 12b rounds, #15486/#15389).
-        PROXY_REVIEW_CAP_CALLER=proxy-agent PROXY_REVIEW_CAP_PID="$$" PROXY_REVIEW_CAP_OUT="${OUT:-}" python3 -I "$REVIEW_CAP_HELPER" "$1" "$TYPE" "$ROLE_BRIEF" || rc=$?
+        PROXY_REVIEW_CAP_CALLER=proxy-agent PROXY_REVIEW_CAP_PID="$$" PROXY_REVIEW_CAP_OUT="${OUT:-}" PROXY_REVIEW_CAP_COMPLETION="${JOB_DIR:+$JOB_DIR/rc}" python3 -I "$REVIEW_CAP_HELPER" "$1" "$TYPE" "$ROLE_BRIEF" || rc=$?
         [[ "$rc" != 76 ]] || return 76
         [[ "$rc" != 0 ]] || return 0
       fi

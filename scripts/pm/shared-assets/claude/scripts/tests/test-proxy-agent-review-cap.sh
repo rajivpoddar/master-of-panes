@@ -287,3 +287,64 @@ age_lanes 350 3600
 printf '%s\n' '[[{"id":1,"body":"PM 12b: REVISE at abcdef1"},{"id":2,"body":"PM 12b: REVISE at abcdef2"}]]' > "$FIXTURE"
 run lane-two-receipts "$pm" 76 'REVIEW_CAP_2 stage=12b pr=350 revise_rounds=2 receipts=2 reservations=0 released=3'
 [[ $(wc -l < "$STARTS") -eq 19 ]]
+
+# Each CTO regression case has an independent HOME and therefore an independent scratch ledger.
+case_home() {
+  local label=$1
+  export HOME="$work/$label-home" FIXTURE="$work/$label-comments.json" STARTS="$work/$label-starts"
+  mkdir -p "$HOME/.claude/state" "$HOME/.config"
+  cp -R "$work/home/.claude/scripts" "$work/home/.claude/agents" "$HOME/.claude/"
+  cp -R "$work/home/.config/cliproxyapi" "$HOME/.config/"
+  printf 'PROXY_AGENT_TOTAL_CAP=8\n' > "$HOME/.claude/state/proxy-caps.env"
+  printf '%s\n' '[[]]' > "$FIXTURE"
+  : > "$STARTS"
+}
+
+(
+  case_home older-verdict-counts-once
+  printf 'PR: 360\nHEAD_SHA: 2222222222222222222222222222222222222222\n' > "$work/brief"
+  run older-verdict-seed "$pm" 0 'REVIEW_CAP_OK stage=12b pr=360 revise_rounds=0'
+  token=$(token_of older-verdict-seed)
+  python3 -I - "$token" > "$FIXTURE" <<'PY'
+import json, sys
+body = f"PM 12b: REVISE at 1111111\nREVIEW_ROUND_RECEIPT: {sys.argv[1]}"
+print(json.dumps([[{"id": 1, "body": body}, {"id": 2, "body": body}]]))
+PY
+  PROXY_AGENT_DRY_RUN=1 run older-verdict-counts-once "$pm" 0 'revise_rounds=1 receipts=2 reservations=1 round=2'
+)
+
+(
+  case_home dead-no-verdict-frees
+  printf 'PR: 361\n' > "$work/brief"
+  run dead-seed "$pm" 0 'REVIEW_CAP_OK stage=12b pr=361 revise_rounds=0'
+  # The stub runner has written its terminal rc and an out file without a verdict.
+  age_lanes 361 3600
+  python3 -I - "$HOME/.claude/state/proxy-review-cap.sqlite3" <<'PY'
+import json, sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    rows = json.loads(db.execute("SELECT reservations FROM rounds WHERE pr=361 AND stage='12b'").fetchone()[0])
+    rows[0]['pid'] = 99999999
+    db.execute("UPDATE rounds SET reservations=? WHERE pr=361 AND stage='12b'", (json.dumps(rows),))
+PY
+  PROXY_AGENT_DRY_RUN=1 run dead-no-verdict-frees "$pm" 0 'revise_rounds=0 receipts=0 reservations=0 released=1 round=1'
+)
+
+(
+  case_home live-or-unconfirmed-keeps
+  printf 'PR: 362\n' > "$work/brief"
+  run live-seed "$pm" 0 'REVIEW_CAP_OK stage=12b pr=362 revise_rounds=0'
+  run unknown-seed "$pm" 0 'REVIEW_CAP_OK stage=12b pr=362 revise_rounds=1'
+  age_lanes 362 25200
+  python3 -I - "$HOME/.claude/state/proxy-review-cap.sqlite3" "$$" <<'PY'
+import json, sqlite3, sys, time
+with sqlite3.connect(sys.argv[1]) as db:
+    rows = json.loads(db.execute("SELECT reservations FROM rounds WHERE pr=362 AND stage='12b'").fetchone()[0])
+    for row in rows:
+        row['created_at'] = time.time() - 7 * 3600
+        row.pop('completion_file', None)  # runner termination is unconfirmed
+    rows[0]['pid'] = int(sys.argv[2])  # the test shell remains alive
+    rows[1]['pid'] = 99999999  # launcher gone does not prove runner completion
+    db.execute("UPDATE rounds SET reservations=? WHERE pr=362 AND stage='12b'", (json.dumps(rows),))
+PY
+  PROXY_AGENT_DRY_RUN=1 run live-or-unconfirmed-keeps "$pm" 76 'REVIEW_CAP_2 stage=12b pr=362 revise_rounds=2 receipts=0 reservations=2'
+)

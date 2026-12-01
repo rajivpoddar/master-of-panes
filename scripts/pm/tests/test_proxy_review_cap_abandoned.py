@@ -62,6 +62,10 @@ class AbandonedReservationTests(unittest.TestCase):
             entry["pid"] = pid
         if out_file is not None:
             entry["out_file"] = out_file
+        if pid == self.dead and out_file is not None:
+            completion = self.dir / f"{token}.rc"
+            completion.write_text("1\n")
+            entry["completion_file"] = str(completion)
         return entry
 
     def split(self, reservations, receipts=None, stage="12b"):
@@ -91,10 +95,11 @@ class AbandonedReservationTests(unittest.TestCase):
         entry = self.record(TOKEN_A, 2 * HOUR, pid=os.getpid(), out_file=out)
         self.assertEqual(self.split([entry]), ([TOKEN_A], []))
 
-    def test_unknown_pid_keeps_counting_until_the_age_limit(self):
+    def test_live_or_unconfirmed_runner_remains_counted_past_six_hours(self):
         out = self.out_file("lane.md", "working\n", age_s=HOUR)
-        self.assertEqual(self.split([self.record(TOKEN_A, 2 * HOUR, out_file=out)]), ([TOKEN_A], []))
-        self.assertEqual(self.split([self.record(TOKEN_A, 7 * HOUR, out_file=out)]), ([], [TOKEN_A]))
+        for pid in (None, self.dead, os.getpid()):
+            entry = {"token": TOKEN_A, "created_at": self.now - 7 * HOUR, "pid": pid, "out_file": out}
+            self.assertEqual(self.split([entry]), ([TOKEN_A], []))
 
     def test_a_verdict_in_the_out_file_keeps_the_round_even_with_the_lane_gone(self):
         for marker in ("PM 12b: REVISE at abcdef1\nbehavior: finding\n", "PM 12b delta: PASS at abcdef1\n",
@@ -130,9 +135,9 @@ class AbandonedReservationTests(unittest.TestCase):
         entry = self.record(TOKEN_A, 2 * HOUR, pid=self.dead, out_file=out)
         self.assertEqual(self.split([entry]), ([TOKEN_A], []))
 
-    def test_in_process_record_with_no_out_file_is_released_only_by_age(self):
+    def test_in_process_record_with_no_out_file_is_not_released_by_age(self):
         self.assertEqual(self.split([self.record(TOKEN_A, 5 * HOUR)]), ([TOKEN_A], []))
-        self.assertEqual(self.split([self.record(TOKEN_A, 7 * HOUR)]), ([], [TOKEN_A]))
+        self.assertEqual(self.split([self.record(TOKEN_A, 7 * HOUR)]), ([TOKEN_A], []))
 
     def test_a_reservation_with_a_posted_receipt_always_counts_once(self):
         entry = self.record(TOKEN_A, 9 * HOUR, pid=self.dead, out_file=str(self.dir / "gone.md"))
@@ -211,8 +216,10 @@ class AbandonedReservationCliTests(unittest.TestCase):
             conn.execute("INSERT OR REPLACE INTO rounds VALUES (15486, '12b', '{}', ?)", (json.dumps(reservations),))
 
     def dead_record(self, token):
+        completion = self.home / f"{token}.rc"
+        completion.write_text("1\n")
         return {"token": token, "created_at": time.time() - HOUR, "pid": self.dead,
-                "out_file": str(self.home / f"{token}.md")}
+                "out_file": str(self.home / f"{token}.md"), "completion_file": str(completion)}
 
     def run_helper(self, mode, **extra):
         env = {k: v for k, v in os.environ.items() if k != CALLER_ENV}
@@ -236,6 +243,13 @@ class AbandonedReservationCliTests(unittest.TestCase):
             stored = json.loads(conn.execute("SELECT reservations FROM rounds WHERE pr=15486 AND stage='12b'").fetchone()[0])
         self.assertEqual([row["token"] for row in stored], [TOKEN_A, TOKEN_B, result.stdout.strip()])
         self.assertEqual(stored[2]["pid"], os.getpid())
+
+    def test_older_head_receipt_pairs_once_with_its_scratch_ledger_reservation(self):
+        self.seed([TOKEN_A])
+        self.set_comments([[{"id": 1, "body": f"PM 12b: REVISE at abcdef1\nREVIEW_ROUND_RECEIPT: {TOKEN_A}"}]])
+        result = self.run_helper("check")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("revise_rounds=1 receipts=1 reservations=1", result.stderr)
 
     def test_legacy_bare_rows_still_cap_the_pr(self):
         self.seed([TOKEN_A, TOKEN_B])
