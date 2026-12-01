@@ -2,7 +2,7 @@
  * CTO (agy) HTTP surface. Additive: nothing here touches the PM send path, the PM hook chain or
  * any `/slots/:n` route (rule 50). The CTO is addressed only through `/cto/*` and `/hooks/cto`.
  *
- *   POST /hooks/cto        agy lifecycle hooks (SessionStart / PreInvocation / PostInvocation / Stop).
+ *   POST /hooks/cto        agy lifecycle hooks (PreInvocation / PostInvocation / Stop).
  *                          Tracks the open turn and the prompt each turn started with. Always 200.
  *   POST /cto/send         keyed (Idempotency-Key) delivery into the CTO pane, with custody and proof
  *                          that agy RECORDED the prompt (hook turn-start prompt match).
@@ -117,8 +117,8 @@ export type CtoRouteDeps = {
   verify: () => Promise<CtoPaneResult>;
   capture: (paneId: string) => Promise<string>;
   /** Paste `text` as ONE bracketed paste (no Enter). Resolves false if tmux refused. */
-  paste: (paneId: string, text: string) => Promise<boolean>;
-  submit: (paneId: string) => Promise<boolean>;
+  paste: (paneId: string, text: string, pid: string) => Promise<boolean>;
+  submit: (paneId: string, pid: string) => Promise<boolean>;
   profile?: AgyProfile;
   readHookToken?: (home: string) => Promise<string>;
   logEvent: (slot: number, type: string, payload: Record<string, unknown>) => void;
@@ -189,8 +189,10 @@ export function registerCtoRoutes(app: Hono, deps: CtoRouteDeps) {
       pane: pane.ok ? { ok: true, command: pane.snapshot.currentCommand, paneId: pane.snapshot.paneId } : { ok: false, reason: pane.reason, detail: pane.detail },
       busy,
       composer,
+      active_turn_state: deps.tracker.openAgeMs() !== null ? "active" : deps.tracker.lastStop?.fullyIdle ? "inactive" : "indeterminate",
       openTurnAgeMs: deps.tracker.openAgeMs(),
       lastHookAgeMs: deps.tracker.lastHookAgeMs(),
+      pendingAgeMs: deps.tracker.pendingAgeMs(),
       lastStop: deps.tracker.lastStop,
       conversationId: deps.tracker.conversationId,
     });
@@ -217,13 +219,13 @@ export function registerCtoRoutes(app: Hono, deps: CtoRouteDeps) {
     }
 
     const first = await deps.verify();
-    if (!first.ok || first.snapshot.dead || first.snapshot.currentCommand !== CTO_AGENT_COMMAND) {
+    if (!first.ok || first.snapshot.dead || first.snapshot.inMode || first.snapshot.currentCommand !== CTO_AGENT_COMMAND) {
       return json({ success: false, reason: first.ok ? "cto_agent_unavailable" : first.reason, zero_effect: true, safe_to_retry: true, idempotency_key: key }, 409);
     }
     const { paneId, pid } = first.snapshot;
     const recipientIntact = async (): Promise<boolean> => {
       const again = await deps.verify();
-      return again.ok && !again.snapshot.dead && again.snapshot.currentCommand === CTO_AGENT_COMMAND
+      return again.ok && !again.snapshot.dead && !again.snapshot.inMode && again.snapshot.currentCommand === CTO_AGENT_COMMAND
         && again.snapshot.paneId === paneId && again.snapshot.pid === pid;
     };
 
@@ -245,19 +247,19 @@ export function registerCtoRoutes(app: Hono, deps: CtoRouteDeps) {
         if (!(await recipientIntact())) return refusal("recipient_changed", 409);
 
         // 2. Paste as one bracketed paste and prove it landed before submitting.
-        if (!(await deps.paste(paneId, text))) return { status: 502, body: { success: false, reason: "cto_paste_outcome_unknown" } };
+        if (!(await deps.paste(paneId, text, pid))) return { status: 502, body: { success: false, reason: "cto_paste_outcome_unknown" } };
         await sleep(dwellMs);
         const after = agyComposer(await deps.capture(paneId).catch(() => ""), profile);
         const landed = agyComposerHolds(after, text);
         if (!landed) {
-          // Not visible in the composer: nothing was submitted. Safe to retry unless the paste is unreadable.
-          return after.kind === "empty" ? refusal("cto_paste_not_visible", 502) : { status: 502, body: { success: false, reason: "cto_paste_unverified" } };
+          // A write already happened. Even an empty frame does not prove the TUI had no effect.
+          return { status: 502, body: { success: false, reason: "cto_paste_unverified" } };
         }
         if (!(await recipientIntact())) return { status: 502, body: { success: false, reason: "recipient_changed_after_paste" } };
 
         // 3. Submit, then require agy's own record of THIS prompt.
         const hookCursor = deps.tracker.activitySequence();
-        if (!(await deps.submit(paneId))) return { status: 502, body: { success: false, reason: "cto_submit_failed" } };
+        if (!(await deps.submit(paneId, pid))) return { status: 502, body: { success: false, reason: "cto_submit_failed" } };
         const proof = await confirmAgyAcceptance({
           sentText: text,
           hookEvents: () => deps.tracker.promptEvents(hookCursor),
@@ -297,28 +299,36 @@ export function registerCtoRoutes(app: Hono, deps: CtoRouteDeps) {
 const q = (v: string): string => `'${v.replace(/'/g, `'\\''`)}'`;
 
 export async function tmuxCapture(paneId: string): Promise<string> {
-  const { stdout } = await execShell(`tmux capture-pane -t ${q(paneId)} -p`, { timeout: 4_000 });
+  const { stdout } = await execShell(`tmux capture-pane -t ${q(paneId)} -p -J`, { timeout: 4_000 });
   return stdout.split("\n").map((l) => l.replace(/\s+$/, "")).join("\n");
 }
 
-export async function tmuxPasteBuffer(paneId: string, text: string): Promise<boolean> {
+/** Recheck the PID and terminal mode inside tmux's mutation, not just before spawning tmux. */
+async function tmuxCtoWrite(paneId: string, pid: string, command: string): Promise<boolean> {
+  if (!/^%\d+$/.test(paneId) || !/^\d+$/.test(pid)) return false;
+  const match = `#{&&:#{==:#{pane_id},${paneId}},#{&&:#{==:#{pane_pid},${pid}},#{&&:#{==:#{pane_dead},0},#{&&:#{==:#{pane_in_mode},0},#{==:#{pane_current_command},agy}}}}}`;
+  const { stdout } = await execShell(`tmux if-shell -F -t ${paneId} ${q(match)} ${q(command)} ${q("display-message -p cto_write_fenced")}`, { timeout: 4_000 });
+  return !stdout.includes("cto_write_fenced");
+}
+
+export async function tmuxPasteBuffer(paneId: string, text: string, pid: string): Promise<boolean> {
   const buf = `cto-${randomBytes(6).toString("hex")}`;
   const file = join(tmpdir(), `${buf}.txt`);
   try {
     await writeFile(file, text, { mode: 0o600 });
-    await execShell(`tmux load-buffer -b ${q(buf)} ${q(file)} && tmux paste-buffer -p -b ${q(buf)} -t ${q(paneId)} -d`, { timeout: 5_000 });
-    return true;
+    await execShell(`tmux load-buffer -b ${q(buf)} ${q(file)}`, { timeout: 3_000 });
+    return await tmuxCtoWrite(paneId, pid, `paste-buffer -pr -b ${buf} -t ${paneId}`);
   } catch {
     return false;
   } finally {
+    await execShell(`tmux delete-buffer -b ${q(buf)}`, { timeout: 2_000 }).catch(() => undefined);
     await unlink(file).catch(() => undefined);
   }
 }
 
-export async function tmuxEnter(paneId: string): Promise<boolean> {
+export async function tmuxEnter(paneId: string, pid: string): Promise<boolean> {
   try {
-    await execShell(`tmux send-keys -t ${q(paneId)} Enter`, { timeout: 3_000 });
-    return true;
+    return await tmuxCtoWrite(paneId, pid, `send-keys -t ${paneId} Enter`);
   } catch {
     return false;
   }

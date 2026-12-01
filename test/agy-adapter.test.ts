@@ -14,7 +14,7 @@ const TYPED = fx("typed.txt");
 const PASTED = fx("pasted-multiline.txt");
 const TRUST = fx("trust-dialog.txt");
 const BUSY = ["  reading files", "  ⠋ Thinking… (42s · esc to interrupt)", "────────────────────────────────────────", "> ", "────────────────────────────────────────"].join("\n");
-const SHELL = "rajiv@mac ~ % ";
+const SHELL = "fixture@host ~ % ";
 
 test("agyComposer on real frames: placeholder is empty, typed, multi-line paste, trust dialog fails closed", () => {
   assert.deepEqual(agyComposer(IDLE), { kind: "empty", text: "" });
@@ -24,6 +24,7 @@ test("agyComposer on real frames: placeholder is empty, typed, multi-line paste,
   assert.equal(agyComposer(TRUST).kind, "unknown");
   assert.equal(agyComposer(SHELL).kind, "unknown");
   assert.equal(agyComposer("only output\nno box").kind, "unknown");
+  assert.equal(agyComposer(IDLE.replace("Auto mode: edits & safe commands auto-approved", "Draft: check CLI options")).kind, "text");
 });
 
 test("agyComposerHolds requires the whole payload and refuses paste placeholders", () => {

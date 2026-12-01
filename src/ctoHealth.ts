@@ -63,6 +63,7 @@ export class CtoHealthChecker {
       return; // An operator shell or foreign process is never killed or typed into.
     }
     this.reported = null;
+    if (pane.inMode) { this.sample = null; return; }
     const screen = await d.capture(paneId).catch(() => "");
     const composer = agyComposer(screen, d.profile);
     const busy = agyIsBusy(screen, d.profile);
@@ -85,7 +86,7 @@ export class CtoHealthChecker {
     // pane first seen after a MoP restart gets the full long-turn grace too.
     const verdict = ctoWedgeVerdict({
       paneCommand: pane.currentCommand, paneDead: false,
-      busy, openTurnAgeMs: busy ? openAge ?? now - sample.busySince! : null,
+      busy: busy || openAge !== null, openTurnAgeMs: busy ? openAge ?? now - sample.busySince! : null,
       oldestPendingAgeMs: d.tracker.pendingAgeMs(), unchangedTicks: sample.ticks,
     });
     if (verdict.action !== "probe" && verdict.action !== "respawn") return;
@@ -107,7 +108,7 @@ export class CtoHealthChecker {
     const d = this.deps;
     const next = await d.verify(d.config());
     return next.ok && next.snapshot.paneId === pane.paneId && next.snapshot.pid === pane.pid
-      && !next.snapshot.dead && next.snapshot.currentCommand === CTO_AGENT_COMMAND
+      && !next.snapshot.dead && !next.snapshot.inMode && next.snapshot.currentCommand === CTO_AGENT_COMMAND
       && await d.owns(next.snapshot, cfg) && await d.capture(pane.paneId).catch(() => "") === sample.screen
       && d.tracker.activitySequence() === sample.activity;
   }
@@ -131,7 +132,8 @@ export class CtoHealthChecker {
         if (!next.ok || !next.snapshot.dead || next.snapshot.paneId !== pane.paneId || next.snapshot.pid !== pane.pid) return;
       }
       this.attempts.push(now); // Count even failed/unknown launches, not just successful ones.
-      const expected = `#{&&:#{==:#{pane_id},${pane.paneId}},#{&&:#{==:#{pane_pid},${pane.pid}},#{==:#{pane_dead},${pane.dead ? 1 : 0}}}}`;
+      const expectedState = pane.dead ? "#{==:#{pane_dead},1}" : "#{&&:#{==:#{pane_dead},0},#{==:#{pane_in_mode},0}}";
+      const expected = `#{&&:#{==:#{pane_id},${pane.paneId}},#{&&:#{==:#{pane_pid},${pane.pid}},${expectedState}}}`;
       const launch = `respawn-pane ${pane.dead ? "" : "-k "}-t ${pane.paneId} -c ${ctoShellQuote(cfg.agyHome)} ${ctoShellQuote(`exec ${cfg.launchCommand}`)}`;
       try {
         const result = await d.run(`tmux if-shell -F -t ${pane.paneId} ${ctoShellQuote(expected)} ${ctoShellQuote(launch)} ${ctoShellQuote("display-message -p cto_ownership_changed")}`, { timeout: 5_000 });

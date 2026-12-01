@@ -20,7 +20,7 @@ import type { PaneCommandRunner } from "./paneIdentity.js";
 import { commandTimeout } from "./paneIdentity.js";
 import { execShell } from "./asyncCommand.js";
 
-export const CTO_SLOT_ID = 9;
+export { CTO_SLOT_ID } from "./slotConfig.js";
 export const CTO_WINDOW_NAME = "cto-agy";
 export const CTO_SLACK_USER_ID = "U0BNFGX2UAX";
 export const CTO_AGENT_COMMAND = "agy";
@@ -46,6 +46,7 @@ export type CtoPaneSnapshot = {
   currentCommand: string;
   pid: string;
   dead: boolean;
+  inMode: boolean;
 };
 
 export type CtoPaneResult =
@@ -94,7 +95,7 @@ export function loadCtoPaneConfig(
     windowName: CTO_WINDOW_NAME,
     agyHome,
     launchCommand: env.MOP_CTO_LAUNCH_COMMAND || file.MOP_CTO_LAUNCH_COMMAND
-      || `env AGY_BIN=${ctoShellQuote(executable)} /bin/bash ${ctoShellQuote(resolve(agyHome, ".mop/launch-cto-agy.sh"))} --continue`,
+      || `env AGY_BIN=${ctoShellQuote(executable)} MOP_PORT=${ctoShellQuote(env.MOP_PORT || file.MOP_PORT || "3100")} /bin/bash ${ctoShellQuote(resolve(agyHome, ".mop/launch-cto-agy.sh"))} --continue`,
   };
 }
 
@@ -121,7 +122,7 @@ export async function verifyCtoPane(
   let line: string;
   try {
     const result = await runShell(
-      `tmux display-message -t ${ctoShellQuote(config.paneId)} -p '#{pane_id}|#{session_id}|#{session_name}|#{window_index}|#{window_name}|#{pane_dead}|#{pane_pid}|#{pane_current_command}|#{pane_current_path}'`,
+      `tmux display-message -t ${ctoShellQuote(config.paneId)} -p '#{pane_id}|#{session_id}|#{session_name}|#{window_index}|#{window_name}|#{pane_dead}|#{pane_in_mode}|#{pane_pid}|#{pane_current_command}|#{?pane_dead,#{pane_start_path},#{pane_current_path}}'`,
       { timeout },
     );
     line = result.stdout.trimEnd().split(/\r?\n/, 1)[0] ?? "";
@@ -133,11 +134,11 @@ export async function verifyCtoPane(
     };
   }
   const fields = line.split("|");
-  if (fields.length < 9) {
+  if (fields.length < 10) {
     return { ok: false, reason: "pane_unavailable", detail: `CTO pane ${config.paneId} returned a malformed identity` };
   }
-  const [paneId, sessionId, session, windowIndex, windowName, dead, pid, command] = fields;
-  const currentPath = fields.slice(8).join("|");
+  const [paneId, sessionId, session, windowIndex, windowName, dead, inMode, pid, command] = fields;
+  const currentPath = fields.slice(9).join("|");
   if (paneId !== config.paneId) {
     return { ok: false, reason: "identity_mismatch", detail: `pane id ${paneId} != pinned ${config.paneId}` };
   }
@@ -150,7 +151,7 @@ export async function verifyCtoPane(
   if (windowName !== config.windowName) {
     return { ok: false, reason: "identity_mismatch", detail: `window ${windowName} != ${config.windowName}` };
   }
-  if (!/^[01]$/.test(dead) || !/^\d+$/.test(pid) || !/^\d+$/.test(windowIndex)) {
+  if (!/^[01]$/.test(dead) || !/^[01]$/.test(inMode) || !/^\d+$/.test(pid) || !/^\d+$/.test(windowIndex)) {
     return { ok: false, reason: "pane_unavailable", detail: "CTO pane process state is unreadable" };
   }
   if (dead === "1" && !includeDead) return { ok: false, reason: "pane_unavailable", detail: `CTO pane ${config.paneId} is dead` };
@@ -158,5 +159,5 @@ export async function verifyCtoPane(
   if (normalized !== resolve(config.agyHome)) {
     return { ok: false, reason: "identity_mismatch", detail: `cwd ${normalized || "empty"} != ${resolve(config.agyHome)}` };
   }
-  return { ok: true, snapshot: { paneId, session, windowName, currentPath: normalized, currentCommand: command, pid, dead: dead === "1" } };
+  return { ok: true, snapshot: { paneId, session, windowName, currentPath: normalized, currentCommand: command, pid, dead: dead === "1", inMode: inMode === "1" } };
 }

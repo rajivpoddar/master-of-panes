@@ -47,7 +47,7 @@ function harness(overrides: Partial<CtoRouteDeps> = {}, opts: { screen?: string;
     config: () => ({ paneId: "%7", session: "heydonna-app", windowName: "cto-agy", agyHome: "/x", launchCommand: "", executable: "/x/agy" }),
     readHookToken: async () => "fixture-token",
     verify: async () => fake.verifyOk
-      ? { ok: true, snapshot: { paneId: "%7", session: "heydonna-app", windowName: "cto-agy", currentPath: "/x", currentCommand: "agy", pid: "100", dead: false } }
+      ? { ok: true, snapshot: { paneId: "%7", session: "heydonna-app", windowName: "cto-agy", currentPath: "/x", currentCommand: "agy", pid: "100", dead: false, inMode: false } }
       : { ok: false, reason: "pane_unavailable", detail: "gone" },
     capture: async () => fake.screen,
     paste: async (_pane, text) => { fake.pastes.push(text); fake.screen = typed(text); return true; },
@@ -127,6 +127,17 @@ test("send: a paste with no hook proof is UNKNOWN and is never auto-resent", asy
   assert.equal(h.fake.pastes.length, 1);
 });
 
+test("send: losing the composer immediately after paste is UNKNOWN, not replayable", async () => {
+  let writes = 0;
+  const h = harness({ paste: async () => { writes++; return true; } });
+  const first = await h.send("k-empty-after-write", "wake");
+  assert.equal(first.status, 502);
+  assert.equal((await first.json() as Record<string, unknown>).reason, "cto_paste_unverified");
+  assert.equal((await h.send("k-empty-after-write", "wake")).status, 409);
+  assert.equal(writes, 1);
+  assert.equal(h.fake.submits, 0);
+});
+
 test("send: a stale prompt from an earlier turn is not proof", async () => {
   const h = harness({}, { hookOnSubmit: false });
   h.tracker.record({ hookEventName: "PreInvocation", conversationId: "c1", lastUserInput: "wake" });
@@ -172,11 +183,13 @@ test("hooks: only the authenticated pane generation can open a turn; fully idle 
   assert.equal(h.tracker.openAgeMs(), null);
   assert.equal((await post(start)).status, 200);
   assert.notEqual(h.tracker.openAgeMs(), null);
+  assert.equal((await (await h.app.request("/cto/health")).json() as Record<string, unknown>).active_turn_state, "active");
   await post({ hookEventName: "Stop", conversationId: "c1", fullyIdle: false });
   assert.notEqual(h.tracker.openAgeMs(), null);
   await post({ hookEventName: "Stop", conversationId: "c1", fullyIdle: true, terminationReason: "NO_TOOL_CALL" });
   assert.equal(h.tracker.openAgeMs(), null);
   assert.equal(h.tracker.lastStop?.fullyIdle, true);
+  assert.equal((await (await h.app.request("/cto/health")).json() as Record<string, unknown>).active_turn_state, "inactive");
   assert.equal((await h.app.request("/hooks/cto", { method: "POST", body: "not json" })).status, 200);
   // Prompt text is never stored in the event log, only a short hash and length.
   const logged = JSON.stringify(h.fake.events);

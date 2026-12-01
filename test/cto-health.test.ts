@@ -1,12 +1,15 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, realpathSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
-import { setImmediate } from "node:timers/promises";
+import { setImmediate, setTimeout } from "node:timers/promises";
 import { CTO_MAX_OPEN_TURN_MS, CTO_PENDING_ACK_MS, DEFAULT_AGY_PROFILE } from "../src/agyAdapter.js";
 import { CtoHealthChecker, CTO_RESTART_COOLDOWN_MS } from "../src/ctoHealth.js";
 import { CtoTurnTracker } from "../src/ctoRoutes.js";
 import { AGENT_COMMANDS, SLOT_AGENT_COMMANDS, ProcessHealthChecker } from "../src/health.js";
-import type { CtoPaneConfig, CtoPaneSnapshot } from "../src/ctoPane.js";
+import { verifyCtoPane, type CtoPaneConfig, type CtoPaneSnapshot } from "../src/ctoPane.js";
 
 const fx = (name: string) => readFileSync(new URL(`./fixtures/agy/${name}.txt`, import.meta.url), "utf8");
 
@@ -20,7 +23,7 @@ function fakeAgy() {
   const health = new CtoHealthChecker({
     tracker, profile: DEFAULT_AGY_PROFILE, now: () => now, config: () => config,
     verify: async () => inputs.available ? { ok: true, snapshot: {
-      ...config, pid: "100", dead: inputs.dead, currentPath: config.agyHome, currentCommand: inputs.command,
+      ...config, pid: "100", dead: inputs.dead, inMode: false, currentPath: config.agyHome, currentCommand: inputs.command,
     } satisfies CtoPaneSnapshot } : { ok: false, reason: "identity_mismatch", detail: "fixture" },
     owns: async () => inputs.owned,
     capture: async () => inputs.screen,
@@ -93,4 +96,37 @@ test("fake agy: failed restart attempts consume the CTO budget and cooldown", as
   for (let i = 0; i < 4; i++) { f.advance(CTO_RESTART_COOLDOWN_MS); await f.tick(1); }
   assert.equal(f.commands.length, 3);
   assert.deepEqual(f.events, ["cto_restart_unconfirmed", "cto_restart_unconfirmed", "cto_restart_unconfirmed", "cto_restart_budget_exhausted"]);
+});
+
+
+test("real isolated tmux recovers a dead pane in place using the dedicated launcher command", async (t) => {
+  const scratch = realpathSync(mkdtempSync(join(tmpdir(), "cto agy tmux test-")));
+  const socket = `mop-cto-health-test-${process.pid}`;
+  const tmux = (...args: string[]) => execFileSync("tmux", ["-L", socket, "-f", "/dev/null", ...args], { encoding: "utf8", timeout: 3_000 });
+  tmux("new-session", "-d", "-s", "0", "/bin/sleep", "30");
+  t.after(() => { tmux("kill-server"); }); // Only the socket created by this fixture.
+  const paneId = tmux("new-window", "-d", "-P", "-F", "#{pane_id}", "-t", "=0:", "-c", scratch,
+    "-n", "cto-agy", "/bin/sleep", "30").trim();
+  const session = tmux("display-message", "-t", paneId, "-p", "#{session_id}").trim();
+  const pid = tmux("display-message", "-t", paneId, "-p", "#{pane_pid}").trim();
+  tmux("set-option", "-w", "-t", paneId, "remain-on-exit", "on");
+  process.kill(Number(pid), "SIGTERM");
+  for (let i = 0; i < 30 && tmux("display-message", "-t", paneId, "-p", "#{pane_dead}").trim() !== "1"; i++) await setTimeout(20);
+  const base = { paneId, session, windowName: "cto-agy", agyHome: scratch, executable: "/bin/sleep", launchCommand: "/bin/sleep 20" };
+  const run = async (command: string) => ({
+    stdout: execFileSync("/bin/bash", ["-c", command.replace(/^tmux /, `tmux -L ${socket} `)], { encoding: "utf8", timeout: 3_000 }), stderr: "",
+  });
+  const events: string[] = [];
+  const health = new CtoHealthChecker({
+    tracker: new CtoTurnTracker(), profile: DEFAULT_AGY_PROFILE,
+    config: () => base, verify: (cfg) => verifyCtoPane(cfg, run, undefined, true), owns: async () => false,
+    capture: async () => "", run, log: (event) => { events.push(event); },
+  });
+  assert.equal(tmux("display-message", "-t", paneId, "-p", "#{pane_dead}").trim(), "1");
+  await health.check();
+  assert.deepEqual(events, ["cto_restart_submitted"]);
+  const next = await verifyCtoPane(base, run);
+  assert.ok(next.ok, JSON.stringify(next));
+  assert.equal(next.snapshot.paneId, paneId);
+  assert.notEqual(next.snapshot.pid, pid);
 });

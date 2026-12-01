@@ -1,8 +1,8 @@
 
       ▄▀▀▄        Antigravity CLI 1.5.21
-     ▀▀▀▀▀▀       rpoddar@gmail.com (Google AI Ultra)
+     ▀▀▀▀▀▀       fixture@example.invalid (Google AI Ultra)
     ▀▀▀▀▀▀▀▀      Gemini 4 Neon (High)
-   ▄▀▀    ▀▀▄     /tmp/agy-capture/home
+   ▄▀▀    ▀▀▄     /fixture/cto-workspace
   ▄▀▀      ▀▀▄
 
  ┃ Introducing Gemini 4 Neon

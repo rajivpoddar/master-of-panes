@@ -1,14 +1,6 @@
 /**
- * Antigravity CLI (`agy`) adapter for the CTO managed pane. Pure and injectable so it is proven
- * with fake-agy fixtures (agy is not installed on this host when this is written).
- *
- * agy's real TUI layout and transcript format are NOT known yet. Everything here is therefore
- * tolerant and configurable (`AgyProfile`), and fails CLOSED: an unrecognised screen is "unknown",
- * never "empty" and never "idle", so MoP will not paste into, or respawn, a pane it cannot read.
- * Calibrate `DEFAULT_AGY_PROFILE` against a real capture at cutover (see the CTO review packet).
- *
- * Nothing in this file is imported by the PM paths (composer.ts, pmAcceptance.ts behaviour is
- * unchanged); it only reuses their pure helpers.
+ * Antigravity CLI adapter for the dedicated CTO pane, calibrated against agy 1.5.21.
+ * Unknown frames are neither empty nor proof of a wedge. PM composer and acceptance behavior is unchanged.
  */
 import { completeLines, normalizePrompt, promptMatchesSent } from "./pmAcceptance.js";
 import type { TranscriptRecord } from "./pmAcceptance.js";
@@ -25,7 +17,10 @@ export type AgyProfile = {
 /** Calibrated against real agy 1.5.21 captures (test/fixtures/agy/*). */
 export const DEFAULT_AGY_PROFILE: AgyProfile = {
   promptMarker: /^>\s?/,
-  placeholders: [/\(shift\+tab to cycle\)\s*$/i, /^Auto mode:/i, /^Plan mode:/i],
+  placeholders: [
+    /^Auto mode: edits & safe commands auto-approved \(shift\+tab to cycle\)$/i,
+    /^Plan mode: research & plan only \(shift\+tab to cycle\)$/i,
+  ],
   busyIndicators: [
     /esc(?:ape)? to (?:interrupt|cancel|stop)/i,
     /\b(?:thinking|working|generating|running)\b.{0,40}(?:…|\.\.\.|\(\d+s)/i,

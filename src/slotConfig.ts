@@ -1,6 +1,8 @@
 /** Canonical numbered-slot configuration shared by every MoP control surface. */
 export const PM_SLOT = 0;
 export const DEFAULT_DEV_SLOT_COUNT = 8;
+/** Dedicated CTO custody/event ID; intentionally excluded from the numbered runtime slot API. */
+export const CTO_SLOT_ID = 9;
 /** Remove a slot from this list to return it to service. PM is never included. */
 export const DECOMMISSIONED_SLOTS: readonly number[] = Object.freeze([1, 2, 3, 4, 5, 6, 7, 8]);
 export function isDecommissionedSlot(slot: number): boolean {

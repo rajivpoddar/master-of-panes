@@ -139,7 +139,7 @@ import { AcceptanceLedger } from "./pmAcceptance.js";
 import { CtoTurnTracker, registerCtoRoutes, tmuxCapture, tmuxEnter, tmuxPasteBuffer } from "./ctoRoutes.js";
 import { CTO_SLACK_USER_ID, loadCtoPaneConfig, verifyCtoPane } from "./ctoPane.js";
 import { agyProfileFromEnv } from "./agyAdapter.js";
-import { ctoSlackRoute } from "./ctoSlackRoute.js";
+import { dispatchCtoSlackRoute } from "./ctoSlackRoute.js";
 
 // ─── Config ──────────────────────────────────────────────
 
@@ -4036,15 +4036,8 @@ app.post("/api/slack-route", async (c) => {
     return c.json({ error: "Missing text or formatted" }, 400);
   }
 
-  const cto = typeof text === "string" ? ctoSlackRoute(text, user) : "legacy";
-  if (cto === "ignore_self") return c.json({ success: true, routed: [], targets: [] });
-  if (cto === "cto") {
-    if (typeof channel !== "string" || !/^[CDG][A-Z0-9]+$/.test(channel)
-      || typeof ts !== "string" || !/^\d+\.\d+$/.test(ts)) {
-      return c.json({ success: false, reason: "slack_source_required", targets: [SLOT_BOT_MAP[CTO_SLACK_USER_ID]] }, 400);
-    }
-    return sendToCto(`slack-event:${channel}/${ts}`, formatted);
-  }
+  const ctoResponse = dispatchCtoSlackRoute({ text, formatted, user, channel, ts }, SLOT_BOT_MAP[CTO_SLACK_USER_ID], sendToCto);
+  if (ctoResponse !== null) return ctoResponse;
 
   // Find all @mentioned bot user IDs in the message text
   const mentionPattern = /<@(U[A-Z0-9]+)>/g;
