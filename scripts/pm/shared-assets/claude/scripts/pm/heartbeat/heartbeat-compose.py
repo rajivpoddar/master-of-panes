@@ -2610,20 +2610,13 @@ def _zp_text(cmd: list[str], timeout: int = 20) -> str | None:
     return proc.stdout if proc.returncode == 0 else None
 
 
-def pushed_commits_since(row: dict, started: datetime, text=_zp_text, repo: str | None = None) -> int | None:
-    """Commits on the lane's PR branch dated at/after launch; None when it cannot be read (never 0 for unknown)."""
-    repo = repo or UNBLOCK_REPO
-    def count(out: str | None) -> int | None:
-        if out is None:
-            return None
-        dates = [_parse_ts(line.strip()) for line in out.splitlines() if line.strip()]
-        if any(d is None for d in dates):
-            return None
-        return sum(d >= started for d in dates)
+def pushed_commits_since(row: dict, started: datetime, text=_zp_text) -> int | None:
+    """Pushes the LANE ITSELF made to its own branch at/after launch, by push time (CTO REVISE ts 1796150537.417349).
 
-    if row.get("pr_ref"):
-        return count(text(["gh", "api", "--paginate", f"repos/{repo}/pulls/{row['pr_ref']}/commits",
-                           "--jq", ".[].commit.committer.date"]))
+    Source: the lane worktree's remote-tracking reflog (refs/remotes/origin/<branch>, "update by push" entries carry the
+    push time and are written only by pushes from that clone, so another writer's commit or a WIP commit authored before
+    launch but pushed after it is judged correctly). Branch never pushed (ls-remote empty) -> 0. Anything unreadable, or
+    no lane worktree, or no tracking reflog -> None (UNVERIFIED, never 0). Not PR-wide committer dates."""
     cwd = row.get("cwd")
     if not cwd:
         return None
@@ -2635,8 +2628,17 @@ def pushed_commits_since(row: dict, started: datetime, text=_zp_text, repo: str 
         return None
     if not remote.strip():
         return 0  # branch never pushed: nothing pushed since launch
-    return count(text(["gh", "api", "--paginate", f"repos/{repo}/compare/main...{branch}",
-                       "--jq", ".commits[].commit.committer.date"]))
+    log = text(["git", "-C", cwd, "reflog", "show", "--date=unix", "--format=%gd|%gs", f"refs/remotes/origin/{branch}"])
+    if log is None or not log.strip():
+        return None  # pushed by someone, but this lane's own push history is not readable
+    pushes = 0
+    for line in log.splitlines():
+        m = re.search(r"@\{(\d+)\}\|(.*)$", line)
+        if not m:
+            return None
+        if m.group(2).strip().startswith("update by push") and int(m.group(1)) >= int(started.timestamp()):
+            pushes += 1
+    return pushes
 
 
 def zero_progress_enrich(doc: dict | None, now: datetime, count=pushed_commits_since, budget: float = ZERO_PROGRESS_ENRICH_BUDGET) -> dict | None:
@@ -2677,12 +2679,18 @@ def zero_progress_actions(doc: dict | None) -> list[str]:
         ref = f"PR#{row['pr_ref']}" if row.get("pr_ref") else f"#{row['issue_ref']}" if row.get("issue_ref") else "issue/PR UNKNOWN"
         name = row["name"].removeprefix("px-") if row["name"].startswith("px-px-") else row["name"]
         head = f"{name} {row.get('model') or 'UNKNOWN'} {ref} elapsed={elapsed if elapsed is not None else 'UNKNOWN'}{'m' if elapsed is not None else ''}"
+        if isinstance(commits, int) and elapsed is not None and commits > 0:
+            continue  # verified lane-own pushes since launch: progressing, whatever the liveness evidence says
+        unverified = []
         if row.get("state") != "running":
-            head += " liveness=UNVERIFIED"
+            unverified.append("liveness=UNVERIFIED")
         if commits is None or elapsed is None:
-            out.append(f"ZERO_PROGRESS_UNKNOWN {head} commits=UNKNOWN -> count its pushed commits by hand; if 0, treat as stalled")
+            unverified.append("progress=UNVERIFIED")
+        if unverified:
+            # CTO REVISE ts 1796150537.417349: advisory only; no steer/stop/ban until the PM has read the live run + branch.
+            out.append(f"VERIFY_ZERO_PROGRESS {head} {' '.join(unverified)} -> PM: read the live run/worktree + remote branch before any steer/stop/ban")
         elif commits == 0:
-            out.append(f"STALLED_ZERO_PROGRESS {head} commits=0 -> steer push WIP 10-15m, then stop + per-issue model ban + hand off one tier up")
+            out.append(f"STALLED_ZERO_PROGRESS {head} commits=0 (lane-own pushes since launch) -> steer push WIP 10-15m, then stop + per-issue model ban + hand off one tier up")
     return out
 
 

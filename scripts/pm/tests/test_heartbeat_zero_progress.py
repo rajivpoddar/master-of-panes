@@ -2,9 +2,17 @@
 
 Rajiv C0ALZJHGE49 thread 1796064272.166239, ts 1796149516.867269 item 1: a running builder/rework lane (name
 proxy-bld-/proxy-rw- or type hd-builder) 45m+ old with 0 commits pushed since launch is STALLED_ZERO_PROGRESS.
-Unknown inputs print UNKNOWN, never 0. qa/inv/plan/proof lanes are skipped. Pure tests: no network, no gh.
+Unknown inputs print UNKNOWN, never 0. qa/inv/plan/proof lanes are skipped.
+
+CTO REVISE (C0ALZJHGE49 ts 1796150537.417349): an unverified liveness or lane-specific progress yields the ADVISORY
+VERIFY_ZERO_PROGRESS line (no steer/stop/ban); only a verified live lane with verified zero lane-own pushes emits
+STALLED_ZERO_PROGRESS. Progress counts the lane's own pushes by push time (tracking-ref reflog), not PR-wide commit dates.
+Unit tests are pure; CommitCounterRealGit uses throwaway local git repos (no network, no gh).
 """
 import importlib.util
+import os
+import subprocess
+import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -75,26 +83,39 @@ class ZeroProgressWatchdog(unittest.TestCase):
         for st in ("dead", "finished", "stale"):
             self.assertEqual(lines_for([row("proxy-fix-1", 90, state=st)], {"proxy-fix-1": 0}), [])
 
-    def test_uncertain_liveness_lane_is_flagged_with_marker(self):
-        out = lines_for([row("proxy-fix-1", 90, state="uncertain")], {"proxy-fix-1": 0})
-        self.assertEqual(len(out), 1)
-        self.assertIn("elapsed=90m liveness=UNVERIFIED commits=0", out[0])
-        self.assertTrue(out[0].startswith("STALLED_ZERO_PROGRESS proxy-fix-1"))
-        self.assertNotIn("liveness=UNVERIFIED", lines_for([row("proxy-fix-1", 90)], {"proxy-fix-1": 0})[0])
+    def test_uncertain_liveness_lane_is_advisory_verify_never_stalled(self):
+        for commits in (0, None):
+            out = lines_for([row("proxy-fix-1", 90, state="uncertain")], {"proxy-fix-1": commits})
+            self.assertEqual(len(out), 1)
+            self.assertTrue(out[0].startswith("VERIFY_ZERO_PROGRESS proxy-fix-1"))
+            self.assertIn("liveness=UNVERIFIED", out[0])
+            self.assertIn("PM: read the live run/worktree + remote branch before any steer/stop/ban", out[0])
+            self.assertNotIn("STALLED_ZERO_PROGRESS", out[0])
+        self.assertIn("progress=UNVERIFIED", lines_for([row("proxy-fix-1", 90, state="uncertain")], {"proxy-fix-1": None})[0])
+        self.assertNotIn("progress=UNVERIFIED", lines_for([row("proxy-fix-1", 90, state="uncertain")], {"proxy-fix-1": 0})[0])
+        self.assertEqual(lines_for([row("proxy-fix-1", 90, state="uncertain")], {"proxy-fix-1": 2}), [])
 
-    def test_unknown_commit_count_prints_unknown_never_zero(self):
+    def test_verified_live_zero_progress_gets_normal_stop_ban_action(self):
+        out = lines_for([row("proxy-fix-1", 90, state="running")], {"proxy-fix-1": 0})
+        self.assertEqual(len(out), 1)
+        self.assertTrue(out[0].startswith("STALLED_ZERO_PROGRESS proxy-fix-1"))
+        self.assertNotIn("UNVERIFIED", out[0])
+        self.assertIn("steer push WIP 10-15m, then stop + per-issue model ban", out[0])
+
+    def test_unknown_progress_on_live_lane_is_advisory_verify(self):
         out = lines_for([row("proxy-fix-15444b", 80)], {"proxy-fix-15444b": None})
         self.assertEqual(len(out), 1)
-        self.assertTrue(out[0].startswith("ZERO_PROGRESS_UNKNOWN proxy-fix-15444b"))
-        self.assertIn("commits=UNKNOWN", out[0])
+        self.assertTrue(out[0].startswith("VERIFY_ZERO_PROGRESS proxy-fix-15444b"))
+        self.assertIn("progress=UNVERIFIED", out[0])
+        self.assertNotIn("liveness=UNVERIFIED", out[0])
         self.assertNotIn("commits=0", out[0])
         self.assertNotIn("STALLED_ZERO_PROGRESS", out[0])
 
-    def test_probe_exception_is_unknown(self):
+    def test_probe_exception_is_unverified(self):
         mod = _composer()
         doc = {"rows": [row("proxy-fix-1", 80)]}
         mod.zero_progress_enrich(doc, NOW, count=lambda r, s: (_ for _ in ()).throw(RuntimeError("boom")))
-        self.assertIn("commits=UNKNOWN", mod.zero_progress_actions(doc)[0])
+        self.assertIn("progress=UNVERIFIED", mod.zero_progress_actions(doc)[0])
 
     def test_missing_refs_print_unknown_ref(self):
         out = lines_for([row("proxy-bld-x", 70, lane_type="hd-builder", pr=None, issue=None)], {"proxy-bld-x": 0})
@@ -107,25 +128,84 @@ class ZeroProgressWatchdog(unittest.TestCase):
         self.assertIsNone(mod.zero_progress_enrich(None, NOW))
 
 
-class CommitCounter(unittest.TestCase):
-    def test_pr_commits_counted_since_launch_only(self):
-        mod = _composer()
-        started = NOW - timedelta(minutes=50)
-        dates = "\n".join([(started - timedelta(minutes=5)).isoformat(), (started + timedelta(minutes=5)).isoformat()])
-        got = mod.pushed_commits_since({"pr_ref": "15444"}, started, text=lambda cmd, timeout=20: dates)
-        self.assertEqual(got, 1)
+def git(cwd, *args, env=None):
+    e = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t",
+             GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_SYSTEM="/dev/null")
+    e.update(env or {})
+    return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, check=True, env=e).stdout
 
-    def test_pr_probe_failure_is_none(self):
-        mod = _composer()
-        self.assertIsNone(mod.pushed_commits_since({"pr_ref": "1"}, NOW, text=lambda cmd, timeout=20: None))
 
-    def test_unpushed_branch_is_zero_and_unreadable_branch_is_none(self):
+class CommitCounterRealGit(unittest.TestCase):
+    """Real throwaway repos: bare origin, the lane's clone, and another writer's clone."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        t = Path(self.tmp.name)
+        self.origin, self.lane, self.other = t / "origin.git", t / "lane", t / "other"
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(self.origin)], check=True)
+        subprocess.run(["git", "clone", "-q", str(self.origin), str(self.lane)], check=True, capture_output=True)
+        git(self.lane, "checkout", "-q", "-b", "main")
+        (self.lane / "f").write_text("base\n")
+        git(self.lane, "add", "f")
+        git(self.lane, "commit", "-q", "-m", "base")
+        git(self.lane, "push", "-q", "origin", "main")
+        git(self.lane, "checkout", "-q", "-b", "lane/x")
+        subprocess.run(["git", "clone", "-q", str(self.origin), str(self.other)], check=True, capture_output=True)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def count(self, started):
         mod = _composer()
-        calls = {"rev-parse": "lane/x\n", "ls-remote": ""}
-        text = lambda cmd, timeout=20: calls[cmd[3]] if cmd[0] == "git" else None
-        self.assertEqual(mod.pushed_commits_since({"cwd": "/w"}, NOW, text=text), 0)
-        self.assertIsNone(mod.pushed_commits_since({"cwd": "/w"}, NOW, text=lambda cmd, timeout=20: "main\n"))
-        self.assertIsNone(mod.pushed_commits_since({}, NOW, text=lambda cmd, timeout=20: ""))
+        return mod.pushed_commits_since({"cwd": str(self.lane)}, started)
+
+    def test_unpushed_branch_is_zero(self):
+        self.assertEqual(self.count(NOW), 0)
+
+    def test_wip_commit_authored_before_launch_but_pushed_after_counts(self):
+        launch = datetime.now(timezone.utc)
+        (self.lane / "f").write_text("wip\n")
+        git(self.lane, "commit", "-aq", "-m", "wip", env={"GIT_COMMITTER_DATE": "2020-01-01T00:00:00Z", "GIT_AUTHOR_DATE": "2020-01-01T00:00:00Z"})
+        git(self.lane, "push", "-q", "origin", "lane/x")
+        self.assertEqual(self.count(launch - timedelta(seconds=5)), 1)
+
+    def test_push_before_launch_is_not_progress(self):
+        (self.lane / "f").write_text("wip\n")
+        git(self.lane, "commit", "-aq", "-m", "wip")
+        git(self.lane, "push", "-q", "origin", "lane/x")
+        self.assertEqual(self.count(datetime.now(timezone.utc) + timedelta(minutes=10)), 0)
+
+    def test_another_writers_push_does_not_hide_a_stalled_lane(self):
+        (self.lane / "f").write_text("wip\n")
+        git(self.lane, "commit", "-aq", "-m", "wip")
+        git(self.lane, "push", "-q", "origin", "lane/x")
+        launch = datetime.now(timezone.utc) + timedelta(minutes=1)  # lane's own push predates launch
+        git(self.other, "fetch", "-q", "origin")
+        git(self.other, "checkout", "-q", "-b", "lane/x", "origin/lane/x")
+        (self.other / "g").write_text("other\n")
+        git(self.other, "add", "g")
+        git(self.other, "commit", "-q", "-m", "other writer")
+        git(self.other, "push", "-q", "origin", "lane/x")
+        self.assertEqual(self.count(launch), 0)
+
+    def test_pushed_branch_without_readable_lane_history_is_unverified_not_zero(self):
+        git(self.other, "checkout", "-q", "-b", "lane/x")
+        (self.other / "g").write_text("other\n")
+        git(self.other, "add", "g")
+        git(self.other, "commit", "-q", "-m", "other writer")
+        git(self.other, "push", "-q", "origin", "lane/x")  # branch exists on origin; lane clone has no tracking ref
+        self.assertIsNone(self.count(NOW))
+
+    def test_no_worktree_or_main_branch_is_unverified(self):
+        mod = _composer()
+        self.assertIsNone(mod.pushed_commits_since({"pr_ref": "15444"}, NOW))
+        self.assertIsNone(mod.pushed_commits_since({}, NOW))
+        git(self.lane, "checkout", "-q", "main")
+        self.assertIsNone(self.count(NOW))
+
+    def test_probe_failure_is_none(self):
+        mod = _composer()
+        self.assertIsNone(mod.pushed_commits_since({"cwd": "/w"}, NOW, text=lambda cmd, timeout=20: None))
 
 
 class RenderWiring(unittest.TestCase):
