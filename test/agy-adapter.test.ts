@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 
 import {
@@ -6,24 +7,29 @@ import {
   findAgyAcceptedPrompt, hookAcceptsPrompt, agyProfileFromEnv, CTO_PENDING_ACK_MS, CTO_MAX_OPEN_TURN_MS,
 } from "../src/agyAdapter.js";
 
-// Fake agy screens (calibrate against a real capture at cutover).
-const IDLE = ["", "  Review done. Anything else?", "╭──────────────────────────────╮", "│ >                            │", "╰──────────────────────────────╯", "  ? for help"].join("\n");
-const TYPED = ["  prior output", "╭──────────────────────────────╮", "│ > hello cto                  │", "│   second line                │", "╰──────────────────────────────╯"].join("\n");
-const BUSY = ["  reading files", "  ⠋ Thinking… (42s · esc to interrupt)", "╭──────╮", "│ >    │", "╰──────╯"].join("\n");
+// Real agy 1.5.21 captures (test/fixtures/agy/*), trimmed of trailing space.
+const fx = (name: string) => readFileSync(new URL(`./fixtures/agy/${name}`, import.meta.url), "utf8");
+const IDLE = fx("idle.txt");
+const TYPED = fx("typed.txt");
+const PASTED = fx("pasted-multiline.txt");
+const TRUST = fx("trust-dialog.txt");
+const BUSY = ["  reading files", "  ⠋ Thinking… (42s · esc to interrupt)", "────────────────────────────────────────", "> ", "────────────────────────────────────────"].join("\n");
 const SHELL = "rajiv@mac ~ % ";
 
-test("agyComposer: empty, typed multi-line, unknown (fail closed)", () => {
+test("agyComposer on real frames: placeholder is empty, typed, multi-line paste, trust dialog fails closed", () => {
   assert.deepEqual(agyComposer(IDLE), { kind: "empty", text: "" });
-  assert.deepEqual(agyComposer(TYPED), { kind: "text", text: "hello cto\nsecond line" });
-  const shell = agyComposer(SHELL);
-  assert.equal(shell.kind, "unknown");
-  assert.equal(agyComposer("no prompt here\njust output").kind, "unknown");
+  assert.deepEqual(agyComposer(TYPED), { kind: "text", text: "hello cto" });
+  assert.deepEqual(agyComposer(PASTED), { kind: "text", text: "line one\nline two\nline three" });
+  // The trust dialog has a `> Yes` line but no input box: must be unknown, never empty/text.
+  assert.equal(agyComposer(TRUST).kind, "unknown");
+  assert.equal(agyComposer(SHELL).kind, "unknown");
+  assert.equal(agyComposer("only output\nno box").kind, "unknown");
 });
 
 test("agyComposerHolds requires the whole payload and refuses paste placeholders", () => {
-  assert.equal(agyComposerHolds(agyComposer(TYPED), "hello cto second line"), true);
+  assert.equal(agyComposerHolds(agyComposer(PASTED), "line one line two line three"), true);
   assert.equal(agyComposerHolds(agyComposer(TYPED), "hello cto and more"), false);
-  assert.equal(agyComposerHolds({ kind: "text", text: "[Pasted text +4 lines]" }, "x"), false);
+  assert.equal(agyComposerHolds({ kind: "text", text: "line one\n[Pasted text #1 +40 lines]" }, "x"), false);
   assert.equal(agyComposerHolds({ kind: "unknown", reason: "x" }, "x"), false);
 });
 
@@ -33,10 +39,10 @@ test("agyIsBusy detects running turn, not idle", () => {
 });
 
 test("agyProfileFromEnv: bad override keeps defaults", () => {
-  const p = agyProfileFromEnv({ MOP_AGY_PROMPT_MARKERS: "([" });
-  assert.ok(p.promptMarkers.test("> x"));
-  const q = agyProfileFromEnv({ MOP_AGY_PROMPT_MARKERS: "^\\$ ", MOP_AGY_BUSY_PATTERNS: "BUSY;;WORKING" });
-  assert.ok(q.promptMarkers.test("$ x"));
+  const p = agyProfileFromEnv({ MOP_AGY_PROMPT_MARKER: "([" });
+  assert.ok(p.promptMarker.test("> x"));
+  const q = agyProfileFromEnv({ MOP_AGY_PROMPT_MARKER: "^[$] ", MOP_AGY_BUSY_PATTERNS: "BUSY;;WORKING" });
+  assert.ok(q.promptMarker.test("$ x"));
   assert.equal(agyIsBusy("... WORKING ...", q), true);
 });
 

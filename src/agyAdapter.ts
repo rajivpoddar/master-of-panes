@@ -14,14 +14,18 @@ import { completeLines, normalizePrompt, promptMatchesSent } from "./pmAcceptanc
 import type { TranscriptRecord } from "./pmAcceptance.js";
 
 export type AgyProfile = {
-  /** Prompt glyphs that start the input line (`>` `❯` `›` `┃` ...). */
-  promptMarkers: RegExp;
+  /** The glyph that starts the first input line inside the input box (`> `). */
+  promptMarker: RegExp;
+  /** Placeholder hints agy renders in an EMPTY input box (must not be mistaken for typed text). */
+  placeholders: RegExp[];
   /** Visible while a turn is running. */
   busyIndicators: RegExp[];
 };
 
+/** Calibrated against real agy 1.5.21 captures (test/fixtures/agy/*). */
 export const DEFAULT_AGY_PROFILE: AgyProfile = {
-  promptMarkers: /^[│┃|]?\s*[>❯›»]\s?/,
+  promptMarker: /^>\s?/,
+  placeholders: [/\(shift\+tab to cycle\)\s*$/i, /^Auto mode:/i, /^Plan mode:/i],
   busyIndicators: [
     /esc(?:ape)? to (?:interrupt|cancel|stop)/i,
     /\b(?:thinking|working|generating|running)\b.{0,40}(?:…|\.\.\.|\(\d+s)/i,
@@ -29,22 +33,26 @@ export const DEFAULT_AGY_PROFILE: AgyProfile = {
   ],
 };
 
-/** Parse env overrides (`MOP_AGY_PROMPT_MARKERS`, `MOP_AGY_BUSY_PATTERNS` as `;;`-separated regex sources). */
+/** Parse env overrides (`MOP_AGY_PROMPT_MARKER`, `MOP_AGY_PLACEHOLDERS`, `MOP_AGY_BUSY_PATTERNS`; lists are `;;`-separated regex sources). */
 export function agyProfileFromEnv(env: NodeJS.ProcessEnv = process.env): AgyProfile {
-  const profile: AgyProfile = { ...DEFAULT_AGY_PROFILE, busyIndicators: [...DEFAULT_AGY_PROFILE.busyIndicators] };
+  const profile: AgyProfile = {
+    promptMarker: DEFAULT_AGY_PROFILE.promptMarker,
+    placeholders: [...DEFAULT_AGY_PROFILE.placeholders],
+    busyIndicators: [...DEFAULT_AGY_PROFILE.busyIndicators],
+  };
+  const list = (raw: string) => raw.split(";;").filter(Boolean).map((source) => new RegExp(source, "i"));
   try {
-    if (env.MOP_AGY_PROMPT_MARKERS) profile.promptMarkers = new RegExp(env.MOP_AGY_PROMPT_MARKERS);
-    if (env.MOP_AGY_BUSY_PATTERNS) {
-      profile.busyIndicators = env.MOP_AGY_BUSY_PATTERNS.split(";;").filter(Boolean).map((source) => new RegExp(source, "i"));
-    }
+    if (env.MOP_AGY_PROMPT_MARKER) profile.promptMarker = new RegExp(env.MOP_AGY_PROMPT_MARKER);
+    if (env.MOP_AGY_PLACEHOLDERS) profile.placeholders = list(env.MOP_AGY_PLACEHOLDERS);
+    if (env.MOP_AGY_BUSY_PATTERNS) profile.busyIndicators = list(env.MOP_AGY_BUSY_PATTERNS);
   } catch {
     // A bad override keeps the defaults rather than breaking the supervisor.
   }
   return profile;
 }
 
-const RULE_LINE = /^[\s─━═╭╮╰╯┌┐└┘│┃|-]{3,}$/;
-const BOX_EDGE = /^[\s│┃|]*[╭┌╰└]?[─━═]{3,}[╮┐╯┘]?[\s│┃|]*$/;
+/** A horizontal rule: agy draws its input box between two of them. */
+const RULE = /^\s*[─━═]{20,}\s*$/;
 
 export type AgyComposer =
   | { kind: "empty"; text: "" }
@@ -52,29 +60,25 @@ export type AgyComposer =
   | { kind: "unknown"; reason: string };
 
 /**
- * The text currently in agy's input box. Looks at the last prompt-marker line in the bottom of the
- * capture, plus continuation lines until a box edge/rule. Returns `unknown` when no prompt marker
- * is found (agy not at its prompt, different layout, or still booting).
+ * The text in agy's input box: the lines between the LAST TWO horizontal rules of the capture
+ * (the footer status line sits below the second). No box (trust dialog, boot, a shell) is
+ * `unknown`, never `empty`, so MoP never pastes into a screen it cannot read. An empty box shows a
+ * placeholder hint, which counts as empty. Continuation lines of a multi-line paste are indented
+ * to the marker width.
  */
 export function agyComposer(pane: string, profile: AgyProfile = DEFAULT_AGY_PROFILE): AgyComposer {
   const lines = pane.replace(/\r/g, "").split("\n");
-  while (lines.length > 0 && lines[lines.length - 1].trim() === "") lines.pop();
-  const tail = lines.slice(-14);
-  let idx = -1;
-  for (let i = tail.length - 1; i >= 0; i--) {
-    if (profile.promptMarkers.test(tail[i]) && !RULE_LINE.test(tail[i])) { idx = i; break; }
-  }
-  if (idx < 0) return { kind: "unknown", reason: "no_prompt_marker" };
-  const collected: string[] = [tail[idx].replace(profile.promptMarkers, "")];
-  for (let i = idx + 1; i < tail.length; i++) {
-    if (BOX_EDGE.test(tail[i]) || RULE_LINE.test(tail[i])) break;
-    collected.push(tail[i]);
-  }
-  const text = collected.map((l, i) => {
-    const right = l.replace(/[\s│┃|]+$/, "");
-    // Continuation lines sit under the marker: drop the left border and the marker-width indent.
-    return i === 0 ? right : right.replace(/^[│┃|]?\s*/, "");
-  }).join("\n").trim();
+  const rules: number[] = [];
+  lines.forEach((line, i) => { if (RULE.test(line)) rules.push(i); });
+  if (rules.length < 2) return { kind: "unknown", reason: "no_input_box" };
+  const body = lines.slice(rules[rules.length - 2] + 1, rules[rules.length - 1]).map((l) => l.replace(/\s+$/, ""));
+  if (body.length === 0) return { kind: "unknown", reason: "empty_box_body" };
+  if (!profile.promptMarker.test(body[0])) return { kind: "unknown", reason: "no_prompt_marker" };
+  const first = body[0].replace(profile.promptMarker, "");
+  if (body.length === 1 && (first === "" || profile.placeholders.some((re) => re.test(first)))) return { kind: "empty", text: "" };
+  const marker = body[0].length - first.length;
+  const rest = body.slice(1).map((l) => (l.startsWith(" ".repeat(marker)) ? l.slice(marker) : l.trimStart()));
+  const text = [first, ...rest].join("\n").trim();
   return text ? { kind: "text", text } : { kind: "empty", text: "" };
 }
 

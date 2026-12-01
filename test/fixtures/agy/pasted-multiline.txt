@@ -1,0 +1,9 @@
+ ┃ Our best balance of intelligence, cost, and latency. Get building today with Neon.
+ ┃ esc to dismiss
+────────────────────────────────────────
+> line one
+  line two
+  line three
+────────────────────────────────────────
+   auto · Gemini 4 Neon · high
+
