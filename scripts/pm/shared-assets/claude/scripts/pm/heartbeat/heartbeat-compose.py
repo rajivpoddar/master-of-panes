@@ -2610,13 +2610,49 @@ def _zp_text(cmd: list[str], timeout: int = 20) -> str | None:
     return proc.stdout if proc.returncode == 0 else None
 
 
+def _zp_is_linked_worktree(cwd: str, text=_zp_text) -> bool | None:
+    """True for a linked worktree (V2 launches lanes from one bare mirror), where refs/remotes/origin/* and its reflog are
+    SHARED by every lane and carry no lane identity. None when git cannot say."""
+    out = text(["git", "-C", cwd, "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"])
+    parts = (out or "").split("\n")
+    if out is None or len(parts) < 2 or not parts[0].strip() or not parts[1].strip():
+        return None
+    return os.path.realpath(parts[0].strip()) != os.path.realpath(parts[1].strip())
+
+
+def _zp_linked_worktree_pushes(cwd: str, started: datetime, remote_ls: str, text=_zp_text) -> int | None:
+    """Lane-owned evidence only (CTO REVISE ts 1796150928.932169): the lane worktree's OWN HEAD (its HEAD reflog is
+    per-worktree) vs its launch HEAD, matched against the remote branch tip. The shared origin/<branch> reflog is never used.
+    Remote tip == lane HEAD != launch HEAD -> the lane's own commits are on the remote (1). Remote tip == launch HEAD ->
+    nobody pushed since launch, so zero (0). Any other remote tip is a push the lane cannot be tied to -> None (VERIFY)."""
+    head = (text(["git", "-C", cwd, "rev-parse", "HEAD"]) or "").strip()
+    log = text(["git", "-C", cwd, "reflog", "show", "--date=unix", "--format=%H|%gd", "HEAD"])
+    remote_sha = remote_ls.split()[0] if remote_ls.split() else ""
+    if not head or not remote_sha or not log or not log.strip():
+        return None
+    entries = []
+    for line in log.splitlines():
+        m = re.match(r"([0-9a-f]{40})\|HEAD@\{(\d+)\}$", line.strip())
+        if not m:
+            return None
+        entries.append((m.group(1), int(m.group(2))))
+    launch_head = next((sha for sha, ts in entries if ts <= int(started.timestamp())), entries[-1][0])
+    if remote_sha == launch_head:
+        return 0
+    if remote_sha == head and head != launch_head:
+        return 1
+    return None
+
+
 def pushed_commits_since(row: dict, started: datetime, text=_zp_text) -> int | None:
     """Pushes the LANE ITSELF made to its own branch at/after launch, by push time (CTO REVISE ts 1796150537.417349).
 
     Source: the lane worktree's remote-tracking reflog (refs/remotes/origin/<branch>, "update by push" entries carry the
     push time and are written only by pushes from that clone, so another writer's commit or a WIP commit authored before
     launch but pushed after it is judged correctly). Branch never pushed (ls-remote empty) -> 0. Anything unreadable, or
-    no lane worktree, or no tracking reflog -> None (UNVERIFIED, never 0). Not PR-wide committer dates."""
+    no lane worktree, or no tracking reflog -> None (UNVERIFIED, never 0). Not PR-wide committer dates.
+    LINKED worktrees (shared bare mirror) share that reflog across lanes, so it is NOT used there: see
+    _zp_linked_worktree_pushes (lane-owned worktree HEAD vs launch HEAD vs remote tip)."""
     cwd = row.get("cwd")
     if not cwd:
         return None
@@ -2628,6 +2664,11 @@ def pushed_commits_since(row: dict, started: datetime, text=_zp_text) -> int | N
         return None
     if not remote.strip():
         return 0  # branch never pushed: nothing pushed since launch
+    linked = _zp_is_linked_worktree(cwd, text)
+    if linked is None:
+        return None
+    if linked:
+        return _zp_linked_worktree_pushes(cwd, started, remote, text)
     log = text(["git", "-C", cwd, "reflog", "show", "--date=unix", "--format=%gd|%gs", f"refs/remotes/origin/{branch}"])
     if log is None or not log.strip():
         return None  # pushed by someone, but this lane's own push history is not readable

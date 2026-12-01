@@ -208,6 +208,85 @@ class CommitCounterRealGit(unittest.TestCase):
         self.assertIsNone(mod.pushed_commits_since({"cwd": "/w"}, NOW, text=lambda cmd, timeout=20: None))
 
 
+class LinkedWorktreeSharedMirror(unittest.TestCase):
+    """V2 shape: ONE mirror clone, lanes are linked worktrees. The shared origin/<branch> reflog has no lane identity
+    (CTO REVISE ts 1796150928.932169), so a second worktree's push on the same branch must give VERIFY, never STALLED."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        t = Path(self.tmp.name)
+        self.origin, self.mirror = t / "origin.git", t / "mirror"
+        self.lane, self.other = t / "lane", t / "other"
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(self.origin)], check=True)
+        subprocess.run(["git", "clone", "-q", str(self.origin), str(self.mirror)], check=True, capture_output=True)
+        git(self.mirror, "checkout", "-q", "-b", "main")
+        (self.mirror / "f").write_text("base\n")
+        git(self.mirror, "add", "f")
+        git(self.mirror, "commit", "-q", "-m", "base")
+        git(self.mirror, "push", "-q", "origin", "main")
+        git(self.mirror, "push", "-q", "origin", "main:lane/x")  # branch already on origin at launch
+        git(self.mirror, "fetch", "-q", "origin")
+        git(self.mirror, "worktree", "add", "-q", "-b", "lane/x", str(self.lane), "origin/lane/x")
+        git(self.mirror, "worktree", "add", "-q", "-b", "other/y", str(self.other), "origin/main")
+        self.launch = datetime.now(timezone.utc)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def count(self):
+        return _composer().pushed_commits_since({"cwd": str(self.lane)}, self.launch - timedelta(seconds=5))
+
+    def verdict(self, state="running"):
+        mod = _composer()
+        doc = {"rows": [row("proxy-bld-x", 60, state=state)]}
+        mod.zero_progress_enrich(doc, NOW, count=lambda r, s: self.count())
+        return mod.zero_progress_actions(doc)
+
+    def test_second_worktree_push_on_same_branch_is_verify_not_hidden_stall_or_stalled(self):
+        (self.other / "g").write_text("other\n")
+        git(self.other, "add", "g")
+        git(self.other, "commit", "-q", "-m", "other writer")
+        git(self.other, "push", "-q", "origin", "other/y:lane/x")
+        # the shared tracking reflog now holds an "update by push" newer than launch, which the lane did not make
+        self.assertIn("update by push", git(self.mirror, "reflog", "show", "--format=%gs", "refs/remotes/origin/lane/x"))
+        self.assertIsNone(self.count())
+        out = self.verdict()
+        self.assertEqual(len(out), 1)
+        self.assertTrue(out[0].startswith("VERIFY_ZERO_PROGRESS"))
+        self.assertIn("progress=UNVERIFIED", out[0])
+        self.assertNotIn("STALLED_ZERO_PROGRESS", out[0])
+
+    def test_lane_with_no_new_work_and_untouched_remote_is_a_verified_zero_stall(self):
+        self.assertEqual(self.count(), 0)
+        out = self.verdict()
+        self.assertEqual(len(out), 1)
+        self.assertTrue(out[0].startswith("STALLED_ZERO_PROGRESS"))
+
+    def test_lane_committed_but_never_pushed_is_zero(self):
+        (self.lane / "f").write_text("wip\n")
+        git(self.lane, "commit", "-aq", "-m", "wip")
+        self.assertEqual(self.count(), 0)
+
+    def test_lane_own_push_is_progress(self):
+        (self.lane / "f").write_text("wip\n")
+        git(self.lane, "commit", "-aq", "-m", "wip")
+        git(self.lane, "push", "-q", "origin", "lane/x")
+        self.assertEqual(self.count(), 1)
+        self.assertEqual(self.verdict(), [])
+
+    def test_other_worktree_pushing_after_lane_push_is_unverified(self):
+        (self.lane / "f").write_text("wip\n")
+        git(self.lane, "commit", "-aq", "-m", "wip")
+        git(self.lane, "push", "-q", "origin", "lane/x")
+        git(self.other, "fetch", "-q", "origin")
+        git(self.other, "reset", "-q", "--hard", "origin/lane/x")
+        (self.other / "g").write_text("other\n")
+        git(self.other, "add", "g")
+        git(self.other, "commit", "-q", "-m", "other writer")
+        git(self.other, "push", "-q", "origin", "other/y:lane/x")
+        self.assertIsNone(self.count())
+
+
 class RenderWiring(unittest.TestCase):
     def test_actions_line_lists_stalled_lane_only_in_1h(self):
         mod = _composer()
