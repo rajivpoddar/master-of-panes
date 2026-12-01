@@ -2938,7 +2938,19 @@ async function pastePayloadWithTmuxBuffer(
 
     // PM only: submit MoP's own earlier paste whose Enter never landed BEFORE this send, so one stuck buffer
     // cannot make every later send refuse as "composer not empty" (Rajiv 2026-12-01, DM D0AMF0XE6TS 1790826771.236229).
-    if (slotNum === 0) await relay.submitOwnedUnsubmittedPMPaste(paneAddress);
+    // If that Enter still does not settle, this send WAITS: nothing is pasted, and the stale-placeholder C-u below is never
+    // reached, so MoP's own pending message and the existing composer are preserved (caller retries; PM input stays open).
+    if (slotNum === 0 && await relay.submitOwnedUnsubmittedPMPaste(paneAddress) === "unconfirmed") {
+      const reason = "an earlier MoP paste is still unsubmitted in the PM composer; nothing was pasted and the composer was left untouched. Retry once it settles";
+      db.logEvent(slotNum, "send_precheck_refused", null, null, { source: meta.source, bytes, reason: "earlier_mop_paste_unsubmitted" });
+      return {
+        chunks: 0,
+        bytes,
+        chunkSize,
+        submit: { payloadSeen: false, payloadStable: false, cleared: null, enterPresses: 0 },
+        verify: { ok: false, reason },
+      };
+    }
     const submitDwellMs = meta.requireEmptyComposerBeforePaste
       ? resolveAssignmentInjectEnterDelayMs()
       : INJECT_ENTER_DELAY_MS;
@@ -3062,7 +3074,15 @@ async function pastePayloadWithTmuxBuffer(
       prePasteComposer,
       dwellMs: submitDwellMs,
     });
-    if (slotNum === 0) await relay.notePMPasteOutcome(paneAddress, payloadText, submit.enterPresses > 0 ? lastObservedComposer : null);
+    if (slotNum === 0) {
+      // Attempt-bound custody: the REAL pre-paste capture (null when it was unreadable, never assumed empty), this
+      // attempt's own post-Enter readback, and whether the TUI accepted the send into its queue (retires the attempt).
+      await relay.notePMPasteOutcome(paneAddress, payloadText, {
+        prePaste: prePasteComposer,
+        composerAfter: submit.enterPresses > 0 ? lastObservedComposer : null,
+        queued: submit.queued === true,
+      });
+    }
     // Enter pressed but the composer still holds the paste = never submitted.
     const unsubmitted = submit.enterPresses === 0
       || (submit.cleared === false && submit.queued !== true);
