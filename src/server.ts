@@ -136,6 +136,8 @@ import { ASSIGNMENT_INLINE_TASK_MAX_BYTES, buildAssignmentTaskPacket } from "./a
 import { SendCustodyJournal } from "./sendCustody.js";
 import { registerSendCustody, currentSendGuard, type PmPin } from "./sendCustodyRoutes.js";
 import { AcceptanceLedger } from "./pmAcceptance.js";
+import { CtoTurnTracker, registerCtoRoutes, tmuxCapture, tmuxEnter, tmuxPasteBuffer } from "./ctoRoutes.js";
+import { loadCtoPaneConfig, verifyCtoPane } from "./ctoPane.js";
 
 // ─── Config ──────────────────────────────────────────────
 
@@ -3249,6 +3251,21 @@ registerSendCustody(app, {
   },
   customSlot: PM_SLOT,
   resolvePin: resolvePmPin,
+  acceptanceTimeoutMs: PM_ACCEPTANCE_TIMEOUT_MS,
+  logEvent: (slot, type, payload) => db.logEvent(slot, type, null, null, payload),
+});
+
+// CTO (agy) pane: separate pseudo-slot, routes and custody scope. Additive only (rule 50): nothing
+// above or below changes the PM send path, the PM hook chain or any /slots/:n route.
+export const ctoTurnTracker = new CtoTurnTracker();
+registerCtoRoutes(app, {
+  journal: sendCustody,
+  tracker: ctoTurnTracker,
+  config: () => loadCtoPaneConfig(),
+  verify: () => verifyCtoPane(loadCtoPaneConfig()),
+  capture: tmuxCapture,
+  paste: tmuxPasteBuffer,
+  submit: tmuxEnter,
   acceptanceTimeoutMs: PM_ACCEPTANCE_TIMEOUT_MS,
   logEvent: (slot, type, payload) => db.logEvent(slot, type, null, null, payload),
 });

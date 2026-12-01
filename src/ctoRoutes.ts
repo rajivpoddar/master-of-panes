@@ -49,6 +49,8 @@ export class CtoTurnTracker {
   conversationId: string | null = null;
   transcriptPath: string | null = null;
   lastStop: { atMs: number; fullyIdle: boolean; reason: string } | null = null;
+  /** When a delivery first failed to land (busy / unconfirmed) and has not been satisfied since. */
+  private pendingSinceMs: number | null = null;
 
   constructor(private readonly now: () => number = Date.now) {}
 
@@ -79,7 +81,10 @@ export class CtoTurnTracker {
   openAgeMs(): number | null { return this.openSinceMs === null ? null : this.now() - this.openSinceMs; }
   lastHookAgeMs(): number | null { return this.lastHookMs === null ? null : this.now() - this.lastHookMs; }
   /** The pane was (re)started: any open turn belongs to the dead process. */
-  reset(): void { this.prompts = []; this.openSinceMs = null; this.lastStop = null; }
+  reset(): void { this.prompts = []; this.openSinceMs = null; this.lastStop = null; this.pendingSinceMs = null; }
+  markPending(): void { if (this.pendingSinceMs === null) this.pendingSinceMs = this.now(); }
+  clearPending(): void { this.pendingSinceMs = null; }
+  pendingAgeMs(): number | null { return this.pendingSinceMs === null ? null : this.now() - this.pendingSinceMs; }
 }
 
 /** A hook that opened a turn but whose Stop never came cannot hold the CTO "busy" forever. */
@@ -217,7 +222,7 @@ export function registerCtoRoutes(app: Hono, deps: CtoRouteDeps): void {
           screen = await deps.capture(paneId).catch(() => "");
           composer = agyComposer(screen, profile);
         }
-        if (ctoIsBusy(screen, deps.tracker.openAgeMs(), profile)) return refusal("cto_busy", 503);
+        if (ctoIsBusy(screen, deps.tracker.openAgeMs(), profile)) { deps.tracker.markPending(); return refusal("cto_busy", 503); }
         if (composer.kind === "text") return refusal("cto_composer_not_empty", 409);
         if (composer.kind === "unknown") return refusal("cto_composer_unreadable", 409, composer.reason);
         if (!(await recipientIntact())) return refusal("recipient_changed", 409);
@@ -246,9 +251,11 @@ export function registerCtoRoutes(app: Hono, deps: CtoRouteDeps): void {
           sleep,
         });
         if (proof.accepted) {
+          deps.tracker.clearPending();
           deps.logEvent(CTO_SLOT_ID, "cto_send_accepted", { key, via: proof.via ?? null });
           return { status: 200, body: { success: true, accepted: true, acceptance: proof.reason, idempotency_key: key } };
         }
+        deps.tracker.markPending();
         return { status: 502, body: { success: false, reason: proof.reason, idempotency_key: key } };
       }),
     );
