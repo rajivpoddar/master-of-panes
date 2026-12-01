@@ -1098,7 +1098,7 @@
       "dependency_status": "closed",
       "mode": 493,
       "ownership_class": "shared-claude-hourly-heartbeat",
-      "sha256": "857a2795a43aabfcb79d7c9bc59654148f196343242879cc33fabeff4a17c9e0",
+      "sha256": "f7ad497efa9353d23693c7202025ce6636874e94eae2197618b0e71e25654035",
       "source_path": "claude/scripts/pm/heartbeat/pr-status-report.py"
     },
     {
@@ -1224,7 +1224,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-proxy-launcher",
-      "sha256": "b6251399cffb518eb0c12732948649048fe212787c3ac37e3aa461009ef9c7e8",
+      "sha256": "3ee4851e00d921b2e137618fb62e69d25986986b5aaad78362fc2f74351ec0fd",
       "source_path": "claude/scripts/proxy-review-cap.py"
     },
     {
