@@ -1,6 +1,7 @@
 """Focused, offline contract tests for the V2 candidate; no provider calls."""
 import http.server
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -143,6 +144,35 @@ def test_local_first_for_small_rework_but_not_unspecified_or_discovery():
     assert pick('hd-investigator', env={'PROXY_AGENT_INKLING_TYPE_OK': 'rajiv:1234.5678'}).model == INK
 
 
+@pytest.mark.parametrize('role, brief', [
+    ('hd-builder', 'MODE: REWORK\nSPECIALIST: sync-manager-specialist'),
+    ('hd-builder', 'WORK_SHAPE: test-only'),
+    ('hd-proof-qa', ''), ('ci-repair-agent', ''), ('e2e-failure-investigator', ''),
+    ('ci-status-investigator', ''), ('qa-tester', ''), ('remote-qa-runner', ''), ('remote-test-runner', ''),
+])
+def test_eligible_rework_ci_and_qa_route_to_inkling_first(role, brief):
+    meter = Meter(codex=(True, 'ok'), grok=(True, 'ok'), claude=(True, 'ok'), opencode=(True, 'ok'))
+    assert pick(role, brief=brief, meter=meter).model == INK
+
+
+@pytest.mark.parametrize('brief', [
+    'MODE: IMPLEMENT\nSPECIALIST: sync-manager-specialist',
+    'MODE: IMPLEMENT\nSPECIALIST: security-reviewer',
+    'MODE: REWORK\nPRIORITY: P0\nWORKSTREAM: save-lockout',
+])
+def test_protected_builder_routes_to_codex_then_claude(brief):
+    assert pick('hd-builder', brief=brief, meter=Meter(codex=(True, 'ok'), opencode=(True, 'ok'),
+                                                      claude=(True, 'ok'))).model == TERRA
+    assert pick('hd-builder', brief=brief, meter=Meter(opencode=(True, 'ok'), claude=(True, 'ok'))).model == SONNET
+
+
+@pytest.mark.parametrize('spark, live, reason', [(True, 10, 'spark_full'), (False, 0, 'spark_unavailable')])
+def test_ci_repair_falls_through_to_existing_tier_order(spark, live, reason):
+    d = pick('ci-repair-agent', spark=spark, live={'spark': live},
+             meter=Meter(opencode=(True, 'ok'), codex=(True, 'ok')))
+    assert (d.model, d.reasons) == (OC[0], ((INK, reason),))
+
+
 def test_mid_walk_order_from_eligible_local_through_paid_spillover():
     models = {
         'opencode': OC[0], 'claude': SONNET, 'ultra': ULTRA[1],
@@ -259,6 +289,48 @@ def test_stale_spark_cache_falls_back_to_a_direct_dashboard_read(tmp_path, monke
     assert launcher.spark_throughput(env, now=1000)({}) == (True, 'spark_throughput_ok')
     monkeypatch.setattr(launcher, 'spark_dashboard', lambda *_a, **_k: {})
     assert launcher.spark_throughput(env, now=1000)({}) == (False, 'spark_throughput_unavailable')
+
+
+@pytest.mark.parametrize('overrides, live, reason', [
+    ({}, 0, 'spark_idle'),
+    ({}, 1, 'spark_warming'),
+    ({'warming_up': True}, 0, 'spark_warming'),
+    ({'active_requests': None}, 0, 'spark_throughput_unavailable'),
+    ({'queued_requests': 3}, 0, 'spark_queue_backlog'),
+    ({'active_requests': 2, 'per_request_tps': 4.2}, 0, 'spark_throughput_low_or_unavailable'),
+])
+def test_pinned_inkling_reads_delayed_dashboard_frame(tmp_path, monkeypatch, overrides, live, reason):
+    cache = tmp_path / 'spark.json'
+    cache.write_text(json.dumps(dict(observed_at=969, active_requests=4, queued_requests=0, per_request_tps=9)))
+    metrics = dict(tokens_per_sec=0, per_request_tps=None, active_requests=0, queued_requests=0, warming_up=False)
+    payload = json.dumps({'timestamp_ms': 1000000, 'engines': [
+        {'status': {'type': 'Running'}, 'metrics': {**metrics, **overrides}},
+    ]}).encode()
+    handshake = b'HTTP/1.1 101 Switching Protocols\r\n\r\n'
+    wire = io.BytesIO(handshake + b'\x81\x7e' + len(payload).to_bytes(2, 'big') + payload)
+
+    class DashboardSocket:
+        def sendall(self, request):
+            assert request.startswith(b'GET /ws HTTP/1.1\r\n')
+
+        def settimeout(self, timeout):
+            self.timeout = timeout
+
+        def recv(self, size):
+            # The handshake is immediate; the first metrics frame arrives on the next tick.
+            if wire.tell() == len(handshake) and self.timeout < 4:
+                raise TimeoutError
+            return wire.read(size)
+
+    from contextlib import nullcontext
+    monkeypatch.setattr(launcher.socket, 'create_connection', lambda *_a, **_kw: nullcontext(DashboardSocket()))
+    env = {'PROXY_SPARK_THROUGHPUT_CACHE': str(cache), 'PROXY_SPARK_DASHBOARD_WS': launcher.SPARK_DASHBOARD_WS}
+    throughput = launcher.spark_throughput(env, now=1000)
+    d = pick('hd-builder', INK, 'MODE: REWORK', live={'spark': live}, throughput=throughput)
+    if reason == 'spark_idle':
+        assert (d.model, d.reasons, throughput(0)) == (INK, (), (True, 'spark_idle'))
+    else:
+        assert (d.model, d.reasons) == (None, ((INK, reason),))
 
 
 def test_opus_lockout_scope_accepts_both_header_spellings():

@@ -51,14 +51,15 @@ PM_TYPES = LOW_TYPES | frozenset({'growth', 'pm-ops-tooling', 'customer-artifact
     'mop-main-repair', 'autoscaler-main-repair', 'explee-outreach', 'superproofer', 'spark-lab', 'main-red-skip',
     'issue-contract-auditor', 'lifecycle-email-agent', 'pm-lock-release'})
 REVIEW_TYPES = frozenset({'pm-admission-reviewer', 'hd-proof-qa'})
-INK_SHAPE_TYPES = frozenset({'hd-builder', 'hd-proof-qa', 'remote-test-runner', 'remote-qa-runner', 'qa-tester',
-                             'ci-repair-agent', 'pm-ops-tooling'})
+INK_DEFAULT_TYPES = frozenset({'hd-proof-qa', 'remote-test-runner', 'remote-qa-runner', 'qa-tester',
+                               'ci-repair-agent', 'e2e-failure-investigator', 'ci-status-investigator'})
 MODE = re.compile(r'^\s*MODE\s*[:\-]\s*([\w-]+)(?![\w-])', re.I)
 INK_SHAPES = frozenset({'small-rework', 'test-only', 'spec-only', 'run-commands'})
-INK_DEFAULT_TYPES = frozenset({'hd-builder', 'hd-proof-qa'})
 # V1 spelled the lockout header WORKSTREAM:, V2's first draft WORK_FLAVOR:; accept both.
 LOCKOUT = re.compile(r'^(?:WORKSTREAM|WORK_FLAVOR):\s*(?:(?:save|sync)-)?lockout\s*$|^(?:WORKSTREAM|WORK_FLAVOR):\s*m88\b',
                      re.I | re.M)
+PROTECTED_SPECIALIST = re.compile(r'^SPECIALIST:[ \t]*(?:sync-manager|security)(?:-specialist|-reviewer)?\s*$', re.I | re.M)
+REWORK_PR = re.compile(r'^PR:[ \t]*#?\d+\b', re.I | re.M)
 P0 = re.compile(r'^PRIORITY:\s*P0\b', re.I)
 DATED_OVERRIDE = re.compile(r'rajiv:[0-9]+\.[0-9]+')
 DESTRUCTIVE = re.compile(r'^\s*MODE:\s*(?:cleanup|deletion|prune|retention)\b|'
@@ -123,6 +124,15 @@ class Request:
         return bool(P0.match(first_line(self.brief)) or re.fullmatch(r'P0:[0-9]+', self.env.get('PROXY_AGENT_CAP_OVERRIDE', '')))
 
     @property
+    def protected_builder(self):
+        if self.role != 'hd-builder':
+            return False
+        if LOCKOUT.search(self.brief):
+            return True
+        rework = self.mode == 'rework' or (not self.mode and REWORK_PR.search(self.brief))
+        return not rework and bool(PROTECTED_SPECIALIST.search(self.brief))
+
+    @property
     def pm_role(self):
         return (self.role in PM_TYPES or self.env.get('PROXY_AGENT_PM_ROLE') == '1' or
                 (self.role == 'claude' and self.mode == 'heartbeat'))
@@ -137,23 +147,20 @@ class Request:
     def inkling(self):
         """Inkling is free local GPU: saturate it first (Rajiv ts 1796128988.026949).
 
-        hd-builder / hd-proof-qa are eligible by default. Excluded: P0, work a
-        brief declares as judgment (an explicit WORK_SHAPE outside INK_SHAPES)
-        and the M88 / save-sync lockout lane. Other roles still need a
-        declared small WORK_SHAPE.
+        Builder rework and CI/test/QA roles use Spark before cloud pools
+        (Rajiv ts 1796141815.294609). Keep explicit judgment and lockout off Spark.
         """
         if DATED_OVERRIDE.fullmatch(self.env.get('PROXY_AGENT_INKLING_TYPE_OK', '')):
             return True
-        if self.p0:
+        if self.p0 or self.protected_builder:
             return False
         if self.low:
             return True
-        if self.role not in INK_SHAPE_TYPES:
-            return False
-        shape = re.search(r'^WORK_SHAPE:\s*([a-z-]+)\s*$', self.brief, re.M)
-        if self.role in INK_DEFAULT_TYPES:
-            return not (shape and shape[1] not in INK_SHAPES) and not LOCKOUT.search(self.brief)
-        return bool(shape and shape[1] in INK_SHAPES)
+        shape = re.search(r'^WORK_SHAPE:[ \t]*([a-z-]+)\s*$', self.brief, re.I | re.M)
+        small = bool(shape and shape[1].lower() in INK_SHAPES)
+        if self.role in INK_DEFAULT_TYPES or self.role == 'hd-builder':
+            return (shape is None or small) and not LOCKOUT.search(self.brief)
+        return self.role == 'pm-ops-tooling' and small
 
 
 def policy_reason(req, model, no_codex=False):
@@ -188,6 +195,8 @@ def candidates(req):
     if req.model != 'auto':
         return (resolve_pin(req.model),)
     models = TIERS[req.tier]
+    if req.protected_builder:
+        return tuple(m for pool in ('codex', 'claude', 'ultra') for m in models if pool_of(m) == pool)
     if req.role in {'hd-builder', 'hd-proof-qa'} and req.env.get('PROXY_AGENT_PI_DEFAULT', '0') != '0':
         models = tuple('pi/' + INK if m == INK else m for m in models)
     return models

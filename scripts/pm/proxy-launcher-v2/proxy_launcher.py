@@ -142,12 +142,12 @@ def spark_health(env):
 SPARK_DASHBOARD_WS = 'ws://192.168.68.114:3000/ws'
 
 
-def spark_dashboard(env, now, *, timeout=1.0):
+def spark_dashboard(env, now, *, timeout=7.0):
     """One dashboard frame, normalized like the cache; {} on any failure.
 
-    Reading Spark directly means a stale cache file (the 5-minute burn refresh
-    never produced one) cannot fail Spark closed. Total budget is `timeout`
-    seconds; set PROXY_SPARK_DASHBOARD_WS to an empty string to disable.
+    The dashboard publishes on a polling interval (a live first frame took
+    four seconds), so the read must allow a full tick plus connection overhead.
+    Set PROXY_SPARK_DASHBOARD_WS to an empty string to disable the fallback.
     """
     url = env.get('PROXY_SPARK_DASHBOARD_WS', SPARK_DASHBOARD_WS)
     m = re.fullmatch(r'ws://([^/:]+)(?::(\d+))?(/\S*)?', url or '')
@@ -198,19 +198,28 @@ def spark_dashboard(env, now, *, timeout=1.0):
                     message += data
                     if b0 & 0x80:
                         break
-            metrics = json.loads(message)['engines'][0]['metrics']
-    except (OSError, EOFError, TimeoutError, ValueError, KeyError, IndexError, TypeError):
+            engine = json.loads(message)['engines'][0]
+            metrics = engine['metrics']
+            if engine['status']['type'] != 'Running' or type(metrics['warming_up']) is not bool:
+                return {}
+    except (OSError, EOFError, ValueError, KeyError, IndexError, TypeError):
         return {}
-    return {'observed_at': now, 'active_requests': metrics.get('active_requests'),
-            'queued_requests': metrics.get('queued_requests'), 'per_request_tps': metrics.get('per_request_tps')}
+    return {'observed_at': now, **{key: metrics.get(key) for key in
+            ('active_requests', 'queued_requests', 'per_request_tps', 'warming_up')}}
+
+
+def _fresh_spark_counts(sample, now):
+    observed = sample.get('observed_at')
+    return (type(observed) in (int, float) and now - 30 <= observed <= now and
+            all(type(sample.get(k)) is int and sample[k] >= 0 for k in ('active_requests', 'queued_requests')))
 
 
 def _spark_gate(env, sample, now):
-    observed, active, queued, tps = (sample.get(k) for k in
-                                    ('observed_at', 'active_requests', 'queued_requests', 'per_request_tps'))
-    if (type(observed) not in (int, float) or not now - 30 <= observed <= now or
-            type(active) is not int or active < 0 or type(queued) is not int or queued < 0):
+    if not _fresh_spark_counts(sample, now):
         return lambda _: (False, 'spark_throughput_unavailable')
+    if sample.get('warming_up') is True:
+        return lambda _: (False, 'spark_warming')
+    active, queued, tps = sample['active_requests'], sample['queued_requests'], sample.get('per_request_tps')
     if queued > 1:
         return lambda _: (False, 'spark_queue_backlog')
     if active == queued == 0:
@@ -236,9 +245,8 @@ def spark_throughput(env, *, now=None):
             t = time.time() if now is None else now
             path = Path(env.get('PROXY_SPARK_THROUGHPUT_CACHE') or HOME / '.claude/state/spark-throughput-v2.json')
             sample = read_json(path)
-            observed = sample.get('observed_at')
-            if type(observed) not in (int, float) or not t - 30 <= observed <= t:
-                sample = spark_dashboard(env, t) or sample
+            if not _fresh_spark_counts(sample, t):
+                sample = spark_dashboard(env, t)
             gate.append(_spark_gate(env, sample, t))
         return gate[0](live)
     return check
