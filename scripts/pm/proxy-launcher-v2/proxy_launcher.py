@@ -572,6 +572,98 @@ def await_worker(pane, job_dir, env):
         time.sleep(min(0.5, max(0, deadline - time.monotonic())))
 
 
+LATE_OUTCOMES = {'worker_pane_unconfirmed', 'worker_wait_deadline', 'worker_still_owns_job',
+                 'worker_runtime_unconfirmed', 'worker_handoff_unconfirmed'}
+
+
+def pane_live(pane, env):
+    """True/False from tmux's pane list; None when tmux itself could not answer."""
+    try:
+        listing = capture(['tmux', 'list-panes', '-a', '-F', '#{pane_id} #{pane_dead}'], timeout=5, env=env, check=True).stdout.splitlines()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return pane + ' 0' in listing
+
+
+def worker_alive(job_dir, pane, env):
+    """Evidence string when the handed-off worker is demonstrably running, else ''. Never touches the lane."""
+    try:
+        with lock(job_dir / 'worker.lock', nonblocking=True):
+            pass  # nobody holds it: the worker is not running (or has not started yet)
+    except BlockingIOError:
+        return 'worker_lock_held'
+    except OSError:
+        pass
+    if pane and pane_live(pane, env):
+        return f'pane={pane}'
+    jsonl = read_json(job_dir / 'job.json').get('jsonl')
+    try:
+        if jsonl and time.time() - Path(jsonl).stat().st_mtime <= number(env, 'PROXY_AGENT_ALIVE_FRESH_S', 120, lo=1, hi=3600):
+            return 'stream_growing'
+    except OSError:
+        pass
+    return ''
+
+
+def lane_running(name, env):
+    """Evidence string when a worker for this lane name is alive (tmux window, manifest pid or launcher/worker pid), else ''."""
+    root = run_root(env)
+    try:
+        windows = capture(['tmux', 'list-windows', '-a', '-F', '#{session_name}:#{window_index} #{pane_id} #{pane_dead} #{@proxy_name}|#{window_name}'],
+                          timeout=5, env=env, check=True).stdout.splitlines()
+    except (OSError, subprocess.SubprocessError):
+        windows = []
+    label = 'px-' + name.removeprefix('proxy-')
+    for line in windows:
+        head, _, tail = line.partition('|')
+        fields = head.split(' ', 3)
+        if len(fields) < 3 or fields[2] != '0':
+            continue
+        tagged = fields[3] if len(fields) > 3 else ''
+        if tagged == name or (not tagged and tail == label):
+            return f'window={fields[0]} pane={fields[1]}'
+    try:
+        token = (root / name / 'active/token').read_text().strip()
+    except OSError:
+        return ''  # no live custody for this name: nothing to protect
+    manifest = read_json(root / name / 'manifest.json')
+    pid = manifest.get('pid')
+    if manifest.get('token') == token and not manifest.get('finished_at') and pid_live(pid):
+        try:
+            if name in capture(['ps', '-p', str(pid), '-o', 'command='], timeout=5, env=env).stdout:
+                return f'pid={pid}'
+        except (OSError, subprocess.SubprocessError):
+            pass
+    admission = read_json(root / '.v2-admission' / (name + '.json'))
+    if admission.get('token') == token:
+        for key in ('worker_pid', 'launcher_pid'):
+            if pid_live(admission.get(key)):
+                return f'{key}={admission[key]}'
+    return ''
+
+
+def reconcile_reservation(reservation, token, released):
+    """Record custody for a worker we are leaving behind; ride out a busy admission lock instead of giving up on it."""
+    for attempt in range(20):
+        try:
+            with lock(reservation.parent / 'admission.lock', nonblocking=True):
+                current = read_json(reservation)
+                if current.get('token') == token:
+                    atomic(reservation, {} if released else {**current, 'worker_unconfirmed': True})
+            return True
+        except BlockingIOError:
+            time.sleep(0.25)
+        except (OSError, subprocess.SubprocessError):
+            break
+    return False
+
+
+def report_started(args, job_dir, evidence, why, **fields):
+    note(f'PROXY_AGENT_STARTED lane={args.name} (pane confirmation late: {why}) evidence={evidence} job={job_dir} custody=retained')
+    detail = ' '.join(f'{k}={v}' for k, v in fields.items())
+    print(f'PROXY_AGENT_STARTED lane={args.name} pane_confirmation=late reason={why} evidence={evidence} job={job_dir} {detail}'.strip(), flush=True)
+
+
 def start(args, req, argv, handoff):
     env = req.env
     reservation = run_root(env) / '.v2-admission' / (args.name + '.json')
@@ -627,6 +719,7 @@ def start(args, req, argv, handoff):
     label = 'px-' + args.name.removeprefix('proxy-')
     job_dir = Path(job['dir'])
     handoff.append(job_dir)  # tmux may create the pane even if its reply is lost
+    pane = ''
     try:
         pane = capture(['tmux', 'new-window', '-d', '-P', '-F', '#{pane_id}', '-t', tmux_session(env),
                         '-n', label, '-c', str(cwd), command], env=env, check=True).stdout.strip()
@@ -641,16 +734,20 @@ def start(args, req, argv, handoff):
             pass  # the label is observability only; the pane ID owns the wait
         terminal, outcome = await_worker(pane, job_dir, env)
     if not terminal:
+        evidence = worker_alive(job_dir, pane, env) if outcome in LATE_OUTCOMES else ''
         released = False
-        try:
-            if outcome == 'worker_exited_before_receipt':
-                released = state(args, 'abandon', ['--rc', '2'], check=False).returncode == 0
-            with lock(reservation.parent / 'admission.lock', nonblocking=True):
-                current = read_json(reservation)
-                if current.get('token') == args.token:
-                    atomic(reservation, {} if released else {**current, 'worker_unconfirmed': True})
-        except (OSError, subprocess.SubprocessError):
+        if not evidence:
+            try:
+                if outcome == 'worker_exited_before_receipt':
+                    released = state(args, 'abandon', ['--rc', '2'], check=False).returncode == 0
+            except (OSError, subprocess.SubprocessError):
+                note('WARN reason=worker_reconcile_incomplete')
+        if not reconcile_reservation(reservation, args.token, released):
             note('WARN reason=worker_reconcile_incomplete')
+        if evidence:
+            # A worker that is running is a started lane, not a failed launch; a false failure invites a duplicate relaunch.
+            report_started(args, job_dir, evidence, outcome, type=req.role, model=identity(model), out=out, log=job['log'])
+            return 0
         note(f'{outcome} lane={args.name} job={job_dir} custody={"released" if released else "retained"}')
         return 2
     rc = terminal['rc']
@@ -668,6 +765,9 @@ def main(argv=None):
         if args.check_segment:
             return check_segment(args.check_segment)
         if not args.dry_run:
+            running = lane_running(args.name, env)
+            if running:  # refuse before touching custody: the live lane's state must stay untouched
+                raise Refusal(75, f'ALREADY_RUNNING {running} lane={args.name}')
             state(args, 'acquire')
             owned = True
         req = hydrate(args, env)
@@ -676,7 +776,12 @@ def main(argv=None):
         rc, reason = exc.rc, exc.reason
         note(reason)
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
-        note(f'PROXY_AGENT_FAILED reason={type(exc).__name__}')
+        evidence = worker_alive(handoff[0], '', env) if handoff else ''
+        if evidence:
+            rc = 0
+            report_started(args, handoff[0], evidence, type(exc).__name__)
+        else:
+            note(f'PROXY_AGENT_FAILED reason={type(exc).__name__}')
     finally:
         if owned and not handoff:
             try:

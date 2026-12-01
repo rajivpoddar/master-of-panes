@@ -236,10 +236,10 @@ def test_opt_in_worker_lifecycle_and_scoped_exact_pin_resume(tmp_path, host):
     lane = prefix + '-live'
     proc = launch(lane, PROXY_AGENT_WORKER_WAIT_S='3')
     running = wait_running(lane)
-    err = complete(proc, 2)
-    assert 'worker_wait_deadline' in err and 'custody=retained' in err
+    err = complete(proc, 0)  # live worker, late receipt: started, never a false exit 2
+    assert 'PROXY_AGENT_STARTED' in err and 'worker_wait_deadline' in err and 'custody=retained' in err
     assert (registry(lane) / 'active/token').read_text() == running['token'] and row(lane, 'proxy_relaunch') is None
-    complete(launch(lane), 2)  # still owned: no second runtime or queue row
+    assert 'ALREADY_RUNNING' in complete(launch(lane), 75)  # still owned: refused, no second runtime or queue row
     reply(lane, 'DONE: original worker remains in custody')
     eventually(lambda: state(lane)['state'] == 'done' and not (registry(lane) / 'active').exists())
     assert [c['model'] for c in calls if c['name'] == lane] == [PIN]

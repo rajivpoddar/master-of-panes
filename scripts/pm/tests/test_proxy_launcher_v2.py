@@ -393,6 +393,8 @@ def test_return_codes_keep_offer_queue_and_refusal_distinct(tmp_path, monkeypatc
     monkeypatch.setattr(launcher, 'HOME', tmp_path)
     monkeypatch.setattr(launcher, 'host_gate', lambda _: None)
     monkeypatch.setattr(launcher, 'live_pools', lambda *_a, **_kw: {})
+    monkeypatch.delenv('PROXY_AGENT_NAME', raising=False)  # a lane's own name would trip the duplicate-name guard
+    monkeypatch.setattr(launcher, 'lane_running', lambda *_a: '')  # hermetic: never read the host's tmux
     actions = []
 
     def state(args, action, extra=(), **_kw):

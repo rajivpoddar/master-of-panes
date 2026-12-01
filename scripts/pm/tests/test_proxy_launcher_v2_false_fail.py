@@ -1,0 +1,199 @@
+"""Focused tests: a live worker is a started lane (never exit 2); a dead one still fails; a duplicate lane name is refused."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from types import SimpleNamespace
+
+import pytest
+
+PM = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PM / 'proxy-launcher-v2'))
+import proxy_launcher as launcher
+from proxy_launcher import parse
+from proxy_pools import TERRA, Request
+
+PANE = '%77'
+
+
+class Harness:
+    """Drives launcher.start() with a stubbed tmux; `panes` is what `tmux list-panes` reports (None = tmux errors)."""
+
+    def __init__(self, tmp_path, monkeypatch):
+        self.tmp, self.panes = tmp_path, []
+        self.jobdir = tmp_path / 'job'
+        self.jobdir.mkdir()
+        brief = tmp_path / 'brief.md'
+        brief.write_text('ISSUE: none\n')
+        env = {'PROXY_AGENT_RUN_STATE_DIR': str(tmp_path / 'runs'), 'PROXY_AGENT_WORKER_WAIT_S': '1'}
+        (tmp_path / 'runs/.v2-admission').mkdir(parents=True)
+        self.env = env
+        self.req = Request('claude', TERRA, 1, brief.read_text(), env)
+        self.args = parse(['claude', str(brief), '--out', str(tmp_path / 'result.md')], {'PROXY_AGENT_NAME': 'proxy-lane-a'})
+        self.states = []
+        d = SimpleNamespace(refused=False, offer=None, model=TERRA, preempt=None, reasons=[])
+        for name, value in {'host_gate': lambda _e: None, 'state': self.state, 'choose': lambda *_a, **_k: d,
+                            'cwd_for': lambda *_a: tmp_path, 'agent_doc': lambda *_a: brief, 'review': lambda *_a: '',
+                            'cleanup': lambda *_a: None, 'capture': self.capture}.items():
+            monkeypatch.setattr(launcher, name, value)
+        monkeypatch.setattr(launcher.tempfile, 'mkdtemp', lambda **_k: str(self.jobdir))
+        monkeypatch.setattr(launcher.time, 'sleep', lambda _s: None)
+
+    def state(self, args, action, *_a, **_k):
+        self.states.append(action)
+        return SimpleNamespace(returncode=0)
+
+    def capture(self, command, **_kw):
+        if command[:2] == ['tmux', 'new-window']:
+            return SimpleNamespace(stdout=PANE)
+        if command[:2] == ['tmux', 'list-panes']:
+            if self.panes is None:
+                raise subprocess.TimeoutExpired(command, 3)
+            return SimpleNamespace(stdout='\n'.join(self.panes))
+        return SimpleNamespace(stdout='')
+
+    def reservation(self):
+        return self.tmp / 'runs/.v2-admission/proxy-lane-a.json'
+
+
+def hold_worker_lock(jobdir):
+    """A separate process holding worker.lock, exactly as proxy_worker.main does for its lifetime."""
+    code = 'import fcntl,sys,time\nf=open(sys.argv[1],"a");fcntl.flock(f,fcntl.LOCK_EX);print("held",flush=True);time.sleep(60)'
+    proc = subprocess.Popen([sys.executable, '-c', code, str(jobdir / 'worker.lock')], stdout=subprocess.PIPE, text=True)
+    assert proc.stdout.readline().strip() == 'held'
+    return proc
+
+
+@pytest.fixture
+def h(tmp_path, monkeypatch):
+    return Harness(tmp_path, monkeypatch)
+
+
+@pytest.fixture
+def worker(h):
+    proc = hold_worker_lock(h.jobdir)
+    yield proc
+    proc.kill()
+    proc.wait()
+
+
+def test_alive_but_pane_unconfirmed_is_started_not_failed(h, worker, capsys):
+    h.panes = None  # tmux cannot answer (timeout) while the worker holds its lock
+    h.reservation().write_text(json.dumps({'token': h.args.token}))
+    handoff = []
+    assert launcher.start(h.args, h.req, [], handoff) == 0
+    out = capsys.readouterr()
+    assert handoff == [h.jobdir]
+    assert 'PROXY_AGENT_STARTED lane=proxy-lane-a pane_confirmation=late reason=worker_pane_unconfirmed evidence=worker_lock_held' in out.out
+    assert 'worker_pane_unconfirmed lane=' not in out.err and 'PROXY_AGENT_FAILED' not in out.err
+    assert 'abandon' not in h.states  # the live lane's custody is retained, never abandoned
+    assert json.loads(h.reservation().read_text())['worker_unconfirmed'] is True
+
+
+def test_alive_by_fresh_stream_when_lock_probe_is_blind(h, capsys):
+    h.panes = None
+    (h.tmp / 'result.jsonl').write_text('{}\n')  # stage_job records out.with_suffix('.jsonl') as the lane's stream
+    assert launcher.start(h.args, h.req, [], []) == 0
+    assert 'evidence=stream_growing' in capsys.readouterr().out
+
+
+def test_truly_dead_worker_still_exits_2(h, capsys):
+    h.panes = []  # pane gone, no lock holder, no receipt: definitive pre-receipt exit
+    rc = launcher.start(h.args, h.req, [], [])
+    out = capsys.readouterr()
+    assert rc == 2 and 'PROXY_AGENT_STARTED' not in out.out and 'worker_exited_before_receipt' in out.err
+    assert 'abandon' in h.states
+
+
+def test_unconfirmed_and_nothing_alive_still_exits_2(h, capsys):
+    h.panes = None  # tmux blind AND no lock holder AND no fresh stream
+    rc = launcher.start(h.args, h.req, [], [])
+    out = capsys.readouterr()
+    assert rc == 2 and 'PROXY_AGENT_STARTED' not in out.out
+    assert 'worker_pane_unconfirmed' in out.err and 'custody=retained' in out.err
+
+
+def test_busy_admission_lock_is_ridden_out(h, worker, monkeypatch, capsys):
+    h.panes = None
+    h.reservation().write_text(json.dumps({'token': h.args.token}))
+    real, busy = launcher.lock, []
+
+    def flaky(path, **kw):
+        if path.name == 'admission.lock' and len(busy) < 3:
+            busy.append(1)
+            raise BlockingIOError
+        return real(path, **kw)
+    monkeypatch.setattr(launcher, 'lock', flaky)
+    assert launcher.start(h.args, h.req, [], []) == 0
+    assert len(busy) == 3 and 'worker_reconcile_incomplete' not in capsys.readouterr().err
+    assert json.loads(h.reservation().read_text())['worker_unconfirmed'] is True
+
+
+def _main_with_failure_after_handoff(h, monkeypatch):
+    def start(args, req, argv, handoff):
+        handoff.append(h.jobdir)
+        raise subprocess.TimeoutExpired('tmux', 5)
+    monkeypatch.setattr(launcher, 'start', start)
+    monkeypatch.setattr(launcher, 'parse', lambda *_a: h.args)
+    monkeypatch.setattr(launcher, 'hydrate', lambda *_a: h.req)
+    monkeypatch.setattr(launcher, 'lane_running', lambda *_a: '')
+    h.args.dry_run = False
+    return launcher.main(['claude', 'x'])
+
+
+def test_exception_after_handoff_with_live_worker_is_started(h, worker, capsys, monkeypatch):
+    rc = _main_with_failure_after_handoff(h, monkeypatch)
+    out = capsys.readouterr()
+    assert rc == 0 and 'PROXY_AGENT_STARTED' in out.out and 'PROXY_AGENT_FAILED' not in out.err
+    assert 'abandon' not in h.states
+
+
+def test_exception_after_handoff_with_dead_worker_is_failed(h, capsys, monkeypatch):
+    assert _main_with_failure_after_handoff(h, monkeypatch) == 2
+    assert 'PROXY_AGENT_FAILED reason=TimeoutExpired' in capsys.readouterr().err
+
+
+def _custody(tmp_path, token='t1', **manifest):
+    base = tmp_path / 'runs/proxy-lane-a'
+    (base / 'active').mkdir(parents=True)
+    (base / 'active/token').write_text(token)
+    (base / 'manifest.json').write_text(json.dumps({'name': 'proxy-lane-a', 'token': token, **manifest}))
+
+
+def test_duplicate_name_refused_while_tmux_window_alive(h, monkeypatch, capsys):
+    monkeypatch.setattr(launcher, 'parse', lambda *_a: h.args)
+    h.args.dry_run = False
+
+    def capture(command, **_kw):
+        assert command[:2] == ['tmux', 'list-windows']
+        return SimpleNamespace(stdout='0:13 %3329 0 proxy-lane-a|px-lane-a\n0:14 %3330 1 other|px-other\n')
+    monkeypatch.setattr(launcher, 'capture', capture)
+    rc = launcher.main(['claude', 'x'])
+    assert rc == 75 and 'ALREADY_RUNNING window=0:13 pane=%3329 lane=proxy-lane-a' in capsys.readouterr().err
+    assert h.states == []  # never acquired, never abandoned: the live lane's custody is untouched
+
+
+def test_duplicate_name_refused_by_live_pid_when_tmux_is_blind(h, monkeypatch):
+    _custody(h.tmp, pid=os.getpid())
+
+    def capture(command, **_kw):
+        if command[0] == 'tmux':
+            raise subprocess.TimeoutExpired(command, 5)
+        return SimpleNamespace(stdout='claude -p --name proxy-lane-a')
+    monkeypatch.setattr(launcher, 'capture', capture)
+    assert launcher.lane_running('proxy-lane-a', h.env) == f'pid={os.getpid()}'
+
+
+def test_launcher_pid_in_reservation_counts_as_running(h, monkeypatch):
+    _custody(h.tmp, token='t9')
+    h.reservation().write_text(json.dumps({'token': 't9', 'launcher_pid': os.getpid()}))
+    monkeypatch.setattr(launcher, 'capture', lambda c, **k: SimpleNamespace(stdout=''))
+    assert launcher.lane_running('proxy-lane-a', h.env) == f'launcher_pid={os.getpid()}'
+
+
+def test_dead_or_unknown_lane_name_is_not_refused(h, monkeypatch):
+    monkeypatch.setattr(launcher, 'capture', lambda c, **k: SimpleNamespace(stdout='0:1 %1 1 proxy-lane-a|px-lane-a\n'))  # dead pane
+    assert launcher.lane_running('proxy-lane-a', h.env) == ''
+    _custody(h.tmp, pid=2 ** 22 + 12345)
+    assert launcher.lane_running('proxy-lane-a', h.env) == ''
