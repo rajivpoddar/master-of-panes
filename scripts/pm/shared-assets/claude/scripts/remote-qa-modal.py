@@ -32,10 +32,17 @@ TERMS_ENTRY = 'modal/terms/processor.py'
 # Optional per-box speaker-mapping app (#11549; endpoint from #11554): same rule, deployed only when the checkout has the
 # entry file. Next reads MODAL_SPEAKER_MAPPING_URL (not *_ENDPOINT_URL) and POSTs to it as-is, so it carries the /map route.
 SPEAKER_MAPPING_ENTRY = 'modal/speaker_mapping/processor.py'
+# Optional per-box account-archive app (#15294, PR #15483): same rule, deployed only when the checkout has the entry file.
+# Convex and app/api/account-archive read MODAL_ACCOUNT_ARCHIVE_ENDPOINT_URL (bare base; callers append /copy, /bundle, ...).
+ACCOUNT_ARCHIVE_ENTRY = 'modal/account_archive/processor.py'
 
 
 def speaker_mapping_name(box):
     return 'heydonna-speaker-mapping-qa-' + identity(box)
+
+
+def account_archive_name(box):
+    return 'heydonna-account-archive-qa-' + identity(box)
 
 
 def terms_name(box):
@@ -95,7 +102,7 @@ def chat_tools_name(box):
 def all_names(box):
     """Every app this box may own. stop() is list-driven, so an app that was never deployed is a no-op."""
     return names(box) + [chat_tools_name(box), 'heydonna-editor-chat-qa-' + identity(box), audit_name(box), terms_name(box), 'heydonna-qa-ledger-' + identity(box),
-                                                                                                 speaker_mapping_name(box)]
+                                                                                                 speaker_mapping_name(box), account_archive_name(box)]
 
 
 def onmiss_dict_name(box):
@@ -1175,9 +1182,10 @@ def reap():
         try:
             record = json.loads(p.read_text())
             box = record['box']
-            _prev = [n for n in all_names(box) if n != speaker_mapping_name(box)]  # receipts written before speaker-mapping
+            _pre_archive = all_names(box)[:-1]  # receipts written before the account-archive app (it is always last)
+            _prev = [n for n in _pre_archive if n != speaker_mapping_name(box)]  # receipts written before speaker-mapping
             _legacy = [n for n in _prev if n != terms_name(box)]  # receipts written before the terms app
-            if lease_path(box) != p or record['apps'] not in (names(box), names(box) + [chat_tools_name(box)], _legacy[:-2], _legacy[:-1], _legacy, _prev[:-2], _prev[:-1], _prev, all_names(box)):
+            if lease_path(box) != p or record['apps'] not in (names(box), names(box) + [chat_tools_name(box)], _legacy[:-2], _legacy[:-1], _legacy, _prev[:-2], _prev[:-1], _prev, _pre_archive, all_names(box)):
                 raise ValueError('Invalid QA Modal ownership receipt')
             if record['state'] == 'stopped' or record['expires_at'] > time.time():
                 continue
@@ -1502,6 +1510,8 @@ done
         text += '\ndeploy_and_log "' + TERMS_ENTRY + '"\n'
     if (root/SPEAKER_MAPPING_ENTRY).is_file() and not _top_level(SPEAKER_MAPPING_ENTRY):
         text += '\ndeploy_and_log "' + SPEAKER_MAPPING_ENTRY + '"\n'
+    if (root/ACCOUNT_ARCHIVE_ENTRY).is_file() and not _top_level(ACCOUNT_ARCHIVE_ENTRY):
+        text += '\ndeploy_and_log "' + ACCOUNT_ARCHIVE_ENTRY + '"\n'
     deploy_lines = re.findall(r'^deploy_and_log "(modal/[^"\n]+/processor.py)"$', text, re.M)
     if not deploy_lines or len(deploy_lines) != len(set(deploy_lines)):
         raise RuntimeError('QA parallel deploy anchor drifted')
@@ -1587,6 +1597,19 @@ echo "QA_MODAL_DEPLOY_SECONDS=$((SECONDS-qa_deploy_started)) parallel=true"
         if text.count(api_secret) != 1:
             raise RuntimeError('Canonical QA overlay anchor drifted; refuse partial overlay (' + SPEAKER_MAPPING_ENTRY + ')')
         text = replace(text, api_secret, '("heydonna-qa-" + suffix.removeprefix("-qa-") if suffix.startswith("-qa-") else ' + api_secret + ')')
+        changes[p] = text
+    # Account archive (#15294): one api-key selection keyed on the module-level `SUFFIX`; box-owned secret like speaker mapping.
+    # The shared heydonna-r2-credentials mount is unchanged (rule 65: one app-data R2). The image gets the suffix baked in
+    # (when its builder line is present) so a container re-import derives the same box-owned secret name.
+    p = root/ACCOUNT_ARCHIVE_ENTRY
+    if p.is_file():
+        text = p.read_text()
+        if text.count(api_secret) != 1:
+            raise RuntimeError('Canonical QA overlay anchor drifted; refuse partial overlay (' + ACCOUNT_ARCHIVE_ENTRY + ')')
+        text = replace(text, api_secret, '("heydonna-qa-" + SUFFIX.removeprefix("-qa-") if SUFFIX.startswith("-qa-") else ' + api_secret + ')')
+        bake_anchor = '.pip_install("fastapi==0.115.12", "boto3")'
+        if text.count(bake_anchor) == 1:
+            text = replace(text, bake_anchor, bake_anchor + '.env({"MODAL_ENV_SUFFIX": os.environ.get("MODAL_ENV_SUFFIX", "")})')
         changes[p] = text
     # QA-only, authenticated and unbilled probe observes the actual container env.
     # No caller/production validation or provider execution is changed.
@@ -3064,6 +3087,8 @@ def prepare(box, root, config_path, capture=False, allow_billable_tools=False, t
         updates['MODAL_TERMS_ENDPOINT_URL'] = 'https://'+terms_name(box)+'.invalid'
     if (root/SPEAKER_MAPPING_ENTRY).is_file():
         updates['MODAL_SPEAKER_MAPPING_URL'] = 'https://'+speaker_mapping_name(box)+'.invalid/map'
+    if (root/ACCOUNT_ARCHIVE_ENTRY).is_file():
+        updates['MODAL_ACCOUNT_ARCHIVE_ENDPOINT_URL'] = 'https://'+account_archive_name(box)+'.invalid'
     chat_tools = chat_tools_present(root)
     if chat_tools:
         updates['MODAL_CHAT_TOOLS_ENDPOINT_URL'] = 'https://'+chat_tools_name(box)+'.invalid'
@@ -3078,7 +3103,7 @@ def prepare(box, root, config_path, capture=False, allow_billable_tools=False, t
     config = json.loads(config_path.read_text())
     if not isinstance(config, dict) or any(k.startswith(('MODAL_', 'LLM_PROXY_')) or k in ('NEXT_PUBLIC_SITE_DOMAIN','PIPELINE_AUTH_TOKEN','STRICT_FIXTURES','LLM_PROXY_ENABLED','LLM_PROXY_FIXTURE_CAPTURE') for k in config):
         raise ValueError('Feature config cannot override QA routing, credentials or strict fixtures')
-    for k in ('NEXT_PUBLIC_SITE_DOMAIN','MODAL_AUDIO_ENDPOINT_URL','MODAL_DOCX_ENDPOINT_URL','MODAL_SPEAKER_NAMES_ENDPOINT_URL','MODAL_REVIEW_ENDPOINT_URL','MODAL_CHAT_TOOLS_ENDPOINT_URL','MODAL_EDITOR_CHAT_ENDPOINT_URL','MODAL_AUDIT_ENDPOINT_URL','MODAL_TERMS_ENDPOINT_URL','MODAL_SPEAKER_MAPPING_URL','MODAL_API_KEY','PIPELINE_AUTH_TOKEN','LLM_PROXY_ENABLED','STRICT_FIXTURES','LLM_PROXY_FIXTURE_CAPTURE'):
+    for k in ('NEXT_PUBLIC_SITE_DOMAIN','MODAL_AUDIO_ENDPOINT_URL','MODAL_DOCX_ENDPOINT_URL','MODAL_SPEAKER_NAMES_ENDPOINT_URL','MODAL_REVIEW_ENDPOINT_URL','MODAL_CHAT_TOOLS_ENDPOINT_URL','MODAL_EDITOR_CHAT_ENDPOINT_URL','MODAL_AUDIT_ENDPOINT_URL','MODAL_TERMS_ENDPOINT_URL','MODAL_SPEAKER_MAPPING_URL','MODAL_ACCOUNT_ARCHIVE_ENDPOINT_URL','MODAL_API_KEY','PIPELINE_AUTH_TOKEN','LLM_PROXY_ENABLED','STRICT_FIXTURES','LLM_PROXY_FIXTURE_CAPTURE'):
         if k in updates:
             config[k] = updates[k]
     config_path.write_text(json.dumps(config))
@@ -3123,7 +3148,7 @@ def prepare(box, root, config_path, capture=False, allow_billable_tools=False, t
         print('QA_EXTRA_MODAL_SECRET names='+','.join(extra)+' secret='+updates['MODAL_API_KEY_SECRET_NAME'])
 
 
-def deployed_urls(box, chat_tools=False, editor_chat=False, audit=False, terms=False, speaker_mapping=False):
+def deployed_urls(box, chat_tools=False, editor_chat=False, audit=False, terms=False, speaker_mapping=False, account_archive=False):
     """Metadata lookup only; never invokes a function or reconstructs its label.
 
     REVIEW publishes the full request URL (the app's route fetches the env value as-is, and the
@@ -3149,6 +3174,8 @@ def deployed_urls(box, chat_tools=False, editor_chat=False, audit=False, terms=F
         specs.append(('TERMS', terms_name(box), 'terms_app', ''))
     if speaker_mapping:
         specs.append(('SPEAKER_MAPPING', speaker_mapping_name(box), 'speaker_mapping_app', '/map'))
+    if account_archive:
+        specs.append(('ACCOUNT_ARCHIVE', account_archive_name(box), 'endpoint', ''))
     for label, app, function, route in specs:
         endpoint = modal.Function.from_name(app, function, environment_name='main')
         endpoint.hydrate()
@@ -3182,7 +3209,7 @@ def resolve(box, root, config_path, verify=False):
     try:
         urls = deployed_urls(box, chat_tools_present(root), (root/'modal/editor_chat/processor.py').is_file(),
                              (root/AUDIT_ENTRY).is_file(), (root/TERMS_ENTRY).is_file(),
-                             (root/SPEAKER_MAPPING_ENTRY).is_file())
+                             (root/SPEAKER_MAPPING_ENTRY).is_file(), (root/ACCOUNT_ARCHIVE_ENTRY).is_file())
         receipt = config_path.parent/'endpoints.json'
         if verify:
             if json.loads(receipt.read_text()) != urls:
@@ -3746,7 +3773,7 @@ def ready():
         if status not in (400, 404, 405, 422):
             raise RuntimeError('QA terms endpoint not ready; HTTP '+str(status))
         print('QA_MODAL_READINESS endpoint=terms probe=reachable http='+str(status))
-    for label in ('REVIEW','CHAT_TOOLS','EDITOR_CHAT','AUDIT'):
+    for label in ('REVIEW','CHAT_TOOLS','EDITOR_CHAT','AUDIT','ACCOUNT_ARCHIVE'):
         if os.environ.get('MODAL_'+label+'_ENDPOINT_URL'):
             print('QA_MODAL_READINESS endpoint='+label.lower()+' probe=skipped')
     if os.environ.get('MODAL_SPEAKER_MAPPING_URL'):

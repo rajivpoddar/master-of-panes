@@ -1316,7 +1316,7 @@
       "dependency_status": "closed",
       "mode": 493,
       "ownership_class": "shared-claude-qa-tooling",
-      "sha256": "b2907a306caa5cc3dd0566f1b3305376da1ab9ffdf00e8e1d72b871aab871410",
+      "sha256": "4acc5a26b9d222e192fc66147b347e0a09feb006361e30664dd9aebd44a71658",
       "source_path": "claude/scripts/remote-qa-modal.py"
     },
     {
