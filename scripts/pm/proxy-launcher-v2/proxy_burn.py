@@ -1,48 +1,46 @@
 #!/usr/bin/env python3
-"""Candidate V2 burn gate; no network or subprocesses in the launch path.
+"""V2 provider admission meters; preview never switches accounts or writes state.
 
 Run `python3 -I /absolute/path/proxy_burn.py refresh` every 300 seconds from
-launchd (StartInterval=300), with the same HOME and environment as the launcher.
-Do not register the timer until the staged helper paths and config are reviewed.
-The snapshotter is run only by refresh. Cache and cooldown files are private.
+launchd after approval. Only refresh probes providers. A real admission can
+rotate Claude through the existing switcher, under the admission lock.
 
-PROXY_BURN_V2_CONFIG names a private JSON file, default
-~/.claude/state/proxy-burn-v2.json. All numbers are operator supplied; no
-prices or ceilings are assumed. Example shape (values intentionally omitted):
+PROXY_BURN_V2_CONFIG defaults to ~/.claude/state/proxy-burn-v2.json. Example
+policy (per_lane_rate is illustrative, not a default, in percentage points/h):
   {"pools": {
     "codex": {"model": "<bound model>", "per_lane_rate": 0.1},
     "claude": {"model": "<bound model>", "per_lane_rate": 0.1},
     "ultra": {"weekly_key": "<snapshot key>", "session_key": "<snapshot key>", "per_lane_rate": 0.1},
     "pm": {"session_key": "<snapshot key>", "per_lane_rate": 0.1},
-    "grok": {"source": "/private/path", "per_lane_rate": 0.1},
-    "sarvam": {"source": "/private/path", "per_lane_rate": 0.1},
-    "opencode": {"source": "/private/path", "per_lane_rate": 0.1}}}
-Rates above are illustrative, not configured defaults. Weekly rates are %/h;
-paid rates and the source's values must use the same currency and unit per hour.
-Paid source JSON must have observed_at, burn_per_hour and either budget_per_hour
-or all of remaining, period_end (epoch seconds). Sources must be independently
-updated by a trusted usage collector, not derived from prompts or brief content.
-A daily limit can be represented by remaining and the end of its daily window.
-A source with gaps or unpriced consumption must not publish usable numbers.
-The optional max_age_seconds is bounded to 600 seconds (default 600).
+    "grok": {"per_lane_rate": 0.1},
+    "opencode": {"per_lane_rate": 0.1},
+    "sarvam": {"credit_seed": null, "kimi_k3_capacity_cost": null}}}
+Sarvam's seed, when set by PM, is the estimated available credit at that time:
+{"inr": positive amount, "observed_at": epoch seconds}. After a 402, only a
+new seed with a later timestamp can restore credit. Kimi's slot is reserved;
+setting it has no effect until a separate capacity-cost rule is implemented.
 
-Damping projects measured burn + (live + 1) * per_lane_rate.
-This requires an operator estimate even when measured burn is zero. It does not
+Damping projects measured burn + (live + 1) * per_lane_rate. It does not
 reserve concurrent admissions: the caller must serialize count/check/admit.
+The optional max_age_seconds is bounded to 600 seconds (default 600).
 """
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import hashlib
 import importlib.util
+import io
 import json
 import math
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import time
+from datetime import datetime, timezone
 
 POOLS = ("codex", "claude", "ultra", "pm", "grok", "sarvam", "opencode")
 LEGACY_SLOTS = {"grok-4.7": "grok", "gpt-6-luna": "luna",
@@ -93,131 +91,256 @@ def _fresh(ts, now, age):
 
 def _session(rows, key, now, age):
     if not isinstance(key, str) or not key:
-        raise ValueError("session_key_missing")
+        raise MeterUnavailable("session_key_missing")
     row = rows.get(key)
     if not isinstance(row, dict):
-        raise ValueError("session_missing")
+        raise MeterUnavailable("session_missing")
     ts, pct, reset = (row.get(k) for k in ("ts", "pct", "reset"))
     if not _fresh(ts, now, age) or not _number(pct) or not 0 <= pct < 90 or not _number(reset) or reset <= now:
-        raise ValueError("session_unavailable_or_at_90")
+        raise MeterUnavailable("session_unavailable_or_at_90")
     return ts, reset
 
 
 def _rate(config):
     value = config.get("per_lane_rate")
     if not _number(value) or value <= 0:
-        raise ValueError("per_lane_rate_missing")
+        raise MeterUnavailable("per_lane_rate_missing")
     return value
 
 
-def _paid(config, now, age):
-    source = config.get("source")
-    if not isinstance(source, str) or not os.path.isabs(source):
-        raise ValueError("paid_source_missing")
-    data = _load(source)
-    ts, burn = data.get("observed_at"), data.get("burn_per_hour")
-    if not _fresh(ts, now, age) or not _number(burn) or burn < 0:
-        raise ValueError("paid_usage_missing_or_stale")
-    budget = data.get("budget_per_hour")
-    end = data.get("period_end")
-    if budget is None:
-        remaining = data.get("remaining")
-        if not _number(remaining) or remaining < 0 or not _number(end) or end <= now:
-            raise ValueError("paid_budget_missing")
-        budget = remaining / ((end - now) / 3600)
-    if not _number(budget) or budget <= 0:
-        raise ValueError("paid_budget_exhausted_or_invalid")
-    if end is not None and (not _number(end) or end <= now):
-        raise ValueError("paid_period_expired")
-    return {"observed_at": ts, "burn": burn, "budget": budget, "valid_until": end}
+class MeterUnavailable(ValueError):
+    """A fixed, safe reason code suitable for the cache and routing trace."""
+
+
+def _pace(ts, pct, reset, burn, now, age):
+    if (not _fresh(ts, now, age) or not _number(reset) or reset <= now
+            or not _number(pct) or not 0 <= pct <= 100):
+        raise MeterUnavailable('window_unavailable')
+    if pct == 100:
+        raise MeterUnavailable('window_exhausted')
+    if not _number(burn) or burn < 0:
+        raise MeterUnavailable('pace_history_unavailable')
+    return {'observed_at': ts, 'valid_until': reset, 'pct': pct, 'burn': burn,
+            'budget': (100 - pct) / ((reset - now) / 3600)}
+
+
+def _history(path, keys):
+    rows = {key: [] for key in keys}
+    with open(path, encoding='utf-8') as handle:
+        for line in handle:
+            try:
+                r = json.loads(line)
+                if r['key'] in rows and all(_number(r.get(k)) for k in ('ts', 'pct', 'reset')) and 0 <= r['pct'] <= 100:
+                    rows[r['key']].append(r)
+            except (ValueError, KeyError, TypeError):
+                continue
+    return rows
+
+
+def _measured(rows, latest, min_seconds):
+    if latest['pct'] == 0:
+        return 0.0
+    # No averaging across resets, or treating an unmeasured nonzero window as idle.
+    anchor = max((r for r in rows if abs(r['reset'] - latest['reset']) < 60
+                  and min_seconds <= latest['ts'] - r['ts']), key=lambda r: r['ts'], default=None)
+    if anchor is None or anchor['pct'] > latest['pct']:
+        return None
+    return (latest['pct'] - anchor['pct']) * 3600 / (latest['ts'] - anchor['ts'])
+
+
+OC_WINDOWS = {'rolling': 5, 'weekly': 7 * 24, 'monthly': 31 * 24}
 
 
 def _opencode(dial, mod, now, age):
-    # OpenCode reports percent-used windows, not a dollar balance.  Preserve
-    # each window's pace so the launch check can apply the tightest one.
     windows = dial.opencode_status(mod, now).get('windows') or []
-    if {w.get('window') for w in windows} != {'rolling', 'weekly', 'monthly'}:
-        raise ValueError('opencode_windows_missing')
-    result = []
+    if len(windows) != len(OC_WINDOWS) or {w.get('window') for w in windows} != OC_WINDOWS.keys():
+        raise MeterUnavailable('opencode_windows_missing')
+    result = {}
     for w in windows:
+        name = w['window']
         ts, reset, pct = w.get('ts'), w.get('reset'), w.get('pct')
-        if (not _fresh(ts, now, age) or not _number(reset) or reset <= now
-                or not _number(pct) or not 0 <= pct < 100
-                or w.get('decision') not in ('idle', 'allow', 'over_budget')):
-            raise ValueError('opencode_window_unavailable')
-        burn = 0 if w['decision'] == 'idle' else w.get('burn')
-        if not _number(burn) or burn < 0:
-            raise ValueError('opencode_pace_unavailable')
-        result.append({'burn': burn, 'budget': (100 - pct) / ((reset - now) / 3600)})
-    return {'observed_at': min(w['ts'] for w in windows),
-            'valid_until': min(w['reset'] for w in windows), 'windows': result}
+        if w.get('status') != 'ok' or w.get('decision') == 'exhausted':
+            raise MeterUnavailable('opencode_window_unavailable')
+        idle = w.get('decision') == 'idle' and pct == 0
+        # An idle /usage window can have no reset yet. Use the full period as
+        # a conservative ceiling until the provider reports its actual reset.
+        if idle and reset is None and _number(ts):
+            reset = ts + OC_WINDOWS[name] * 3600
+        result[name] = _pace(ts, pct, reset, 0 if idle else w.get('burn'), now, age)
+    return {'observed_at': min(w['observed_at'] for w in result.values()),
+            'valid_until': min(w['valid_until'] for w in result.values()), 'windows': result}
+
+
+def _grok_reset(data, now):
+    reset = data.get('reset_epoch')
+    if not _number(reset):
+        stamp = data.get('resets')
+        if not isinstance(stamp, str):
+            raise MeterUnavailable('grok_weekly_reset_unknown')
+        stamp = stamp.strip()
+        try:
+            parsed = datetime.fromisoformat(stamp.replace('Z', '+00:00'))
+            if parsed.tzinfo is None:
+                raise ValueError('ambiguous zone')
+            reset = parsed.timestamp()
+        except ValueError:
+            relative = re.fullmatch(r'(?:in\s+)?(?:(\d+)\s*d\s*)?(?:(\d+)\s*h\s*)?(?:(\d+)\s*m\s*)?(?:(\d+)\s*s)?',
+                                    stamp, re.I)
+            # A day/hour-only countdown is too coarse to identify the same
+            # weekly window across repeated samples. Do not guess its reset.
+            if not relative or not (relative[3] or relative[4]):
+                raise MeterUnavailable('grok_weekly_reset_unknown') from None
+            reset = now + sum(int(n or 0) * unit for n, unit in zip(relative.groups(), (86400, 3600, 60, 1)))
+    if not now < reset <= now + 7 * 86400:
+        raise MeterUnavailable('grok_weekly_reset_unknown')
+    return reset
+
+
+def _grok(env, log_path, age):
+    path = _path(env, 'PROXY_GROK_WEEKLY_USAGE', '~/.claude/scripts/grok-weekly-usage.sh')
+    try:
+        data = json.loads(subprocess.check_output(['/bin/bash', str(path)], env=env,
+                          stderr=subprocess.DEVNULL, timeout=20))
+    except (ValueError, OSError, subprocess.SubprocessError):
+        raise MeterUnavailable('grok_weekly_probe_unavailable') from None
+    now = time.time()
+    pct = data.get('used_pct') if isinstance(data, dict) and 'error' not in data else None
+    if not _number(pct) or not 0 <= pct <= 100:
+        raise MeterUnavailable('grok_weekly_probe_unavailable')
+    reset = _grok_reset(data, now)
+    key = 'grok:subscription:weekly'
+    sample = {'key': key, 'ts': now, 'pct': pct, 'reset': reset}
+    with open(log_path, 'a', encoding='utf-8') as f:
+        f.write(json.dumps(sample, separators=(',', ':')) + '\n')
+    history = _history(log_path, (key,))[key]
+    return _pace(now, pct, reset, _measured(history, sample, 3600), now, age)
+
+
+def _team_key(pin):
+    return hashlib.sha256(pin.encode()).hexdigest()
 
 
 def _team_pin():
     value = (Path.home() / '.claude/state/proxy-claude-account-pin').read_text().strip().lower()
     if not value:
-        raise ValueError('team_pin_missing')
+        raise MeterUnavailable('team_pin_missing')
     return value
+
+
+def _switcher(env):
+    helper = _module(_path(env, 'PROXY_CLAUDE_SWITCHER', '~/.claude/scripts/cliproxy-claude-switch.py'), 'v2_team_switcher')
+    helper.CONFIG = env.get('PROXY_BURN_CONFIG') or helper.CONFIG
+    return helper
+
+
+def _team(config, mod, dial, rows, now, age, refreshed, env):
+    model = config.get('model')
+    if not isinstance(model, str) or mod.model_pool(model) != 'claude':
+        raise MeterUnavailable('bound_model_missing')
+    helper = _switcher(env)
+    pin = _team_pin()
+    pool, bound = mod.bindings(model, mod.read_config(env.get('PROXY_BURN_CONFIG') or dial.CONFIG))
+    if pool != 'claude' or [a.lower() for a in bound] != [pin] or not helper.readback_account(pin):
+        raise MeterUnavailable('team_binding_unverified')
+    inventory = helper.claude_files(strict=True)
+    accounts = {a['email'] for a in inventory if a['email']}
+    reserves = helper.reserved()
+    keys = {a: f'claude:{a}:session' for a in accounts if a not in reserves}
+    history = _history(mod.LOG, keys.values())
+    meters = {}
+    for email, key in keys.items():
+        try:
+            if sum(r['email'] == email for r in inventory) != 1:
+                raise MeterUnavailable('team_account_ambiguous')
+            weekly, session = rows.get(key.removesuffix(':session') + ':weekly'), rows.get(key)
+            if not weekly or not _fresh(weekly.get('ts'), now, age) or weekly['ts'] < refreshed:
+                raise MeterUnavailable('team_weekly_sample_unknown')
+            if (not _number(weekly.get('pct')) or not 0 <= weekly['pct'] <= 100
+                    or not _number(weekly.get('reset')) or weekly['reset'] <= now):
+                raise MeterUnavailable('team_weekly_sample_unknown')
+            if weekly['pct'] >= 100:
+                raise MeterUnavailable('team_weekly_exhausted')
+            if not session or not _fresh(session.get('ts'), now, age) or session['ts'] < refreshed:
+                raise MeterUnavailable('team_5h_sample_unknown')
+            ts, pct, reset = (session.get(k) for k in ('ts', 'pct', 'reset'))
+            burn = _measured(history[key], session, 900) if all(_number(v) for v in (ts, pct, reset)) else None
+            pace = _pace(ts, pct, reset, burn, now, age)
+            pace.update(observed_at=min(ts, weekly['ts']), valid_until=min(reset, weekly['reset']))
+            meters[_team_key(email)] = pace
+        except MeterUnavailable as exc:
+            meters[_team_key(email)] = {'error': str(exc)}
+    return {'team_accounts': meters}
 
 
 def _subscription(pool, config, mod, dial, rows, now, age):
     session_ts = session_reset = None
-    binding = {}
-    if pool in ("pm", "ultra"):
-        session_ts, session_reset = _session(rows, config.get("session_key"), now, age)
-    if pool == "pm":
+    if pool in ('pm', 'ultra'):
+        session_ts, session_reset = _session(rows, config.get('session_key'), now, age)
+    if pool == 'pm':
         d = dial.pm_snapshot(mod, now)
-        if dial.pm_burn_untrusted(d) or d.get("decision") not in ("allow", "over_budget"):
-            raise ValueError("pm_pace_unavailable")
-        ts = d.get("ts")
-        burn, budget = d.get("burn"), d.get("budget")
-        # An in-process offer is not a process we can count for the entire
-        # turn, so retain an extra 15% of pace as well as short offer holds.
+        if dial.pm_burn_untrusted(d) or d.get('decision') not in ('allow', 'over_budget'):
+            raise MeterUnavailable('pm_pace_unavailable')
+        ts, burn, budget = d.get('ts'), d.get('burn'), d.get('budget')
         if _number(budget):
-            budget *= 0.85
+            budget *= 0.85  # additional reserve for short PM offers
         valid_until = session_reset
-    elif pool == "ultra":
-        key = config.get("weekly_key")
+    elif pool == 'ultra':
+        key = config.get('weekly_key')
         if not isinstance(key, str) or not key:
-            raise ValueError("weekly_key_missing")
-        d = mod.account_detail(key, rows, "claude", now, mod.load_horizons())
-        ts, burn, budget = d.get("ts"), d.get("burn"), d.get("budget")
-        valid_until = min(session_reset, d.get("reset") or 0)
-        if d.get("decision") not in ("allow", "over_budget"):
-            raise ValueError("weekly_pace_unavailable")
+            raise MeterUnavailable('weekly_key_missing')
+        d = mod.account_detail(key, rows, 'claude', now, mod.load_horizons())
+        ts, burn, budget = d.get('ts'), d.get('burn'), d.get('budget')
+        valid_until = min(session_reset, d.get('reset') or 0)
+        if d.get('decision') not in ('allow', 'over_budget'):
+            raise MeterUnavailable('weekly_pace_unavailable')
     else:
-        model = config.get("model")
-        if not isinstance(model, str) or mod.model_pool(model) != pool:
-            raise ValueError("bound_model_missing")
+        model = config.get('model')
+        if not isinstance(model, str) or mod.model_pool(model) != 'codex':
+            raise MeterUnavailable('bound_model_missing')
         bound_pool, accounts = mod.bindings(model, mod.read_config(dial.CONFIG))
-        if bound_pool != pool:
-            raise ValueError("wrong_bound_pool")
-        # V2's 90% threshold is stricter than the legacy shared helper's 100%.
-        if pool == 'claude':
-            pin = _team_pin()
-            if [a.lower() for a in accounts] != [pin]:
-                raise ValueError('team_binding_unverified')
-            binding['team_pin'] = hashlib.sha256(pin.encode()).hexdigest()
-        # Codex publishes a weekly window, not a 5h window. Its absence must
-        # not make an otherwise measured weekly subscription unavailable.
-        if pool == 'claude':
-            sessions = [_session(rows, f'claude:{a}:session', now, age) for a in accounts]
-            session_ts = min(s[0] for s in sessions)
-            session_reset = min(s[1] for s in sessions)
-        d = mod.pool_status(pool, accounts, rows, now, mod.load_horizons())
-        if d.get("decision") not in ("allow", "over_budget") or not d.get("accounts"):
-            raise ValueError("weekly_pace_unavailable")
-        ts = min(item[1].get("ts") or 0 for item in d["accounts"])
-        resets = [item[1].get("reset") or 0 for item in d["accounts"]]
-        valid_until = min(resets + ([session_reset] if session_reset else []))
-        burn, budget = d.get("burn"), d.get("budget")
+        if bound_pool != 'codex' or not accounts:
+            raise MeterUnavailable('codex_binding_unverified')
+        # No 5h meter exists. Only the bound accounts' weekly windows count.
+        details = mod.pool_status('codex', accounts, rows, now, {})['accounts']
+        if not details or any(d['decision'] == 'unknown' for _, d in details):
+            raise MeterUnavailable('weekly_pace_unavailable')
+        ts = min(d['ts'] for _, d in details)
+        valid_until = min(d['reset'] for _, d in details)
+        open_windows = [_pace(d['ts'], d['pct'], d['reset'], d['burn'], now, age)
+                        for _, d in details if d['decision'] in ('allow', 'over_budget')]
+        burn = sum(d['burn'] for d in open_windows)
+        budget = sum(d['budget'] for d in open_windows)
     if not _fresh(ts, now, age) or not _number(burn) or burn < 0 or not _number(budget) or budget <= 0:
-        raise ValueError("weekly_usage_missing_or_stale")
+        raise MeterUnavailable('weekly_usage_missing_stale_or_exhausted')
     if session_ts is not None:
         ts = min(ts, session_ts)
     if not _number(valid_until) or valid_until <= now:
-        raise ValueError("reset_expired")
-    return {"observed_at": ts, "burn": burn, "budget": budget, "valid_until": valid_until, **binding}
+        raise MeterUnavailable('reset_expired')
+    return {'observed_at': ts, 'burn': burn, 'budget': budget, 'valid_until': valid_until}
+
+
+def sarvam_transcripts(env):
+    return _path(env, 'SARVAM_USAGE_TRANSCRIPTS', '/tmp/proxy-agent').resolve()
+
+
+def _sarvam(config, env, now):
+    seed = config.get('credit_seed')
+    if seed is None:
+        raise MeterUnavailable('sarvam_credit_seed_unset')
+    if not isinstance(seed, dict):
+        raise MeterUnavailable('sarvam_credit_seed_invalid')
+    amount, seeded_at = seed.get('inr'), seed.get('observed_at')
+    if not _number(amount) or amount <= 0 or not _number(seeded_at) or not 0 < seeded_at <= now:
+        raise MeterUnavailable('sarvam_credit_seed_invalid')
+    meter = Burn(env)
+    state = meter._marks('sarvam')
+    if state.get('balance_zero_at', 0) >= seeded_at:
+        return {'observed_at': now, 'seeded_at': seeded_at, 'remaining_inr': 0.0}
+    helper = _module(_path(env, 'PROXY_SARVAM_USAGE', '~/.claude/scripts/cost/sarvam-usage.py'), 'v2_sarvam_usage')
+    used = helper.seed_spend(seeded_at, now, root=sarvam_transcripts(env))
+    if not _number(used) or used < 0:
+        raise MeterUnavailable('sarvam_usage_unverified')
+    return {'observed_at': now, 'seeded_at': seeded_at, 'remaining_inr': max(0., amount - used)}
 
 
 def refresh(env=None):
@@ -259,26 +382,31 @@ def refresh(env=None):
         try:
             item = configs.get(pool)
             if not isinstance(item, dict):
-                raise ValueError("pool_config_missing")
-            per_lane = _rate(item)
-            if pool in ("grok", "sarvam"):
-                data = _paid(item, now, age)
-            elif pool == 'opencode':
-                if not snapshot_ok:
-                    raise ValueError('snapshot_refresh_failed')
-                data = _opencode(dial, mod, now, age)
-                if data['observed_at'] < refreshed:
-                    raise ValueError('snapshot_not_refreshed')
+                raise MeterUnavailable('pool_config_missing')
+            if pool == 'sarvam':
+                data = _sarvam(item, env, time.time())
             else:
-                if not snapshot_ok:
-                    raise ValueError("snapshot_refresh_failed")
-                data = _subscription(pool, item, mod, dial, rows, now, age)
-                if data["observed_at"] < refreshed:
-                    raise ValueError("snapshot_not_refreshed")
-            data["per_lane_rate"] = per_lane
-            cache["pools"][pool] = data
-        except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
-            cache["pools"][pool] = {"error": "unavailable"}
+                per_lane = _rate(item)
+                if pool == 'grok':
+                    usage_path = _path(env, 'PROXY_BURN_SNAPSHOT', '~/.claude/state/usage-snapshots.jsonl')
+                    data = _grok(env, usage_path, age)
+                else:
+                    if not snapshot_ok:
+                        raise MeterUnavailable('snapshot_refresh_failed')
+                    if pool == 'claude':
+                        data = _team(item, mod, dial, rows, now, age, refreshed, env)
+                    else:
+                        data = (_opencode(dial, mod, now, age) if pool == 'opencode'
+                                else _subscription(pool, item, mod, dial, rows, now, age))
+                        if data['observed_at'] < refreshed:
+                            raise MeterUnavailable('snapshot_not_refreshed')
+                data['per_lane_rate'] = per_lane
+            cache['pools'][pool] = data
+        except MeterUnavailable as exc:
+            cache['pools'][pool] = {'error': str(exc)}
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RuntimeError):
+            cache['pools'][pool] = {'error': 'usage_unavailable'}
+    cache['generated_at'] = time.time()
     _atomic(cache_path, cache)
     return 0 if all("error" not in cache["pools"][p] for p in POOLS) else 1
 
@@ -294,44 +422,155 @@ class Burn:
     def _now(self):
         return time.time() if self.now is None else self.now
 
+    def _cached(self, pool, now):
+        cache = _load(self.cache)
+        age = cache.get('max_age_seconds')
+        if cache.get('version') != 1 or not _number(age) or not 0 < age <= 600 or not _fresh(cache.get('generated_at'), now, age):
+            raise MeterUnavailable('cache_missing_or_stale')
+        data = cache['pools'][pool]
+        if data.get('error'):
+            raise MeterUnavailable(data['error'])
+        return data, age
+
+    def _marks(self, pool):
+        try:
+            marks = _load(self.cooldowns).get(pool, {})
+        except FileNotFoundError:
+            return {}
+        if not isinstance(marks, dict) or any(not _number(v) or v < 0 for v in marks.values()):
+            raise ValueError('invalid cooldown state')
+        return marks
+
+    @staticmethod
+    def _pressure(d, rate, live, now, age):
+        if d.get('error'):
+            raise MeterUnavailable(d['error'])
+        if not _fresh(d.get('observed_at'), now, age):
+            raise MeterUnavailable('usage_missing_or_stale')
+        burn, budget, end = (d.get(k) for k in ('burn', 'budget', 'valid_until'))
+        if not all(_number(v) for v in (burn, budget, rate)) or burn < 0 or budget <= 0 or rate <= 0:
+            raise MeterUnavailable('budget_unavailable')
+        if end is not None and (not _number(end) or end <= now):
+            raise MeterUnavailable('budget_period_expired')
+        return burn + (live + 1) * rate, budget
+
+    def _team_pressure(self, d, pin, live, now, age, exhausted):
+        key = _team_key(pin)
+        if pin in exhausted or self._marks('claude').get(key, 0) > now:
+            raise MeterUnavailable('team_account_exhausted')
+        return self._pressure(d.get('team_accounts', {}).get(key, {}), d.get('per_lane_rate'), live, now, age)
+
+    def _team_exhausted(self, now):
+        path = Path.home() / '.claude/state/proxy-claude-exhausted.json'
+        try:
+            marks = _load(path)
+        except FileNotFoundError:
+            return set()
+        if any(not _number(v) for v in marks.values()):
+            raise ValueError('invalid Claude exhaustion state')
+        return {pin for pin, end in marks.items() if end > now}
+
     def check(self, pool: str, live: int) -> tuple[bool, str]:
         if pool not in POOLS or isinstance(live, bool) or not isinstance(live, int) or live < 0:
-            return False, "invalid_pool_or_live"
+            return False, 'invalid_pool_or_live'
         try:
-            cache = _load(self.cache)
             now = self._now()
-            age = cache.get("max_age_seconds")
-            if cache.get("version") != 1 or not _number(age) or not 0 < age <= 600 or not _fresh(cache.get("generated_at"), now, age):
-                return False, "cache_missing_or_stale"
-            d = cache["pools"][pool]
-            if not isinstance(d, dict) or not _fresh(d.get("observed_at"), now, age):
-                return False, "usage_missing_or_stale"
-            if pool == 'claude' and d.get('team_pin') != hashlib.sha256(_team_pin().encode()).hexdigest():
-                return False, 'awaiting_new_team_account_snapshot'
-            if pool == 'opencode' and isinstance(d.get('windows'), list):
-                rate, end = d.get('per_lane_rate'), d.get('valid_until')
-                if not _number(rate) or rate <= 0 or not _number(end) or end <= now or len(d['windows']) != 3:
-                    return False, 'budget_unavailable'
-                for window in d['windows']:
-                    burn, budget = window.get('burn'), window.get('budget')
-                    if not _number(burn) or burn < 0 or not _number(budget) or budget <= 0:
-                        return False, 'budget_unavailable'
-                    effective = burn + (live + 1) * rate
-                    if effective > budget:
-                        return False, f'over_budget burn={effective:.4f} ceiling={budget:.4f}'
-                return True, 'all_windows_within_pace'
-            burn, budget, rate, end = (d.get(k) for k in ("burn", "budget", "per_lane_rate", "valid_until"))
-            if not all(_number(v) for v in (burn, budget, rate)) or burn < 0 or budget <= 0 or rate <= 0:
-                return False, "budget_unavailable"
-            if end is not None and (not _number(end) or end <= now):
-                return False, "budget_period_expired"
-            effective = burn + (live + 1) * rate
-            detail = f"burn={effective:.4f} ceiling={budget:.4f}"
-            if effective > budget:
-                return False, "over_budget " + detail
-            return True, detail
-        except (OSError, ValueError, TypeError, KeyError, OverflowError):
-            return False, "cache_unavailable"
+            d, age = self._cached(pool, now)
+            if pool == 'sarvam':
+                marks = self._marks(pool)
+                seeded, credit, observed = (d.get(k) for k in ('seeded_at', 'remaining_inr', 'observed_at'))
+                if not _fresh(observed, now, age) or not _number(seeded) or not _number(credit):
+                    return False, 'sarvam_balance_unknown'
+                if credit <= 0 or marks.get('balance_zero_at', 0) >= seeded:
+                    return False, 'sarvam_balance_zero'
+                if live or marks.get('usage_changed_at', 0) >= observed:
+                    return False, 'sarvam_awaiting_usage_settlement'
+                return True, f'estimated_remaining_inr={credit:.4f}'
+            if pool == 'claude':
+                receipt = Path.home() / '.claude/state/proxy-claude-account-pin.verified.json'
+                if receipt.is_file() and not _load(receipt):
+                    return False, 'team_binding_unverified'
+                effective, budget = self._team_pressure(d, _team_pin(), live, now, age, self._team_exhausted(now))
+            elif pool == 'opencode':
+                windows = d.get('windows', {})
+                if windows.keys() != OC_WINDOWS.keys():
+                    return False, 'opencode_windows_missing'
+                pressures = {name: self._pressure(window, d.get('per_lane_rate'), live, now, age)
+                             for name, window in windows.items()}
+                name = min(pressures, key=lambda w: pressures[w][1] - pressures[w][0])
+                effective, budget = pressures[name]
+                detail = f'window={name} burn={effective:.4f} ceiling={budget:.4f}'
+                return (False, 'over_budget ' + detail) if effective > budget else (True, detail)
+            else:
+                if pool == 'grok' and not _number(d.get('pct')):
+                    return False, 'grok_weekly_usage_unavailable'
+                effective, budget = self._pressure(d, d.get('per_lane_rate'), live, now, age)
+            detail = f'burn={effective:.4f} ceiling={budget:.4f}'
+            return (False, 'over_budget ' + detail) if effective > budget else (True, detail)
+        except MeterUnavailable as exc:
+            return False, str(exc)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
+            return False, 'cache_unavailable'
+
+    def _team_candidate(self, helper, pin, live):
+        now = self._now()
+        d, age = self._cached('claude', now)
+        rows = helper.claude_files(strict=True)
+        if [r['email'] for r in rows if not r['disabled']] != [pin]:
+            raise MeterUnavailable('team_binding_unverified')
+        reserves = helper.reserved()
+        exhausted = helper.read_exhausted(now)
+        choices = {}
+        for email in sorted({r['email'] for r in rows if r['email']} - {pin} - reserves):
+            if sum(r['email'] == email for r in rows) != 1:
+                continue
+            try:
+                effective, budget = self._team_pressure(d, email, live, now, age, exhausted)
+            except MeterUnavailable:
+                continue
+            if budget >= effective:
+                pace = d['team_accounts'][_team_key(email)]
+                choices[email] = (budget - effective, 100 - pace['pct'])
+        if not choices:
+            raise MeterUnavailable('no_team_account_with_measured_headroom')
+        return max(choices, key=choices.get), rows
+
+    def team_rotation_preview(self, live):
+        """Allow a queue row to reach the real, locked launcher; never switch here."""
+        try:
+            self._team_candidate(_switcher(self.env), _team_pin(), live)
+            return True, 'team_rotation_available'
+        except MeterUnavailable as exc:
+            return False, str(exc)
+        except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError):
+            return False, 'team_switch_unavailable'
+
+    def rotate_team(self, live):
+        """Only real admission calls this. Share the installed switcher's lock and readback."""
+        try:
+            helper = _switcher(self.env)
+            with open(helper.PIN + '.lock', 'a') as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                # Recheck after taking the shared lock: a V1 rotation may have won.
+                result = self.check('claude', live)
+                if result[0]:
+                    return result
+                pin = _team_pin()
+                best, rows = self._team_candidate(helper, pin, live)
+                # The existing switcher owns auth changes + restart + readback.
+                # Its diagnostic output includes account identities; keep it private.
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                    rc = helper.switch(best, pin, rows, False)
+                if rc or _team_pin() != best or not helper.readback_account(best):
+                    return False, 'team_switch_unverified'
+                return self.check('claude', live)
+        except MeterUnavailable as exc:
+            return False, str(exc)
+        except BlockingIOError:
+            return False, 'team_switch_in_progress'
+        except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError, subprocess.SubprocessError):
+            return False, 'team_switch_unavailable'
 
     def cooldown(self, model: str, pool: str) -> str:
         if pool not in (*POOLS, 'spark') or not isinstance(model, str) or not model:
@@ -361,10 +600,27 @@ class Burn:
             pass
         return "cooldown_until=" + str(int(until)) if until > now else ""
 
+    def record_sarvam_usage(self, *, exhausted=False, seconds=0):
+        now = self._now()
+        updates = {'usage_changed_at': now}
+        if exhausted:
+            if type(seconds) is not int or seconds <= 0:
+                raise ValueError('invalid cooldown')
+            updates.update(balance_zero_at=now, **{'*': now + seconds})
+        self._record_marks('sarvam', updates)
+
+    def record_team_cooldown(self, pin, seconds):
+        if not pin:
+            raise ValueError('missing Claude account for cooldown')
+        self.record_cooldown(_team_key(pin.strip().lower()), 'claude', seconds)
+
     def record_cooldown(self, model: str, pool: str, seconds: int) -> None:
         if pool not in (*POOLS, 'spark') or not isinstance(model, str) or not model or isinstance(seconds, bool) or not isinstance(seconds, int) or seconds <= 0:
             raise ValueError("invalid cooldown")
-        model = model.split("(", 1)[0]
+        model = model.split('(', 1)[0]
+        self._record_marks(pool, {model: self._now() + seconds})
+
+    def _record_marks(self, pool, updates):
         self.cooldowns.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         lock_path = self.cooldowns.with_name(self.cooldowns.name + ".lock")
         fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
@@ -378,10 +634,11 @@ class Burn:
                 entries = state.setdefault(pool, {})
                 if not isinstance(entries, dict):
                     raise ValueError("invalid cooldown state")
-                old = entries.get(model, 0)
-                if not _number(old):
-                    raise ValueError("invalid cooldown deadline")
-                entries[model] = max(old, self._now() + seconds)
+                for key, value in updates.items():
+                    old = entries.get(key, 0)
+                    if not _number(old):
+                        raise ValueError('invalid cooldown deadline')
+                    entries[key] = max(old, value)
                 _atomic(self.cooldowns, state)
             finally:
                 fcntl.flock(lock, fcntl.LOCK_UN)

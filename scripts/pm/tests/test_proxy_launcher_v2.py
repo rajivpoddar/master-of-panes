@@ -109,7 +109,7 @@ def test_pm_offer_never_for_reviews_queue_replay_pins_or_p0():
 def test_damping_includes_pending_candidate_and_rejects_stale(tmp_path):
     cache = tmp_path / 'meters.json'
     cache.write_text(json.dumps({'version': 1, 'generated_at': 1000, 'max_age_seconds': 600, 'pools': {
-        'grok': {'observed_at': 1000, 'burn': 2.0, 'budget': 3.0, 'per_lane_rate': 0.5, 'valid_until': 3000}}}))
+        'grok': {'observed_at': 1000, 'pct': 90, 'burn': 2.0, 'budget': 3.0, 'per_lane_rate': 0.5, 'valid_until': 3000}}}))
     env = {'PROXY_BURN_V2_CACHE': str(cache), 'PROXY_AGENT_STATE_DIR': str(tmp_path)}
     burn = Burn(env, now=1000)
     assert burn.check('grok', 0) == (True, 'burn=2.5000 ceiling=3.0000')
@@ -131,32 +131,19 @@ def test_subscription_session_cap_at_refresh(pct):
             _session(rows, '5h', 1000, 600)
 
 
-def test_opencode_uses_tightest_percentage_window_and_no_dollar_meter(tmp_path):
-    cache = tmp_path / 'meters.json'
-    windows = [{'burn': 0.1, 'budget': 3}, {'burn': 0.2, 'budget': 2},
-               {'burn': 0.4, 'budget': 1}]
-    cache.write_text(json.dumps({'version': 1, 'generated_at': 1000, 'max_age_seconds': 600,
-                                 'pools': {'opencode': {'observed_at': 1000, 'valid_until': 4000,
-                                                       'per_lane_rate': 0.4, 'windows': windows}}}))
-    burn = Burn({'PROXY_BURN_V2_CACHE': str(cache)}, now=1000)
-    assert burn.check('opencode', 0)[0]
-    assert burn.check('opencode', 1)[0] is False
-
-
 def test_codex_weekly_does_not_require_a_5h_sample():
     from proxy_burn import _subscription
-    account = {'ts': 1000, 'reset': 4600}
-    mod = SimpleNamespace(
-        model_pool=lambda _: 'codex',
-        read_config=lambda _: {},
-        bindings=lambda *_: ('codex', ['account']),
-        load_horizons=lambda: {},
-        pool_status=lambda *_: {'decision': 'allow', 'accounts': [('account', account)],
-                                'burn': 0.2, 'budget': 0.5},
-    )
-    result = _subscription('codex', {'model': 'codex-model'}, mod,
-                           SimpleNamespace(CONFIG='unused'), {}, 1000, 600)
-    assert (result['burn'], result['budget'], result['valid_until']) == (0.2, 0.5, 4600)
+    rows = {'codex:account:weekly': {'ts': 1000, 'reset': 4600, 'pct': 75}}
+    account = {**rows['codex:account:weekly'], 'decision': 'allow', 'burn': 0.2}
+
+    def weekly_only(pool, accounts, observed, now, horizons):
+        assert (pool, accounts, observed, now, horizons) == ('codex', ['account'], rows, 1000, {})
+        return {'accounts': [('account', account)]}
+
+    mod = SimpleNamespace(model_pool=lambda _: 'codex', read_config=lambda _: {},
+                          bindings=lambda *_: ('codex', ['account']), pool_status=weekly_only)
+    result = _subscription('codex', {'model': 'codex-model'}, mod, SimpleNamespace(CONFIG='unused'), rows, 1000, 600)
+    assert (result['burn'], result['budget'], result['valid_until']) == (0.2, 25, 4600)
 
 
 @pytest.mark.parametrize('overrides, live, reason', [
@@ -374,7 +361,9 @@ def replay(tmp_path):
         # Be explicit about controlled conditions; these are not recovered historic meters.
         observed = time.time()
         pools = {p: {'observed_at': observed, 'valid_until': observed + 600, 'budget': 10, 'burn': 1, 'per_lane_rate': .1}
-                 for p in ('codex', 'ultra', 'opencode', 'sarvam', 'grok', 'pm')}
+                 for p in ('codex', 'ultra', 'pm')}
+        pools['grok'] = {**pools['codex'], 'pct': 10}
+        pools['opencode'] = {**pools['codex'], 'windows': {k: pools['grok'] for k in ('rolling', 'weekly', 'monthly')}}
         cache = tmp_path / 'meter.json'
         cache.write_text(json.dumps({'version': 1, 'generated_at': observed, 'max_age_seconds': 600, 'pools': pools}))
         env = dict(HOME=str(home), PATH=f'{stubs}:{os.environ["PATH"]}', PROXY_AGENT_DRY_RUN='1',

@@ -1,0 +1,158 @@
+"""Focused provider-meter contracts; fixtures and stubs only, no live switches or inference."""
+import json
+import os
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+
+import pytest
+
+PM = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PM / 'proxy-launcher-v2'))
+import proxy_burn as meter
+import proxy_worker as worker
+from proxy_pools import GROK, KIMI, OC, SONNET, Request, decide
+
+NOW = 1_800_000_000
+SARVAM = PM / 'shared-assets/claude/scripts/cost/sarvam-usage.py'
+
+
+def fixture_burn(tmp_path, **pools):
+    cache = tmp_path / 'meters.json'
+    meter._atomic(cache, {'version': 1, 'generated_at': NOW, 'max_age_seconds': 600, 'pools': pools})
+    return meter.Burn({'PROXY_BURN_V2_CACHE': str(cache), 'PROXY_AGENT_STATE_DIR': str(tmp_path)}, now=NOW)
+
+
+def route(burn, pin):
+    return decide(Request('claude', pin, 1, '', {}), burn, {}, lambda _: False, 0,
+                  spark_throughput=lambda _: (False, 'disabled'))
+
+
+def test_grok_reads_its_weekly_meter_and_cooldown_wins(tmp_path, monkeypatch):
+    log = tmp_path / 'usage.jsonl'
+    reset = NOW + 100 * 3600
+    log.write_text(json.dumps({'key': 'grok:subscription:weekly', 'ts': NOW - 7200, 'pct': 45, 'reset': reset}) + '\n')
+    monkeypatch.setattr(meter.time, 'time', lambda: NOW)
+    monkeypatch.setattr(meter.subprocess, 'check_output', lambda *a, **kw: json.dumps({'used_pct': 46, 'reset_epoch': reset}))
+    data = meter._grok({}, log, 600)
+    assert (data['burn'], data['budget']) == (0.5, 0.54)
+    burn = fixture_burn(tmp_path, grok={**data, 'per_lane_rate': .02})
+    assert route(burn, GROK).model == GROK
+    assert burn.check('grok', 2)[1].startswith('over_budget')
+    burn.record_cooldown('*', 'grok', 30)
+    assert route(burn, GROK).reasons == ((GROK, f'cooldown_until={NOW + 30}'),)
+    assert meter._grok_reset({'resets': 'in 3d 4h 5m'}, NOW) == NOW + 3 * 86400 + 4 * 3600 + 300
+    with pytest.raises(meter.MeterUnavailable, match='grok_weekly_reset_unknown'):
+        meter._grok_reset({'resets': 'in 3 days'}, NOW)
+    monkeypatch.setattr(meter.subprocess, 'check_output', lambda *a, **kw: '{"error":"unavailable"}')
+    with pytest.raises(meter.MeterUnavailable, match='grok_weekly_probe_unavailable'):
+        meter._grok({}, log, 600)
+
+
+def test_opencode_requires_all_three_and_uses_tightest_measured_window(tmp_path):
+    samples = [dict(window=name, ts=NOW, pct=pct, reset=None if hrs is None else NOW + hrs * 3600,
+                    status='ok', decision='idle' if pct == 0 else 'allow', burn=burn)
+               for name, pct, hrs, burn in [('rolling', 0, None, None), ('weekly', 20, 100, .10),
+                                            ('monthly', 60, 400, .05)]]
+    dial = SimpleNamespace(opencode_status=lambda *_: {'windows': samples})
+    data = meter._opencode(dial, None, NOW, 600)
+    assert data['windows']['rolling']['budget'] == 20
+    burn = fixture_burn(tmp_path, opencode={**data, 'per_lane_rate': .03})
+    assert route(burn, OC[0]).model == OC[0]
+    assert burn.check('opencode', 1) == (False, 'over_budget window=monthly burn=0.1100 ceiling=0.1000')
+    burn.record_cooldown('*', 'opencode', 30)
+    assert route(burn, 'opencode-go').model is None
+    samples.pop()
+    with pytest.raises(meter.MeterUnavailable, match='opencode_windows_missing'):
+        meter._opencode(dial, None, NOW, 600)
+
+
+def test_team_measures_5h_not_weekly_then_switches_to_max_verified_headroom(tmp_path, monkeypatch):
+    monkeypatch.setenv('HOME', str(tmp_path))
+    pin_file = tmp_path / '.claude/state/proxy-claude-account-pin'
+    pin_file.parent.mkdir(parents=True)
+    pin_file.write_text('over')
+    pcts = {'over': (60, 80), 'fits': (15, 20), 'best': (10, 10), 'reserve': (0, 0), 'unknown': (20, 20)}
+    calls = []
+
+    def inventory(**_):
+        return [{'email': email, 'disabled': email != pin_file.read_text()} for email in pcts]
+
+    def switch(best, current, rows, dry):
+        assert (current, dry) == ('over', False)
+        calls.append(best)
+        pin_file.write_text(best)
+        return 0
+
+    fake = SimpleNamespace(claude_files=inventory, reserved=lambda: {'reserve'}, read_exhausted=lambda _: {},
+                           readback_account=lambda pin: pin == pin_file.read_text(), switch=switch, PIN=str(pin_file))
+    monkeypatch.setattr(meter, '_switcher', lambda _: fake)
+    rows = {}
+    history = []
+    for email, (then, pct) in pcts.items():
+        key = f'claude:{email}:session'
+        rows[key] = {'key': key, 'pct': pct, 'ts': NOW, 'reset': NOW + 1800}
+        # A large weekly percentage is not a weekly pace veto on a replacement.
+        rows[f'claude:{email}:weekly'] = {'pct': 98, 'ts': NOW, 'reset': NOW + 3600}
+        if email != 'unknown':
+            history.append({**rows[key], 'pct': then, 'ts': NOW - 1800})
+    logfile = tmp_path / 'history.jsonl'
+    logfile.write_text(''.join(json.dumps(r) + '\n' for r in history))
+    mod = SimpleNamespace(LOG=str(logfile), model_pool=lambda _: 'claude', read_config=lambda _: {},
+                          bindings=lambda *_: ('claude', ['over']))
+    data = meter._team({'model': 'sonnet'}, mod, SimpleNamespace(CONFIG='unused'), rows, NOW, 600, NOW, {})
+    burn = fixture_burn(tmp_path, claude={**data, 'per_lane_rate': 1})
+    assert not burn.check('claude', 0)[0]  # measured 40, +1 lane exceeds the 40pp/h ceiling
+    assert burn.team_rotation_preview(0) == (True, 'team_rotation_available')
+    assert route(burn, SONNET).model is None and not calls and pin_file.read_text() == 'over'
+    real = decide(Request('claude', SONNET, 1, '', {}), burn, {}, lambda _: False, 0,
+                  spark_throughput=lambda _: (False, 'disabled'), rotate_team=burn.rotate_team)
+    assert real.model == SONNET and calls == ['best']
+    assert burn.check('claude', 0) == (True, 'burn=1.0000 ceiling=180.0000')
+    for pin in ('best', 'fits'):
+        burn.record_team_cooldown(pin, 60)
+    assert burn.check('claude', 0) == (False, 'team_account_exhausted')
+    assert burn.team_rotation_preview(0) == (False, 'no_team_account_with_measured_headroom')
+
+
+def test_sarvam_deducts_published_per_token_usage_from_seed_and_402_zeroes(tmp_path, monkeypatch):
+    collector = meter._module(SARVAM, 'sarvam_test')
+    transcripts = tmp_path / 'logs'
+    transcripts.mkdir()
+    ledger = tmp_path / 'ledger.jsonl'
+    path = transcripts / 'lane.jsonl'
+    path.with_suffix('.log').write_text('LAUNCH name=fixture model_alias=sarvam-glm-5.3\n')
+    path.write_text(json.dumps({'type': 'result', 'timestamp': '2027-01-15T08:00:00Z', 'session_id': 's',
+                                'uuid': 'once', 'model_usage_since_last_result': {'glm5.3': {
+                                    'inputTokens': 500_000, 'cacheCreationInputTokens': 500_000,
+                                    'cacheReadInputTokens': 1_000_000, 'outputTokens': 1_000_000}}},
+                               separators=(',', ':')) + '\n')  # ₹126 input + ₹20 cached + ₹390 output
+    os.utime(path, (NOW, NOW))
+    monkeypatch.setattr(meter, '_module', lambda *_: SimpleNamespace(
+        seed_spend=lambda start, stop, *, root: collector.seed_spend(start, stop, root=root, ledger=ledger)))
+    env = {'SARVAM_USAGE_TRANSCRIPTS': str(transcripts), 'PROXY_AGENT_STATE_DIR': str(tmp_path)}
+    seed = {'credit_seed': {'inr': 600, 'observed_at': NOW - 5}}
+    with pytest.raises(meter.MeterUnavailable, match='sarvam_credit_seed_unset'):
+        meter._sarvam({}, env, NOW)
+    data = meter._sarvam(seed, env, NOW)
+    assert data['remaining_inr'] == 64
+    burn = fixture_burn(tmp_path, sarvam=data)
+    assert burn.check('sarvam', 0) == (True, 'estimated_remaining_inr=64.0000')
+    assert route(burn, KIMI).reasons == ((KIMI, 'provisioned_throughput_unpriced'),)
+    assert not burn.check('sarvam', 1)[0]
+    burn.record_sarvam_usage()
+    assert burn.check('sarvam', 0) == (False, 'sarvam_awaiting_usage_settlement')
+    lane = worker.Lane.__new__(worker.Lane)
+    lane.job, lane.env = {'model': 'sarvam-glm-5.3'}, burn.env
+    monkeypatch.setattr(worker, 'Burn', lambda _: burn)
+    with (tmp_path / 'worker.log').open('w') as log:
+        lane.rotate_or_cool(402, 20, '', log)
+    assert burn.check('sarvam', 0) == (False, 'sarvam_balance_zero')
+    assert burn.cooldown('sarvam-105b', 'sarvam') == f'cooldown_until={NOW + 20}'
+    after_cooldown = meter.Burn(burn.env, now=NOW + 21)
+    assert not after_cooldown.cooldown('sarvam-105b', 'sarvam')
+    assert after_cooldown.check('sarvam', 0) == (False, 'sarvam_balance_zero')
+    assert meter._sarvam(seed, env, NOW + 21)['remaining_inr'] == 0
+    new_seed = {'credit_seed': {'inr': 20, 'observed_at': NOW + 21}}
+    assert meter._sarvam(new_seed, env, NOW + 22)['remaining_inr'] == 20
+    assert route(burn, KIMI).reasons == ((KIMI, 'provisioned_throughput_unpriced'),)
