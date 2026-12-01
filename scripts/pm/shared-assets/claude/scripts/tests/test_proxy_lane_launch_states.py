@@ -29,6 +29,8 @@ FAKE_CLAUDE = '''#!/usr/bin/env python3
 import json, os, sys, time
 prompt = sys.stdin.read()
 open(os.path.join(os.environ['HOME'], 'prompt-seen.txt'), 'w').write(prompt)
+with open(sys.argv[sys.argv.index('--settings') + 1]) as settings:
+    open(os.path.join(os.environ['HOME'], 'settings-seen.json'), 'w').write(settings.read())
 name = sys.argv[sys.argv.index('--name') + 1]
 time.sleep(float(os.environ.get('PROXY_TEST_SLEEP', '2.5')))
 block = {'lane': name, 'type': 'test', 'issue': 14461, 'pr': None, 'head': 'b' * 40, 'verdict': 'DONE', 'proof_links': [], 'next_stage': None, 'notes': 'ok'}
@@ -110,6 +112,20 @@ def test_a_launched_lane_goes_queued_running_done_and_its_result_block_reaches_t
     message = (home / 'messages').read_text()
     assert 'result=STRUCTURED verdict=DONE head=' + 'b' * 40 in message and 'RESULT DONE: finished' in message
     assert rows(tmp, 'proxy_relaunch') == [] and len(rows(tmp, 'proxy_run', 'obligation-resolve')) == 1
+
+
+@pytest.mark.parametrize('model, expected', [
+    ('claude-haiku-5-5', '7500000'),
+    ('gpt-6.1-terra', None),
+])
+def test_wait_bash_ceiling_is_overridden_only_in_claude_lane_settings(lab, model, expected):
+    done = launch(lab, 'proxy-test-wait-ceiling', '--model', model)
+    assert done.returncode == 0, done.stderr
+    settings = json.loads((lab[1] / 'settings-seen.json').read_text())
+    env = settings.get('env', {})
+    assert env.get('BASH_MAX_TIMEOUT_MS') == env.get('BASH_DEFAULT_TIMEOUT_MS') == expected
+    if expected:
+        assert int(expected) > 7200 * 1000
 
 
 def test_a_refused_launch_records_refused_and_queues_a_capacity_wait_relaunch_with_its_args(lab):

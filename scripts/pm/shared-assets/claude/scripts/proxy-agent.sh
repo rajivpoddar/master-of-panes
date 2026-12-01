@@ -3444,7 +3444,12 @@ if _native_fence:
           '(allow file-write-data (literal "/dev/null"))', sep="\n")
     for root in roots:
         print(f"(allow file-write* (subpath {json.dumps(root, ensure_ascii=False)}))")
-json.dump({"hooks": {"PreToolUse": keep},
+# Override the user settings in this lane's --settings file. Bash must give the
+# wait helper time to report its receipt before the harness times out (longest
+# documented helper deadline: 7200s). Leave other model routes unchanged.
+claude_timeout_env = ({"env": {"BASH_MAX_TIMEOUT_MS": "7500000", "BASH_DEFAULT_TIMEOUT_MS": "7500000"}}
+                      if sys.argv[4].startswith(("claude-", "ultra/claude-")) else {})
+json.dump({**claude_timeout_env, "hooks": {"PreToolUse": keep},
            "permissions": {"deny": deny},
            "sandbox": {
                "enabled": _fence_on and not _native_fence,
