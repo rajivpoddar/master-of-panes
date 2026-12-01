@@ -15,7 +15,7 @@ const fx = (name: string) => readFileSync(new URL(`./fixtures/agy/${name}.txt`, 
 
 function fakeAgy() {
   let now = 10_000;
-  const config: CtoPaneConfig = { paneId: "%7", session: "$2", windowName: "cto-agy", agyHome: "/fake/agy home", executable: "/fake/agy", launchCommand: "bash '/fake/agy home/.mop/launch-cto-agy.sh' --continue" };
+  const config: CtoPaneConfig = { paneId: "%7", session: "$2", agyHome: "/fake/agy home", executable: "/fake/agy", launchCommand: "bash '/fake/agy home/.mop/launch-cto-agy.sh' --continue" };
   const tracker = new CtoTurnTracker(() => now);
   const inputs = { screen: fx("idle"), dead: false, available: true, owned: true, command: "agy", restartFails: false };
   const commands: string[] = [];
@@ -99,20 +99,24 @@ test("fake agy: failed restart attempts consume the CTO budget and cooldown", as
 });
 
 
-test("real isolated tmux recovers a dead pane in place using the dedicated launcher command", async (t) => {
+test("real isolated tmux retains and recovers only CTO at 0:0.1 without changing PM", async (t) => {
   const scratch = realpathSync(mkdtempSync(join(tmpdir(), "cto agy tmux test-")));
   const socket = `mop-cto-health-test-${process.pid}`;
   const tmux = (...args: string[]) => execFileSync("tmux", ["-L", socket, "-f", "/dev/null", ...args], { encoding: "utf8", timeout: 3_000 });
-  tmux("new-session", "-d", "-s", "0", "/bin/sleep", "30");
+  tmux("new-session", "-d", "-s", "0", "-n", "heydonna-app", "/bin/sleep", "30");
   t.after(() => { tmux("kill-server"); }); // Only the socket created by this fixture.
-  const paneId = tmux("new-window", "-d", "-P", "-F", "#{pane_id}", "-t", "=0:", "-c", scratch,
-    "-n", "cto-agy", "/bin/sleep", "30").trim();
+  const pmState = () => tmux("display-message", "-t", "0:0.0", "-p", "#{pane_id}|#{pane_pid}|#{remain-on-exit}");
+  const originalPM = pmState();
+  const paneId = tmux("split-window", "-d", "-P", "-F", "#{pane_id}", "-t", "0:0.0", "-c", scratch,
+    "/bin/sleep", "30").trim();
+  assert.equal(tmux("display-message", "-t", "0:0.1", "-p", "#{pane_id}").trim(), paneId);
   const session = tmux("display-message", "-t", paneId, "-p", "#{session_id}").trim();
   const pid = tmux("display-message", "-t", paneId, "-p", "#{pane_pid}").trim();
-  tmux("set-option", "-w", "-t", paneId, "remain-on-exit", "on");
+  tmux("set-option", "-p", "-t", paneId, "remain-on-exit", "on");
+  assert.equal(pmState(), originalPM);
   process.kill(Number(pid), "SIGTERM");
   for (let i = 0; i < 30 && tmux("display-message", "-t", paneId, "-p", "#{pane_dead}").trim() !== "1"; i++) await setTimeout(20);
-  const base = { paneId, session, windowName: "cto-agy", agyHome: scratch, executable: "/bin/sleep", launchCommand: "/bin/sleep 20" };
+  const base = { paneId, session, agyHome: scratch, executable: "/bin/sleep", launchCommand: "/bin/sleep 20" };
   const run = async (command: string) => ({
     stdout: execFileSync("/bin/bash", ["-c", command.replace(/^tmux /, `tmux -L ${socket} `)], { encoding: "utf8", timeout: 3_000 }), stderr: "",
   });
@@ -129,4 +133,5 @@ test("real isolated tmux recovers a dead pane in place using the dedicated launc
   assert.ok(next.ok, JSON.stringify(next));
   assert.equal(next.snapshot.paneId, paneId);
   assert.notEqual(next.snapshot.pid, pid);
+  assert.equal(pmState(), originalPM);
 });

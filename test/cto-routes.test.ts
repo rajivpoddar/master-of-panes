@@ -44,10 +44,10 @@ function harness(overrides: Partial<CtoRouteDeps> = {}, opts: { screen?: string;
   registerCtoRoutes(app, {
     journal: new SendCustodyJournal(memoryStore()),
     tracker,
-    config: () => ({ paneId: "%7", session: "heydonna-app", windowName: "cto-agy", agyHome: "/x", launchCommand: "", executable: "/x/agy" }),
+    config: () => ({ paneId: "%7", session: "0", agyHome: "/x", launchCommand: "", executable: "/x/agy" }),
     readHookToken: async () => "fixture-token",
     verify: async () => fake.verifyOk
-      ? { ok: true, snapshot: { paneId: "%7", session: "heydonna-app", windowName: "cto-agy", currentPath: "/x", currentCommand: "agy", pid: "100", dead: false, inMode: false } }
+      ? { ok: true, snapshot: { paneId: "%7", session: "0", currentPath: "/x", currentCommand: "agy", pid: "100", dead: false, inMode: false } }
       : { ok: false, reason: "pane_unavailable", detail: "gone" },
     capture: async () => fake.screen,
     paste: async (_pane, text) => { fake.pastes.push(text); fake.screen = typed(text); return true; },

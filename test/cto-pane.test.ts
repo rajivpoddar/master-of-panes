@@ -4,7 +4,13 @@ import test from "node:test";
 import { loadCtoPaneConfig, parseEnvFile, verifyCtoPane, CTO_SLOT_ID } from "../src/ctoPane.js";
 import { verifyPaneIdentity } from "../src/paneIdentity.js";
 
-const cfg = { paneId: "%12", session: "ops", windowName: "cto-agy", agyHome: "/h/agy", launchCommand: "x", executable: "/h/bin/agy" };
+const pmPaneId = "%11";
+const pmHome = "/Users/rajiv/Downloads/projects/heydonna-app";
+const cfg = { paneId: "%12", session: "0", agyHome: "/h/.local/share/heydonna-cto-agy", launchCommand: "x", executable: "/h/bin/agy" };
+const ctoLine = (overrides: Partial<{ paneId: string; session: string; windowIndex: string; paneIndex: string; dead: string; cwd: string }> = {}) => {
+  const { paneId = cfg.paneId, session = cfg.session, windowIndex = "0", paneIndex = "1", dead = "0", cwd = cfg.agyHome } = overrides;
+  return `${paneId}|$2|${session}|${windowIndex}|${paneIndex}|${dead}|0|100|${dead === "1" ? "" : "agy"}|${cwd}`;
+};
 const run = (line: string | Error) => async () => {
   if (line instanceof Error) throw line;
   return { stdout: `${line}\n`, stderr: "" };
@@ -26,15 +32,29 @@ test("loadCtoPaneConfig: env wins over file; missing file is unconfigured", () =
   assert.equal(c.session, "ops");
 });
 
-test("verifyCtoPane: ok only for the pinned pane, session, window and cwd", async () => {
-  const ok = await verifyCtoPane(cfg, run("%12|$2|ops|1|cto-agy|0|0|100|agy|/h/agy"));
-  assert.equal(ok.ok, true);
+test("verifyCtoPane: accepts pinned 0:0.1 regardless of the shared window name", async () => {
+  const ok = await verifyCtoPane(cfg, run(ctoLine()));
+  assert.ok(ok.ok);
+  assert.equal(ok.snapshot.paneId, cfg.paneId);
+});
+
+test("verifyCtoPane: refuses pane 0 even when the PM ID is mispinned and cwd matches AGY_HOME", async () => {
+  const pm = run(ctoLine({ paneId: pmPaneId, paneIndex: "0" }));
+  const r = await verifyCtoPane({ ...cfg, paneId: pmPaneId }, pm);
+  assert.ok(!r.ok);
+  assert.equal(r.reason, "identity_mismatch");
+  assert.match(r.detail, /pane 0/);
+});
+
+test("verifyCtoPane: rejects mismatched IDs, session, location and cwd and handles missing/dead probes", async () => {
   const cases: Array<[string, string]> = [
-    ["%13|$2|ops|1|cto-agy|0|0|100|agy|/h/agy", "identity_mismatch"],
-    ["%12|$2|other|1|cto-agy|0|0|100|agy|/h/agy", "identity_mismatch"],
-    ["%12|$2|ops|1|heydonna-app|0|0|100|claude|/h/agy", "identity_mismatch"],
-    ["%12|$2|ops|1|cto-agy|0|0|100|agy|/Users/rajiv/Downloads/projects/heydonna-app", "identity_mismatch"],
-    ["%12|$2|ops|1|cto-agy|1|0|100|agy|/h/agy", "pane_unavailable"],
+    [ctoLine({ paneId: pmPaneId, paneIndex: "0", cwd: pmHome }), "identity_mismatch"],
+    [ctoLine({ paneId: "%13" }), "identity_mismatch"],
+    [ctoLine({ session: "other" }), "identity_mismatch"],
+    [ctoLine({ windowIndex: "4" }), "identity_mismatch"],
+    [ctoLine({ paneIndex: "2" }), "identity_mismatch"],
+    [ctoLine({ cwd: pmHome }), "identity_mismatch"],
+    [ctoLine({ dead: "1" }), "pane_unavailable"],
     ["garbage", "pane_unavailable"],
   ];
   for (const [line, reason] of cases) {
@@ -60,10 +80,30 @@ test("CTO pseudo-slot is rejected by the PM/dev identity verifier", async () => 
   if (!r.ok) assert.equal(r.reason, "unknown_slot");
 });
 
-test("verifyCtoPane: recognizes session ID and admits only a pinned dead pane to health", async () => {
-  const dead = run("%12|$2|ops|1|cto-agy|1|0|100||/h/agy");
-  const r = await verifyCtoPane({ ...cfg, session: "$2" }, dead, undefined, true);
+test("verifyCtoPane: recognizes session ID and admits a pinned dead pane to health", async () => {
+  const r = await verifyCtoPane({ ...cfg, session: "$2" }, run(ctoLine({ dead: "1" })), undefined, true);
   assert.ok(r.ok && r.snapshot.dead);
-  const pm = await verifyCtoPane({ ...cfg, session: "$2" }, run("%12|$2|0|0|cto-agy|0|0|100|agy|/h/agy"));
-  assert.equal(pm.ok, false);
+});
+
+test("verifyPaneIdentity(0): direct lookup and shared-window fallback resolve only the PM checkout", async () => {
+  for (const useFallback of [false, true]) {
+    const probes: string[] = [];
+    const pm = await verifyPaneIdentity(0, async (command) => {
+      probes.push(command);
+      if (command.startsWith("tmux display-message -t 0:0.0 ")) {
+        if (useFallback) return { stdout: "", stderr: "" };
+        return { stdout: `${pmPaneId}|${pmHome}\n`, stderr: "" };
+      }
+      if (command.startsWith("tmux list-panes -t 0:0 ")) {
+        return { stdout: `${pmPaneId}|${pmHome}\n${cfg.paneId}|${cfg.agyHome}\n`, stderr: "" };
+      }
+      if (command === `git -C '${pmHome}' rev-parse --show-toplevel`) return { stdout: `${pmHome}\n`, stderr: "" };
+      if (command === `git -C '${cfg.agyHome}' rev-parse --show-toplevel`) throw new Error("not a git repository");
+      assert.fail(`unexpected probe: ${command}`);
+    });
+    assert.ok(pm.ok, JSON.stringify(pm));
+    assert.equal(pm.snapshot.paneId, pmPaneId);
+    assert.equal(pm.snapshot.address, "0:0.0");
+    assert.equal(probes.some((command) => command.startsWith(`git -C '${cfg.agyHome}' `)), useFallback);
+  }
 });

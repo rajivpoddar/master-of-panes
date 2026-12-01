@@ -1,13 +1,11 @@
 /**
- * CTO (agy) managed pane. Rajiv D0AMF0XE6TS thread 1796105846.951199, ts 1796133620.034579.
+ * CTO (agy) managed pane. Rajiv D0AMF0XE6TS thread 1796105846.951199, ts 1796142656.217889.
  *
- * The CTO runs the Antigravity CLI (`agy`) in its OWN tmux window (`cto-agy`) and its OWN working
- * directory (AGY_HOME), never in window 0:0. That keeps `verifyPaneIdentity()` (slot 0 = the single
- * `heydonna-app` match in 0:0) untouched: the CTO pane can never be confused with, or counted as, a
- * PM/dev pane, and the PM input path (rule 50) is not involved here at all.
+ * The CTO runs agy at 0:0.1, next to PM at 0:0.0. AGY_HOME is outside the PM checkout and is
+ * not a git repository, so `verifyPaneIdentity(0)` still finds only the PM's `heydonna-app` pane.
  *
- * Identity is the immutable tmux pane id pinned in an env file, plus session, window name and cwd.
- * There is no git-toplevel check because AGY_HOME is deliberately not a git repository.
+ * Identity is the immutable tmux pane id pinned in an env file, plus session, window/pane indexes
+ * and cwd. The shared window's name is not an identity check.
  *
  * `CTO_SLOT_ID` (9) is a pseudo-slot used ONLY for custody rows and event logging. It is outside
  * `slotParamSchema` (0..8), so no existing `/slots/:n` route can ever address it.
@@ -21,7 +19,6 @@ import { commandTimeout } from "./paneIdentity.js";
 import { execShell } from "./asyncCommand.js";
 
 export { CTO_SLOT_ID } from "./slotConfig.js";
-export const CTO_WINDOW_NAME = "cto-agy";
 export const CTO_SLACK_USER_ID = "U0BNFGX2UAX";
 export const CTO_AGENT_COMMAND = "agy";
 
@@ -29,7 +26,6 @@ export type CtoPaneConfig = {
   /** Immutable tmux pane id, e.g. %12. Empty until the cutover writes the env file. */
   paneId: string;
   session: string;
-  windowName: string;
   /** Working directory of the agy process (not a git repo). */
   agyHome: string;
   /** Shell command that (re)launches agy in the pane. */
@@ -41,7 +37,6 @@ export type CtoPaneConfig = {
 export type CtoPaneSnapshot = {
   paneId: string;
   session: string;
-  windowName: string;
   currentPath: string;
   currentCommand: string;
   pid: string;
@@ -92,7 +87,6 @@ export function loadCtoPaneConfig(
     executable,
     paneId: (env.CTO_TMUX_PANE || file.CTO_TMUX_PANE || "").trim(),
     session: (env.CTO_TMUX_SESSION || file.CTO_TMUX_SESSION || "").trim(),
-    windowName: CTO_WINDOW_NAME,
     agyHome,
     launchCommand: env.MOP_CTO_LAUNCH_COMMAND || file.MOP_CTO_LAUNCH_COMMAND
       || `env AGY_BIN=${ctoShellQuote(executable)} MOP_PORT=${ctoShellQuote(env.MOP_PORT || file.MOP_PORT || "3100")} /bin/bash ${ctoShellQuote(resolve(agyHome, ".mop/launch-cto-agy.sh"))} --continue`,
@@ -105,8 +99,8 @@ export function ctoShellQuote(value: string): string {
 
 /**
  * Verify the pinned CTO pane. Fail closed: the immutable pane id must still exist and report the
- * configured session, the `cto-agy` window name and AGY_HOME as its cwd, and must not be in the
- * PM/dev window. Never falls back to a scan, so it cannot match a PM or dev pane.
+ * configured session, window 0, pane 1 and AGY_HOME as its cwd. Pane 0 is never allowed, even
+ * if its ID was pinned by mistake. The probe never falls back to a scan.
  */
 export async function verifyCtoPane(
   config: CtoPaneConfig,
@@ -122,7 +116,7 @@ export async function verifyCtoPane(
   let line: string;
   try {
     const result = await runShell(
-      `tmux display-message -t ${ctoShellQuote(config.paneId)} -p '#{pane_id}|#{session_id}|#{session_name}|#{window_index}|#{window_name}|#{pane_dead}|#{pane_in_mode}|#{pane_pid}|#{pane_current_command}|#{?pane_dead,#{pane_start_path},#{pane_current_path}}'`,
+      `tmux display-message -t ${ctoShellQuote(config.paneId)} -p '#{pane_id}|#{session_id}|#{session_name}|#{window_index}|#{pane_index}|#{pane_dead}|#{pane_in_mode}|#{pane_pid}|#{pane_current_command}|#{?pane_dead,#{pane_start_path},#{pane_current_path}}'`,
       { timeout },
     );
     line = result.stdout.trimEnd().split(/\r?\n/, 1)[0] ?? "";
@@ -137,21 +131,21 @@ export async function verifyCtoPane(
   if (fields.length < 10) {
     return { ok: false, reason: "pane_unavailable", detail: `CTO pane ${config.paneId} returned a malformed identity` };
   }
-  const [paneId, sessionId, session, windowIndex, windowName, dead, inMode, pid, command] = fields;
-  const currentPath = fields.slice(9).join("|");
+  const [paneId, sessionId, session, windowIndex, paneIndex, dead, inMode, pid, command, ...pathParts] = fields;
+  const currentPath = pathParts.join("|");
   if (paneId !== config.paneId) {
     return { ok: false, reason: "identity_mismatch", detail: `pane id ${paneId} != pinned ${config.paneId}` };
   }
   if (session !== config.session && sessionId !== config.session) {
     return { ok: false, reason: "identity_mismatch", detail: `session ${session} != pinned ${config.session}` };
   }
-  if (windowIndex === "0" && session === "0") {
-    return { ok: false, reason: "identity_mismatch", detail: "CTO cannot occupy the PM window" };
+  if (paneIndex === "0") {
+    return { ok: false, reason: "identity_mismatch", detail: "CTO cannot occupy pane 0" };
   }
-  if (windowName !== config.windowName) {
-    return { ok: false, reason: "identity_mismatch", detail: `window ${windowName} != ${config.windowName}` };
+  if (windowIndex !== "0" || paneIndex !== "1") {
+    return { ok: false, reason: "identity_mismatch", detail: `window/pane ${windowIndex}.${paneIndex} != 0.1` };
   }
-  if (!/^[01]$/.test(dead) || !/^[01]$/.test(inMode) || !/^\d+$/.test(pid) || !/^\d+$/.test(windowIndex)) {
+  if (!/^[01]$/.test(dead) || !/^[01]$/.test(inMode) || !/^\d+$/.test(pid)) {
     return { ok: false, reason: "pane_unavailable", detail: "CTO pane process state is unreadable" };
   }
   if (dead === "1" && !includeDead) return { ok: false, reason: "pane_unavailable", detail: `CTO pane ${config.paneId} is dead` };
@@ -159,5 +153,5 @@ export async function verifyCtoPane(
   if (normalized !== resolve(config.agyHome)) {
     return { ok: false, reason: "identity_mismatch", detail: `cwd ${normalized || "empty"} != ${resolve(config.agyHome)}` };
   }
-  return { ok: true, snapshot: { paneId, session, windowName, currentPath: normalized, currentCommand: command, pid, dead: dead === "1", inMode: inMode === "1" } };
+  return { ok: true, snapshot: { paneId, session, currentPath: normalized, currentCommand: command, pid, dead: dead === "1", inMode: inMode === "1" } };
 }

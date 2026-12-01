@@ -4,7 +4,7 @@
 
 | Role | Slack identity | Intake | Destination |
 |---|---|---|---|
-| CTO | Existing `U0BNFGX2UAX` | Dedicated CTO Socket Mode connection in the Mac bridge, plus explicit mentions visible to the PM bridge | MoP `/cto/send` → pinned `cto-agy` window |
+| CTO | Existing `U0BNFGX2UAX` | Dedicated CTO Socket Mode connection in the Mac bridge, plus explicit mentions visible to the PM bridge | MoP `/cto/send` → pinned pane `0:0.1` |
 | Pushya | Distinct verified `SLACK_PUSHYA_USER_ID` | Superproofer `com.heydonna.browser-owner-bridge` | Existing Social Media Codex Desktop chat `01a11e3d-d8bb-73c1-8593-8ff56019d842` |
 | PM | Existing `U0ALEAYCAUT` | Existing Mac `com.heydonna.slack-bridge` PM connection and outbox | Existing PM pane; no hook, input, pause, or gating change |
 
@@ -30,17 +30,21 @@ python3 -I scripts/slack-cutover/install-cto-agy.py "$CTO_WORKSPACE"
 
 ## 2. Switch only after PM confirmation
 
-1. With the approved `AGENTS.md` in the dedicated workspace, create a new `cto-agy` window **outside `0:0`**. Enable that window’s `remain-on-exit` before starting the dedicated launcher; record tmux's `%…` pane ID, `$…` session ID, `AGY_HOME` and `AGY_BIN` in `~/.config/heydonna/cto-tmux-pane.env` (0600). Set `MOP_PORT` in the launcher environment only if it is not 3100. Do not install a second Mac CTO listener.
+1. With the approved `AGENTS.md` in the dedicated workspace, use the existing pane `0:0.1` for CTO. PM stays at `0:0.0`; the tail pane has moved to window 4. Confirm pane 1 is available for CTO before respawning it. Set `remain-on-exit` only on the CTO pane; record tmux's `%…` pane ID, `$…` session ID, `AGY_HOME` and `AGY_BIN` in `~/.config/heydonna/cto-tmux-pane.env` (0600). Keep `AGY_HOME` outside the PM checkout. Set `MOP_PORT` in the launcher environment only if it is not 3100. Do not install a second Mac CTO listener.
 
 ```bash
-# Mac; variables from preparation, now authorized to create only the CTO window.
+# Mac; CTO_WORKSPACE from preparation, after confirming 0:0.1 is the CTO pane.
+set -euo pipefail
+umask 077
 AGY_BIN=$(command -v agy)
 PANE_ENV="$HOME/.config/heydonna/cto-tmux-pane.env"
-test -x "$AGY_BIN" && test ! -e "$PANE_ENV"
-! tmux list-windows -t '=0' -F '#{window_name}' | grep -Fx 'cto-agy' || exit 1
-CTO_PANE=$(tmux new-window -P -F '#{pane_id}' -d -t '=0:' -n cto-agy -c "$CTO_WORKSPACE" /bin/sleep 300)
+test -x "$AGY_BIN"
+test ! -e "$PANE_ENV"
+CTO_PANE=$(tmux display-message -t '0:0.1' -p '#{pane_id}')
+[[ "$CTO_PANE" =~ ^%[0-9]+$ ]]
+[[ $(tmux display-message -t "$CTO_PANE" -p '#{session_name}:#{window_index}.#{pane_index}') == '0:0.1' ]]
 CTO_SESSION=$(tmux display-message -t "$CTO_PANE" -p '#{session_id}')
-tmux set-option -w -t "$CTO_PANE" remain-on-exit on
+tmux set-option -p -t "$CTO_PANE" remain-on-exit on
 tmux respawn-pane -k -t "$CTO_PANE" -c "$CTO_WORKSPACE" /usr/bin/env "AGY_BIN=$AGY_BIN" "MOP_PORT=${MOP_PORT:-3100}" /bin/bash "$CTO_WORKSPACE/.mop/launch-cto-agy.sh"
 printf "CTO_TMUX_PANE='%s'\nCTO_TMUX_SESSION='%s'\nAGY_HOME='%s'\nAGY_BIN='%s'\nMOP_PORT='%s'\n" "$CTO_PANE" "$CTO_SESSION" "$CTO_WORKSPACE" "$AGY_BIN" "${MOP_PORT:-3100}" > "$PANE_ENV"
 ```
@@ -53,5 +57,5 @@ printf "CTO_TMUX_PANE='%s'\nCTO_TMUX_SESSION='%s'\nAGY_HOME='%s'\nAGY_BIN='%s'\n
 ## 3. Rollback
 
 - Disable the new CTO socket and Pushya listener before returning the old CTO app consumer to Superproofer. Restore the old Mac bridge runtime/config and PM settings without replaying mailbox events. Keep MoP/bridge DBs (`cto_deliveries` and MoP custody), the dedicated pane, and Pushya’s spool and browser state. The bridge startup attestation must match the rollback version.
-- Restore the prior role and Desktop automation configuration, preserving state and schedules. Only then start the old named Superproofer CTO listener. A removed pane may need an operator to provision a new immutable ID; never retarget to a login shell or the PM window.
+- Restore the prior role and Desktop automation configuration, preserving state and schedules. Only then start the old named Superproofer CTO listener. A removed pane may need an operator to provision a new immutable ID at `0:0.1`; never retarget to a login shell or the PM pane `0:0.0`.
 - Reconcile the exact source tuple before any manual recovery. Retry only proven zero-effect rows using the same key. `started`, `ambiguous`, digest mismatch and missing custody are not delivery and are not authority to replay. Read the original event in Slack if a row cannot be proven delivered.
