@@ -351,6 +351,12 @@ def git(repo, *argv):
     return capture(['git', '-C', str(repo), *argv], timeout=120, env=env, check=True).stdout.strip()
 
 
+def tmux_session(env):
+    """new-window -t needs "<session>:" so a bare "0" is not read as window index 0 (in use)."""
+    session = env.get('PROXY_AGENT_TMUX_SESSION', '0')
+    return session if ':' in session else session + ':'
+
+
 def cwd_for(args, req):
     if args.resume:
         return args.cwd
@@ -608,7 +614,7 @@ def start(args, req, argv, handoff):
     job_dir = Path(job['dir'])
     handoff.append(job_dir)  # tmux may create the pane even if its reply is lost
     try:
-        pane = capture(['tmux', 'new-window', '-d', '-P', '-F', '#{pane_id}', '-t', env.get('PROXY_AGENT_TMUX_SESSION', '0'),
+        pane = capture(['tmux', 'new-window', '-d', '-P', '-F', '#{pane_id}', '-t', tmux_session(env),
                         '-n', label, '-c', str(cwd), command], env=env, check=True).stdout.strip()
         if not re.fullmatch(r'%\d+', pane):
             raise ValueError('pane_unavailable')

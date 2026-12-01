@@ -463,3 +463,9 @@ def test_recorded_launch_shapes_with_controlled_availability(record, replay, tmp
             assert pool_of(v2_model) in {'codex', 'ultra', 'opencode', 'sarvam'}
     else:
         assert v2_rc in {73, 74, 75, 76}
+
+
+def test_tmux_session_target_never_names_window_index():
+    assert launcher.tmux_session({}) == '0:'
+    assert launcher.tmux_session({'PROXY_AGENT_TMUX_SESSION': 'main'}) == 'main:'
+    assert launcher.tmux_session({'PROXY_AGENT_TMUX_SESSION': '0:3'}) == '0:3'
