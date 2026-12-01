@@ -79,6 +79,21 @@ def test_grok_ceiling_must_be_a_positive_int(tmp_path, monkeypatch):
     assert burn.check('grok', 0) == (False, 'grok_weekly_usage_unavailable')
 
 
+def test_refresh_unseeded_sarvam_is_disabled_not_failure(tmp_path, monkeypatch):
+    monkeypatch.setattr(meter, 'POOLS', ('sarvam',))
+    monkeypatch.setattr(meter.subprocess, 'run', lambda *a, **kw: SimpleNamespace(returncode=1))
+    config = tmp_path / 'policy.json'
+    cache = tmp_path / 'cache.json'
+    env = {'PROXY_BURN_V2_CONFIG': str(config), 'PROXY_BURN_V2_CACHE': str(cache)}
+    config.write_text(json.dumps({'pools': {'sarvam': {'credit_seed': None}}}))
+    assert meter.refresh(env) == 0
+    assert json.loads(cache.read_text())['pools']['sarvam'] == {'error': 'sarvam_credit_seed_unset'}
+    assert meter.Burn(env).check('sarvam', 0)[0] is False
+    config.write_text(json.dumps({'pools': {'sarvam': {'credit_seed': 'invalid'}}}))
+    assert meter.refresh(env) == 1
+    assert json.loads(cache.read_text())['pools']['sarvam'] == {'error': 'sarvam_credit_seed_invalid'}
+
+
 def test_idle_session_window_is_not_a_missing_meter():
     # The usage endpoint emits no 5h row while no window is open; a fresh weekly row proves the account is idle.
     weekly = {'ts': NOW, 'pct': 61, 'reset': NOW + 86400}

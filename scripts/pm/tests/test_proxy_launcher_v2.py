@@ -24,6 +24,77 @@ from proxy_launcher import parse
 from proxy_pools import GROK, INK, OC, OPUS, SOL, SONNET, TERRA, ULTRA, Request, decide, model_arg, pool_of, policy_reason, resolved_type
 
 
+def test_default_shim_resume_ownership_and_queue_parity(tmp_path, monkeypatch):
+    scripts = tmp_path / '.local/share/master-of-panes/current/scripts/pm/proxy-launcher-v2'
+    scripts.mkdir(parents=True)
+    installed = tmp_path / '.claude/scripts'
+    installed.mkdir(parents=True)
+    default = installed / 'proxy-agent.sh'
+    shutil.copy2(LEGACY / 'phase-d/proxy-agent.sh', default)
+    for name in ('proxy-agent-v2.sh', 'proxy_dispatch.py'):
+        shutil.copy2(SCRIPT_DIR / name, scripts / name)
+    shim = scripts / 'proxy-agent-v2.sh'
+    legacy = installed / 'proxy-agent.sh.v1'
+    legacy.write_text('#!/bin/sh\nprintf "v1:%s\\n" "$*"\n')
+    legacy.chmod(0o700)
+    (scripts / 'proxy_launcher.py').write_text('import sys\nprint("v2:" + " ".join(sys.argv[1:]))\n')
+    runs = tmp_path / 'runs'
+    env = {**os.environ, 'HOME': str(tmp_path), 'PROXY_AGENT_RUN_STATE_DIR': str(runs)}
+    env.pop('PROXY_LAUNCHER_V2', None)
+    def manifest(name, **values):
+        path = runs / name / 'manifest.json'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({'name': name, **values}))
+    def invoke(*args):
+        return subprocess.run([str(default), *args], env=env, text=True, capture_output=True, timeout=5)
+    assert invoke('builder', 'brief').stdout.strip() == 'v2:builder brief'
+    manifest('legacy-auto', model='auto')
+    manifest('legacy-worktree', cwd='/tmp/legacy-worktree', model='old-model')
+    assert invoke('--resume', 'legacy-auto').stdout.strip() == 'v1:--resume legacy-auto'
+    assert invoke('builder', 'brief', '--resume', 'legacy-worktree', '--model', 'old-model').stdout.strip() == (
+        'v1:builder brief --resume legacy-worktree --model old-model')
+    manifest('modern', launcher_v2='/tmp/proxy-agent-v2.sh', model_arg='exact-model')
+    assert invoke('--resume', 'modern').stdout.strip() == 'v2:--resume modern --model exact-model'
+    result = invoke('--resume', 'missing')
+    assert result.returncode == 2 and 'unreadable_or_invalid_resume_manifest' in result.stderr
+    result = invoke('--resume', 'modern', '--model', 'other')
+    assert result.returncode == 2 and 'resume_model_mismatch' in result.stderr
+
+    spec = importlib.util.spec_from_file_location('phase_d_drain', SCRIPT_DIR / 'proxy-queue-drain.py')
+    drain = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(drain)
+    monkeypatch.setattr(drain, 'LAUNCHER', str(default))
+    monkeypatch.setattr(drain, 'V2_SHIM', shim)
+    monkeypatch.setattr(drain, 'STATE_DIR', tmp_path / 'drain')
+    monkeypatch.setattr(drain, 'lane_running', lambda _: None)
+    monkeypatch.setitem(drain._MODS, 'pre', SimpleNamespace(live_lanes=lambda _: []))
+    monkeypatch.setitem(drain._MODS, 'v2', SimpleNamespace(evaluate=lambda req, **_: (
+        SimpleNamespace(model='v2-pick') if req.model == 'auto' else None)))
+    entry = {'cmd': f'env PROXY_AGENT_NAME=queued {default} builder brief', 'name': 'queued',
+             'cwd': str(tmp_path), 'priority': 'P2', 'model': '', 'type': 'builder'}
+    assert drain.validate(entry) is None
+    assert drain.Capacity('', env).headroom(entry) == (True, 'burn_headroom:v2-pick')
+    def popen(args, **kwargs):
+        result = subprocess.run(args, env=kwargs['env'], capture_output=True, text=True, timeout=5)
+        assert result.stdout.strip() == 'v2:builder brief'
+        assert kwargs['env']['PROXY_LAUNCHER_QUEUE_REPLAY'] == '1'
+        return SimpleNamespace(pid=123, poll=lambda: 75)
+    assert drain.launch(entry, env, popen=popen)[0] == 'refused'
+
+    drain_entry = installed / 'proxy-queue-drain.py'
+    shutil.copy2(LEGACY / 'phase-d/drain/proxy-queue-drain.py', drain_entry)
+    (scripts / 'proxy-queue-drain.py').write_text('print("v2 drain")\n')
+    (installed / 'proxy-queue-drain.py.v1').write_text('print("v1 drain")\n')
+    def drain_version():
+        return subprocess.check_output([sys.executable, '-I', str(drain_entry)], env=env, text=True, timeout=5).strip()
+    assert drain_version() == 'v2 drain'
+    replacement = default.with_suffix('.next')
+    shutil.copy2(legacy, replacement)
+    replacement.replace(default)
+    assert invoke('builder', 'brief').stdout.strip() == 'v1:builder brief'
+    assert drain_version() == 'v1 drain'
+
+
 def fast_spark(_live):
     return True, 'spark_throughput_ok'
 
@@ -391,7 +462,7 @@ def replay(tmp_path):
             p = stubs / name
             p.write_text('#!/bin/bash\n' + text + '\n')
             p.chmod(0o700)
-        for name in ('proxy-agent.sh', 'proxy-agent-v2.sh', 'proxy_launcher.py', 'proxy_pools.py', 'proxy_burn.py',
+        for name in ('proxy-agent.sh', 'proxy-agent-v2.sh', 'proxy_dispatch.py', 'proxy_launcher.py', 'proxy_pools.py', 'proxy_burn.py',
                      'proxy-run-state.py', 'proxy-burn-shadow.py'):
             source = SCRIPT_DIR / name if (SCRIPT_DIR / name).is_file() else LEGACY / name
             shutil.copy2(source, scripts / name)
@@ -414,7 +485,7 @@ def replay(tmp_path):
 
         def run(version, argv, extra):
             state['version'] = version
-            result = subprocess.run([str(scripts / 'proxy-agent-v2.sh'), *argv], cwd=tmp_path,
+            result = subprocess.run([str(scripts / ('proxy-agent.sh' if version == 1 else 'proxy-agent-v2.sh')), *argv], cwd=tmp_path,
                                     env={**env, **extra, 'PROXY_LAUNCHER_V2': str(version - 1)},
                                     capture_output=True, text=True, timeout=40)
             assert not (tmp_path / 'runs').exists()

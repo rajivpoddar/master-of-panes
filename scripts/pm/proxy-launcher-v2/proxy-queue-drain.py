@@ -98,13 +98,21 @@ def pre():
     return _MODS['pre']
 
 
+def dispatch():
+    if 'dispatch' not in _MODS:
+        _MODS['dispatch'] = load(SCRIPTS / 'proxy_dispatch.py', 'proxy_dispatch')
+    return _MODS['dispatch']
+
+
 def v2_argv(entry, env):
     routed = dict(env)
-    routed.pop('PROXY_LAUNCHER_V2', None)  # opt-in belongs to the row, never to the drainer
+    routed.pop('PROXY_LAUNCHER_V2', None)
     argv = []
     if entry.get('cmd'):
         saved, _, argv = parse_cmd(entry['cmd'])
         routed.update(saved)
+    owner, argv = dispatch().route(argv, routed)
+    routed['PROXY_LAUNCHER_V2'] = '1' if owner == 'v2' else '0'
     # Queue ordering verified the priority through the existing ready-pool policy.
     if entry.get('priority') == 'P0' and routed.get('PROXY_LAUNCHER_V2') == '1':
         ref = next((str(n) for n in (entry.get('issue'), entry.get('pr')) if str(n or '').isdigit()), '')
@@ -117,15 +125,14 @@ def v2_request(entry, env, argv):
     if 'v2' not in _MODS:
         _MODS['v2'] = load(SCRIPTS / 'proxy_launcher.py', 'proxy_launcher')
     from proxy_pools import Request, resolved_type
+    option = dispatch().option
     brief_pathname = entry.get('brief') or (argv[1] if len(argv) > 1 and not argv[0].startswith('--') else '')
-    brief = brief_head(brief_pathname, 65536)
+    brief = brief_head(str(Path(entry.get('cwd') or '.') / brief_pathname), 65536) if brief_pathname else ''
     role = resolved_type(entry.get('type', '') or (argv[0] if argv else ''), brief)
-    rung = 1
-    if '--rung' in argv:
-        idx = argv.index('--rung') + 1
-        if idx < len(argv) and argv[idx] in ('1', '2', '3'):
-            rung = int(argv[idx])
-    return Request(role, model_of(argv) or 'auto', rung, brief, env, bool(entry.get('resume')))
+    rung = option(argv, '--rung') or '1'
+    if rung not in ('1', '2', '3'):
+        raise ValueError('invalid_rung')
+    return Request(role, option(argv, '--model') or 'auto', int(rung), brief, env, bool(option(argv, '--resume')))
 
 
 def now_iso():
@@ -195,8 +202,13 @@ def validate(entry):
         env, launcher, argv = parse_cmd(entry['cmd'])
     except ValueError as exc:
         return str(exc) or 'cmd_unparseable'
-    expected = V2_SHIM if env.get('PROXY_LAUNCHER_V2') == '1' else LAUNCHER
-    if os.path.realpath(launcher) != os.path.realpath(expected):
+    known = {os.path.realpath(LAUNCHER), os.path.realpath(V2_SHIM)}
+    release_root = HOME / '.local/share/master-of-panes/releases'
+    path = Path(launcher)
+    parts = path.relative_to(release_root).parts if path.is_relative_to(release_root) else ()
+    old_v2 = (len(parts) == 5 and re.fullmatch(r'[0-9a-f]{40}', parts[0])
+              and parts[1:] == ('scripts', 'pm', 'proxy-launcher-v2', V2_SHIM.name))
+    if os.path.realpath(launcher) not in known and not old_v2:
         return 'launcher_mismatch'
     for k, v in env.items():
         if not ENV_OK.match(k) or ENV_BAD.search(k):
@@ -458,9 +470,12 @@ class Capacity:
         """(ok, why). ok is True/False; why names the full pool or `unknown_pool` (launcher decides)."""
         if self.lanes is None:
             return False, 'ps_unavailable'
-        env, argv = v2_argv(entry, self.env)
-        if env.get('PROXY_LAUNCHER_V2') == '1':
-            req = v2_request(entry, env, argv)
+        try:
+            env, argv = v2_argv(entry, self.env)
+            req = v2_request(entry, env, argv) if env['PROXY_LAUNCHER_V2'] == '1' else None
+        except (OSError, ValueError) as exc:
+            return False, 'launcher_route_refused:' + str(exc)
+        if req is not None:
             v2 = _MODS['v2']
             decision = v2.evaluate(req, env=env, name=self.exclude, ps_text=self.ps_text, offer=False)
             if decision.model:
@@ -673,9 +688,14 @@ def all_pools_full(log):
 
 
 def launch(entry, env, popen=subprocess.Popen, sleep=time.sleep, clock=time.time):
-    """Run the row's exact command detached; return ('running'|'refused'|'pending'|'failed', detail)."""
-    _, launcher, _ = parse_cmd(entry['cmd'])
-    routed, argv = v2_argv(entry, env)
+    """Replay the row through the current dispatcher; return (state, detail)."""
+    try:
+        routed, argv = v2_argv(entry, env)
+    except (OSError, ValueError) as exc:
+        return 'failed', 'launcher_route_refused:' + str(exc)
+    # Stored launcher paths are custody metadata, not the executable. Always use
+    # this release's shim, even for rows created by an older release.
+    launcher = str(V2_SHIM)
     STATE_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
     log_path = STATE_DIR / f"launch-{entry['name']}.log"
     logf = open(log_path, 'ab')

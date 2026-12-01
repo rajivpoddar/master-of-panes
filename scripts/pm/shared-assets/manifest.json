@@ -859,6 +859,24 @@
       "source_path": "claude/scripts/mop.py"
     },
     {
+      "canonical_target": "/Users/rajiv/.claude/scripts/proxy-queue-drain.py",
+      "dependencies": [],
+      "dependency_status": "closed",
+      "mode": 420,
+      "ownership_class": "shared-claude-proxy-launcher",
+      "sha256": "9c7d74154da36a23c60bd2d438c5c310955eca076809f2d875ef5ca11220e1c4",
+      "source_path": "claude/scripts/phase-d/drain/proxy-queue-drain.py"
+    },
+    {
+      "canonical_target": "/Users/rajiv/.claude/scripts/proxy-agent.sh",
+      "dependencies": [],
+      "dependency_status": "closed",
+      "mode": 493,
+      "ownership_class": "shared-claude-proxy-launcher",
+      "sha256": "2aff4ea3fd6f34f2e44b51eb80d71627415553dc6a3dd111d7f64dc3c69ce471",
+      "source_path": "claude/scripts/phase-d/proxy-agent.sh"
+    },
+    {
       "canonical_target": "/Users/rajiv/.claude/scripts/pi-lane/claude",
       "dependencies": [],
       "dependency_status": "closed",
@@ -1165,15 +1183,6 @@
       "source_path": "claude/scripts/proxy-agent-stream.py"
     },
     {
-      "canonical_target": "/Users/rajiv/.claude/scripts/proxy-agent.sh",
-      "dependencies": [],
-      "dependency_status": "closed",
-      "mode": 493,
-      "ownership_class": "shared-claude-proxy-launcher",
-      "sha256": "08ff01eee175b7960e976e56c7bc6ebead9d6841ee05d09432d61e8b20688274",
-      "source_path": "claude/scripts/proxy-agent.sh"
-    },
-    {
       "canonical_target": "/Users/rajiv/.claude/scripts/proxy-burn-shadow.py",
       "dependencies": [],
       "dependency_status": "closed",
@@ -1235,15 +1244,6 @@
       "ownership_class": "shared-claude-proxy-launcher",
       "sha256": "0190359396335fa390e9fd56ce9d6484d1075f2b95f4152d4a8ac090518b820c",
       "source_path": "claude/scripts/proxy-preempt.py"
-    },
-    {
-      "canonical_target": "/Users/rajiv/.claude/scripts/proxy-queue-drain.py",
-      "dependencies": [],
-      "dependency_status": "closed",
-      "mode": 420,
-      "ownership_class": "shared-claude-proxy-launcher",
-      "sha256": "12ffe52557c4a73a51a7e9f96a86b7db078ac14a058926c1f564ff827cc2b893",
-      "source_path": "claude/scripts/proxy-queue-drain.py"
     },
     {
       "canonical_target": "/Users/rajiv/.claude/scripts/proxy-review-cap.py",

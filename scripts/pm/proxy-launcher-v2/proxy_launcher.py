@@ -446,6 +446,12 @@ def parse(argv, env):
 
 def hydrate(args, env):
     if args.resume:
+        # Recheck ownership and pin after acquiring the lane lock; the shim's
+        # earlier decision alone cannot protect against a changed manifest.
+        from proxy_dispatch import route
+        owner, _ = route(['--resume', args.name, '--model', args.model], env)
+        if owner != 'v2':
+            raise Refusal(2, 'resume_owned_by_v1')
         # Parse the legacy helper's quoted assignments without shell evaluation.
         data = dict(word.split('=', 1) for word in shlex.split(state(args, 'resume', capture_out=True).stdout))
         args.role, args.cwd, args.brief, args.original = data['TYPE'], Path(data['CWD']), Path(data['PROMPT_FILE']), Path(data['PROXY_RESUME_ORIGINAL'])

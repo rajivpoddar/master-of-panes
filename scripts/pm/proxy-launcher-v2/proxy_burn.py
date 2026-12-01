@@ -391,7 +391,11 @@ def refresh(env=None):
             cache['pools'][pool] = {'error': 'usage_unavailable'}
     cache['generated_at'] = time.time()
     _atomic(cache_path, cache)
-    return 0 if all("error" not in cache["pools"][p] for p in POOLS) else 1
+    return 0 if all(
+        'error' not in cache['pools'][p]
+        or (p == 'sarvam' and cache['pools'][p]['error'] == 'sarvam_credit_seed_unset')
+        for p in POOLS
+    ) else 1
 
 
 class Burn:
