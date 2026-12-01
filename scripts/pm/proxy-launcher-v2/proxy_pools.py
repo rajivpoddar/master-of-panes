@@ -130,7 +130,9 @@ class Request:
         if LOCKOUT.search(self.brief):
             return True
         rework = self.mode == 'rework' or (not self.mode and REWORK_PR.search(self.brief))
-        return not rework and bool(PROTECTED_SPECIALIST.search(self.brief))
+        shape = re.search(r'^WORK_SHAPE:[ \t]*([a-z-]+)\s*$', self.brief, re.I | re.M)
+        small_rework = rework and shape and shape[1].lower() in INK_SHAPES
+        return not small_rework and bool(PROTECTED_SPECIALIST.search(self.brief))
 
     @property
     def pm_role(self):

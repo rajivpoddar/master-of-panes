@@ -145,7 +145,7 @@ def test_local_first_for_small_rework_but_not_unspecified_or_discovery():
 
 
 @pytest.mark.parametrize('role, brief', [
-    ('hd-builder', 'MODE: REWORK\nSPECIALIST: sync-manager-specialist'),
+    ('hd-builder', 'MODE: REWORK\nSPECIALIST: sync-manager-specialist\nWORK_SHAPE: small-rework'),
     ('hd-builder', 'WORK_SHAPE: test-only'),
     ('hd-proof-qa', ''), ('ci-repair-agent', ''), ('e2e-failure-investigator', ''),
     ('ci-status-investigator', ''), ('qa-tester', ''), ('remote-qa-runner', ''), ('remote-test-runner', ''),
@@ -164,6 +164,28 @@ def test_protected_builder_routes_to_codex_then_claude(brief):
     assert pick('hd-builder', brief=brief, meter=Meter(codex=(True, 'ok'), opencode=(True, 'ok'),
                                                       claude=(True, 'ok'))).model == TERRA
     assert pick('hd-builder', brief=brief, meter=Meter(opencode=(True, 'ok'), claude=(True, 'ok'))).model == SONNET
+
+
+@pytest.mark.parametrize('specialist', ['sync-manager-specialist', 'security-reviewer'])
+@pytest.mark.parametrize('first', ['MODE: REWORK', 'PR: #123'])
+@pytest.mark.parametrize('shape', ['', '\nWORK_SHAPE: large'])
+def test_specialist_rework_untyped_or_large_stays_protected(specialist, first, shape):
+    brief = f'{first}\nSPECIALIST: {specialist}{shape}'
+    assert pick('hd-builder', brief=brief, meter=Meter(codex=(True, 'ok'), claude=(True, 'ok'))).model == TERRA
+    assert pick('hd-builder', brief=brief, meter=Meter(claude=(True, 'ok'))).model == SONNET
+
+
+@pytest.mark.parametrize('specialist', ['sync-manager-specialist', 'security-reviewer'])
+@pytest.mark.parametrize('shape', ['small-rework', 'test-only', 'spec-only', 'run-commands'])
+def test_specialist_rework_explicit_small_can_use_inkling(specialist, shape):
+    brief = f'MODE: REWORK\nSPECIALIST: {specialist}\nWORK_SHAPE: {shape}'
+    assert pick('hd-builder', brief=brief, meter=Meter(codex=(True, 'ok'), claude=(True, 'ok'))).model == INK
+
+
+def test_p0_lockout_stays_protected_even_if_small():
+    brief = 'PRIORITY: P0\nWORKSTREAM: save-lockout\nSPECIALIST: sync-manager-specialist\nWORK_SHAPE: small-rework'
+    assert pick('hd-builder', brief=brief, meter=Meter(codex=(True, 'ok'), claude=(True, 'ok'))).model == TERRA
+    assert pick('hd-builder', brief=brief, meter=Meter(claude=(True, 'ok'))).model == SONNET
 
 
 @pytest.mark.parametrize('spark, live, reason', [(True, 10, 'spark_full'), (False, 0, 'spark_unavailable')])
