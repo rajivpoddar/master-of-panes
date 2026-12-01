@@ -59,7 +59,7 @@ REPEAT_STATE = Path(os.environ.get(
 OUTSIDE_TURN = re.compile(
     r"\b(on (?:her|his|their) reply|awaiting [^.]{0,48}reply|"
     r"waiting for [^.]{0,80}(?:reply|response)|when a lane frees|pools full|"
-    r"read-only reconcile|external wait|queued lane)\b",
+    r"external wait|queued lane)\b",
     re.IGNORECASE,
 )
 

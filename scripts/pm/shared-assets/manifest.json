@@ -231,7 +231,7 @@
       "dependency_status": "closed",
       "mode": 493,
       "ownership_class": "shared-claude-pm-ops-sync-stop-validator",
-      "sha256": "fe01069b3310ea153b453c190a8483f5f4adeaf561a61067f5f8df4af0a0b38e",
+      "sha256": "735180f990c7a258124cd370907207c5a9b16e9e17a634398b0d6790c6af8101",
       "source_path": "claude/hooks/pm-ops-sync-stop-validator.sh"
     },
     {

@@ -591,6 +591,19 @@ def test_hourly_batch_export_returns_routine_rows_while_three_plus_fast_rows_sta
     assert [r["id"] for r in json.loads(export_batch(lane)[1].read_text())["rows"]] == [506, 507]
 
 
+def test_hourly_batch_includes_pm_readonly_reconcile_but_holds_external_wait(lane):
+    add(lane, 891, severity="normal", kind="readback", owner="pm",
+        required_action="Read-only reconcile: compare the two existing receipts")
+    add(lane, 892, severity="normal", kind="readback", owner="pm",
+        required_action="External wait for the provider response")
+    data = json.loads(export_batch(lane)[1].read_text())
+    assert data["hourly_runnable"] == 1
+    assert [row["id"] for row in data["rows"]] == [891]
+    result, _ = invoke(lane, grouped=False)
+    assert "obligation:892 [held]" in reason(result)
+    assert "waiting on someone else" in reason(result)
+
+
 def test_large_routine_batch_export_is_bounded_rows_then_ids_then_a_count(lane):
     for ident in range(900, 960):
         add(lane, ident, severity="normal")
