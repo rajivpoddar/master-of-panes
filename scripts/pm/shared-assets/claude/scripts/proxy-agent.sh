@@ -30,6 +30,10 @@ PA_ORIG_ARGV=("$@")  # original launch words, recorded by the run-state queue st
 RESUME_NAME=""
 if [[ "$1" == "--resume" ]]; then
   RESUME_NAME="$2"; TYPE="resume"; PROMPT_FILE=""; shift 2
+elif [[ "${3:-}" == "--resume" && -n "${4:-}" ]]; then
+  # Queue-compatible resume: expose the real brief as argv[1] without
+  # changing the original manifest-owned resume semantics.
+  RESUME_NAME="$4"; TYPE="resume"; PROMPT_FILE=""; shift 4
 else
   TYPE="$1"; PROMPT_FILE="$2"; shift 2
 fi

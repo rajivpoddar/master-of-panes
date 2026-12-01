@@ -219,6 +219,16 @@ def ref_args(data):
     if data.get('pr'): extra += ['--pr', str(data['pr'])]
     return extra
 
+def resume_command(name, spec, data):
+    launcher = shlex.quote(os.environ.get('PROXY_AGENT_LAUNCHER') or str(Path.home() / '.claude/scripts/proxy-agent.sh'))
+    brief = spec.get('brief') or data.get('brief') or ''
+    typ = spec.get('type') or data.get('type') or ''
+    # Expose argv[1] to queue consumers while resuming the manifest-owned lane.
+    prefix = (shlex.quote(typ) + ' ' + shlex.quote(brief) + ' ') if typ and brief else ''
+    return ('env PROXY_AGENT_NAME=' + shlex.quote(name) + ' ' + launcher + ' ' + prefix
+            + '--resume ' + shlex.quote(name) + ' --model ' + shlex.quote(str(data['model'])))
+
+
 def relaunch_row(name, spec, data, why, cmd='', low=''):
     """Persist the pm-ops proxy_relaunch CAPACITY_WAIT row for a refused launch. True only when the ledger accepted it."""
     extra = []
@@ -580,8 +590,7 @@ def main():
                 spec = read_json(base / 'active' / 'launch.json')
                 cmd = ''
                 if data.get('model'):
-                    cmd = 'env PROXY_AGENT_NAME=' + shlex.quote(a.name) + ' ' + shlex.quote(os.environ.get('PROXY_AGENT_LAUNCHER') or str(Path.home() / '.claude/scripts/proxy-agent.sh')) \
-                        + ' --resume ' + shlex.quote(a.name) + ' --model ' + shlex.quote(str(data['model']))
+                    cmd = resume_command(a.name, spec, data)
                 if relaunch_row(a.name, spec, data, 'continuation refused rc=75 (pool cap or capacity stop); lane is resumable', cmd):
                     ledger(['obligation-resolve', '--kind', 'proxy_run', '--target-type', 'proxy', '--target-id', a.name, *ref_args(data),
                             '--reason', 'refused rc=75: resume queued as proxy_relaunch CAPACITY_WAIT',
