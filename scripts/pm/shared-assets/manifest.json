@@ -2209,6 +2209,15 @@
       "source_path": "claude/user-rules/33-heydonna-ui-product-rules.md"
     },
     {
+      "canonical_target": "/Users/rajiv/.claude/rules/69-pm-two-tier-autonomy.md",
+      "dependencies": [],
+      "dependency_status": "closed",
+      "mode": 420,
+      "ownership_class": "shared-claude-pm-buddhi",
+      "sha256": "c9d6fdbc225b8b4ee854d5b0db9297dc482aa8e31bb0e26be11ab789ec29600f",
+      "source_path": "claude/user-rules/69-pm-two-tier-autonomy.md"
+    },
+    {
       "canonical_target": "/Users/rajiv/.codex-companions/RUNBOOK.md",
       "dependencies": [],
       "dependency_status": "closed",
@@ -2529,7 +2538,7 @@
         "path": "~/.codex/skills/codex-stdio-send-message/.git"
       }
     ],
-    "selected_count": 277,
+    "selected_count": 278,
     "source_roots": [
       "~/.claude/dev-slot-rules/22-slot-pushya.md",
       "~/.claude/dev-slot-rules/22-slot-revati.md",
@@ -2593,6 +2602,7 @@
       "~/Downloads/projects/heydonna-app/.claude/agents/pm-code-reviewer.md",
       "~/Downloads/projects/heydonna-app/.claude/agents/pm-plan-reviewer.md",
       "~/.claude/rules/33-heydonna-ui-product-rules.md",
+      "~/.claude/rules/69-pm-two-tier-autonomy.md",
       "~/Downloads/projects/heydonna-app/.claude/skills/hourly-heartbeat/SKILL.md",
       "~/.claude/scripts/hourly-thread-ts",
       "~/.claude/scripts/sakshi-heartbeat.sh",
