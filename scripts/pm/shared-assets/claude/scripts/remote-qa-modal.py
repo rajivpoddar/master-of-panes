@@ -35,6 +35,36 @@ SPEAKER_MAPPING_ENTRY = 'modal/speaker_mapping/processor.py'
 # Optional per-box account-archive app (#15294, PR #15483): same rule, deployed only when the checkout has the entry file.
 # Convex and app/api/account-archive read MODAL_ACCOUNT_ARCHIVE_ENDPOINT_URL (bare base; callers append /copy, /bundle, ...).
 ACCOUNT_ARCHIVE_ENTRY = 'modal/account_archive/processor.py'
+# Lease-owned synthetic key scope (CTO REVISE C0ALZJHGE49 thread 1796094741.956759, ts 1796094852.824609): the QA overlay wraps the
+# app's two key validators so EVERY R2 input (copy source+archive, bundle archive+entries, grant custody, presign, head, delete)
+# must sit under this box's identity before any R2 call. Source keys: qa-archive/<scope>/...; archive keys:
+# account-archives/<owner>/qa-<scope>/<kind>/... . Same bucket and credential (rule 65); only the keys are fenced.
+QA_ARCHIVE_SCOPE_GUARD = '''_QA_SCOPE = "__QA_SCOPE__"
+
+
+def _valid_source_key(key: object) -> str:
+    key = _app_valid_source_key(key)
+    prefix = "qa-archive/" + _QA_SCOPE + "/"
+    if not _QA_SCOPE or not key.startswith(prefix) or len(key) == len(prefix):
+        raise _bad("qa_scope_violation")
+    return key
+
+
+def _valid_archive_key(key: object) -> str:
+    key = _app_valid_archive_key(key)
+    parts = key.split("/")
+    # account-archives/<owner>/<generation>/<kind>/...: the generation segment carries the lease scope.
+    if not _QA_SCOPE or len(parts) < 4 or not parts[1] or parts[2] != "qa-" + _QA_SCOPE or not parts[3]:
+        raise _bad("qa_scope_violation")
+    return key'''
+
+
+def account_archive_scope_overlay(text, box):
+    """Wrap the app's two key validators with the lease-scope guard. Mandatory: an anchor that drifted raises (no partial overlay)."""
+    for name in ('_valid_source_key', '_valid_archive_key'):
+        text = replace(text, 'def ' + name + '(', 'def _app' + name + '(')
+    return replace(text, 'def create_app(s3_factory=None):',
+                   QA_ARCHIVE_SCOPE_GUARD.replace('__QA_SCOPE__', identity(box) if box else '') + '\n\ndef create_app(s3_factory=None):')
 
 
 def speaker_mapping_name(box):
@@ -1610,6 +1640,11 @@ echo "QA_MODAL_DEPLOY_SECONDS=$((SECONDS-qa_deploy_started)) parallel=true"
         bake_anchor = '.pip_install("fastapi==0.115.12", "boto3")'
         if text.count(bake_anchor) == 1:
             text = replace(text, bake_anchor, bake_anchor + '.env({"MODAL_ENV_SUFFIX": os.environ.get("MODAL_ENV_SUFFIX", "")})')
+        # CTO REVISE (C0ALZJHGE49 thread 1796094741.956759, ts 1796094852.824609, item 1): the QA key reaches an endpoint that holds the
+        # shared app-data R2 credential (rule 65 keeps the bucket and credential), so every R2 input key is bound to a lease-owned
+        # synthetic prefix BEFORE any R2 call. The app's own validators still run first; the scope is a literal baked at overlay time
+        # (the box identity), never read from the request or env, and an empty scope rejects everything (fail closed).
+        text = account_archive_scope_overlay(text, box)
         changes[p] = text
     # QA-only, authenticated and unbilled probe observes the actual container env.
     # No caller/production validation or provider execution is changed.
@@ -3089,6 +3124,8 @@ def prepare(box, root, config_path, capture=False, allow_billable_tools=False, t
         updates['MODAL_SPEAKER_MAPPING_URL'] = 'https://'+speaker_mapping_name(box)+'.invalid/map'
     if (root/ACCOUNT_ARCHIVE_ENTRY).is_file():
         updates['MODAL_ACCOUNT_ARCHIVE_ENDPOINT_URL'] = 'https://'+account_archive_name(box)+'.invalid'
+        # The spec reads this to build synthetic source keys (qa-archive/<scope>/...) and the archive generation (qa-<scope>).
+        updates['QA_ARCHIVE_KEY_SCOPE'] = box_id
     chat_tools = chat_tools_present(root)
     if chat_tools:
         updates['MODAL_CHAT_TOOLS_ENDPOINT_URL'] = 'https://'+chat_tools_name(box)+'.invalid'
