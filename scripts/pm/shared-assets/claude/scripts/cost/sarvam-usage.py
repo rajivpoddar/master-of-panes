@@ -594,6 +594,50 @@ def summarize(rows: dict, now: datetime, window_h: float) -> dict:
             "unpriced": unpriced, "untimed": untimed, "untimed_recent": untimed_recent, "tokens": tokens}
 
 
+def seed_spend(seed_epoch: float, now_epoch: float, *, root: Path, ledger: Path = LEDGER) -> float | None:
+    """Sum actual per-completion token charges after an operator's credit reading.
+
+    Reuse the provider rate table, persisted rows and transcript dedupe rather
+    than estimating spend from lane counts. Kimi's capacity bill is separate.
+    """
+    # Ledger timestamps have second precision. Charge the boundary second
+    # conservatively instead of dropping a completion after a fractional seed.
+    seed_epoch = int(seed_epoch)
+    seed = datetime.fromtimestamp(seed_epoch, timezone.utc)
+    now = datetime.fromtimestamp(now_epoch, timezone.utc)
+    persisted: dict = {}
+    rows, _, ledger_exists = read_ledger(ledger, persisted)
+    if not ledger_exists and ledger.exists():
+        return None
+    fresh, info = scan_transcripts(root, seed_epoch, time.monotonic() + SCAN_DEADLINE_S)
+    if info['error'] or info['partial'] or info['unattributed']:
+        return None
+    for row in fresh.values():
+        _merge(rows, row)
+    scanned = info['lane_gaps']
+    gaps = {lane: state for lane, state in persisted.items() if lane not in scanned}
+    gaps.update(scanned)
+    for state in gaps.values():
+        if any(alias != 'sarvam-kimi-k3' and _gap_in(state, at, lambda stamp: stamp >= seed)
+               for book in state['kinds'].values() for alias, at in book.items()):
+            return None
+    total = 0.0
+    for row in rows.values():
+        if row['route'] == 'sarvam-kimi-k3':
+            continue
+        stamp = _parse_ts(row.get('ts'))
+        if stamp is None:
+            upper_bound = _parse_ts(row.get('seen'))
+            if upper_bound is None or upper_bound >= seed:
+                return None
+        elif stamp >= seed:
+            cost = lane_cost(row)
+            if cost is None or stamp > now:
+                return None
+            total += cost
+    return total
+
+
 def _inr(value: float) -> str:
     return f"₹{value:,.2f}"
 

@@ -630,7 +630,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-hourly-heartbeat",
-      "sha256": "eb04d8eae9155c42b3822750f56cb071f54db76ed820cbe66d62cbd80785a6fc",
+      "sha256": "b6d0344c047e3b8f5ddb5f9c787676ea465f93d7a93486b2b763d68d98044566",
       "source_path": "claude/scripts/cost/sarvam-usage.py"
     },
     {

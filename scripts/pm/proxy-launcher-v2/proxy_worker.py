@@ -265,18 +265,16 @@ class Lane:
     def rotate_or_cool(self, status, seconds, prior, log):
         j = self.job
         pool = pool_of(j['model'])
-        if status == 429 and pool == 'claude':
-            pin = HOME / '.claude/state/proxy-claude-account-pin'
-            try:
-                if prior and tail(pin, 256) == prior:
-                    subprocess.run([*PY, helper('cliproxy-claude-switch.py'), '--on-429'], stdin=subprocess.DEVNULL,
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=self.env, timeout=60)
-                if prior and tail(pin, 256) not in ('', prior):
-                    self.log_line(log, 'PROXY_AGENT_429_ROTATED retry=not_automatic')
-                    return
-            except (OSError, subprocess.SubprocessError):
-                self.log_line(log, 'PROXY_AGENT_429_ROTATION_UNAVAILABLE')
-        Burn(self.env).record_cooldown('*' if pool in {'claude', 'ultra', 'grok', 'opencode', 'sarvam'} else j['model'], pool, seconds)
+        meter = Burn(self.env)
+        if status == 402 and pool == 'sarvam':
+            meter.record_sarvam_usage(exhausted=True, seconds=seconds)
+        elif status == 429 and pool == 'claude' and prior:
+            # Attribute the 429 to the pin used by this segment, not a new
+            # account another lane may already have selected. The next launch
+            # uses the 5h-ranked switch path, not the legacy weekly-ranked one.
+            meter.record_team_cooldown(prior, seconds)
+        else:
+            meter.record_cooldown('*' if pool in {'claude', 'ultra', 'grok', 'opencode', 'sarvam'} else j['model'], pool, seconds)
         self.log_line(log, f'PROXY_AGENT_MODEL_EXHAUSTED model={j["model"]} status={status} seconds={seconds}')
 
     def run(self):
@@ -289,7 +287,9 @@ class Lane:
             original = Path(j['original_brief'])
             refs = [re.search(r'^\s*' + k + r'\s*:\s*#?(\d+)\b', original.read_text(), re.I | re.M) for k in ('ISSUE', 'PR')]
             self.log_line(log, f'LAUNCH name={j["name"]} ISSUE:{refs[0][1] if refs[0] else "UNKNOWN"} '
-                          f'PR:{refs[1][1] if refs[1] else "UNKNOWN"} model_id={j["model"]} MODE:{"pm" if j["pm_role"] else "dev"}')
+                          f'PR:{refs[1][1] if refs[1] else "UNKNOWN"} model_id={j["model"]} model_alias={j["model"]} '
+                          f'MODE:{"pm" if j["pm_role"] else "dev"}')
+            pool = pool_of(j['model'])
             argv = worker_cmd(j, self.env, original.read_text(), log)
             prompt = make_prompt(j, self.env, original, log)
             started, sid = time.monotonic(), ''
@@ -301,11 +301,11 @@ class Lane:
                 segment_dir = Path(j['dir'])
                 out, events = (self.out, self.jsonl) if not idx else (segment_dir / f'result-{idx}.md', segment_dir / f'events-{idx}.jsonl')
                 extra = ['--resume', sid] if idx else []
-                prior = tail(HOME / '.claude/state/proxy-claude-account-pin', 256) if pool_of(j['model']) == 'claude' else ''
+                prior = tail(HOME / '.claude/state/proxy-claude-account-pin', 256) if pool == 'claude' else ''
                 offset = self.log.stat().st_size
                 rc, cli_rc = self.segment(argv + extra, continuation if idx else prompt, out, events, log)
-                if rc == 75 or self.stopping.is_set():
-                    return 143 if self.stopping.is_set() else 75
+                if rc == 75 and self.stop_reason == 'capacity-stop':
+                    return rc
                 status, seconds = quota_status(events, self.log, offset, cli_rc)
                 if idx:
                     if out.is_file():
@@ -313,9 +313,15 @@ class Lane:
                     if events.is_file():
                         with events.open('rb') as src, self.jsonl.open('ab') as dst:
                             shutil.copyfileobj(src, dst)
+                if pool == 'sarvam' and status != 402:
+                    # Fresh estimated credit must include this segment's flushed
+                    # usage before spending again (including a continuation).
+                    Burn(self.env).record_sarvam_usage()
                 if status:
                     self.rotate_or_cool(status, seconds, prior, log)
                     return rc or 1
+                if rc == 75 or self.stopping.is_set():
+                    return 143 if self.stopping.is_set() else 75
                 result = terminal_event(events)
                 usage = result.get('usage')
                 fields = ('input_tokens', 'output_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens')

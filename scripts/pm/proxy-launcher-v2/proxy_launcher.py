@@ -20,7 +20,7 @@ import uuid
 
 SCRIPTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS))  # -I excludes the script directory; add this trusted directory only.
-from proxy_burn import Burn
+from proxy_burn import Burn, sarvam_transcripts
 from proxy_pools import INK, QWEN, REVIEW_TYPES, Request, decide, identity, model_arg, nested_models, pool_of, resolved_type, sizing
 
 HOME = Path.home()
@@ -213,10 +213,16 @@ def live_pools(env, *, exclude='', ps_text=None):
     return Counter([*lanes.values(), *(['pm'] * pm)])
 
 
-def evaluate(req, *, env, name='', ps_text=None, offer=True, health=None):
-    return decide(req, Burn(env), live_pools(env, exclude=name, ps_text=ps_text), health or spark_health(env),
+def evaluate(req, *, env, name='', ps_text=None, offer=True, health=None, rotate=False):
+    meter = Burn(env)
+    return decide(req, meter, live_pools(env, exclude=name, ps_text=ps_text), health or spark_health(env),
                   spark_limit(env), (HOME / '.claude/state/proxy-no-codex').is_file(), offer=offer,
-                  spark_throughput=spark_throughput(env))
+                  spark_throughput=spark_throughput(env), rotate_team=meter.rotate_team if rotate else None)
+
+
+def team_rotation_preview(env, *, name='', ps_text=None):
+    live = live_pools(env, exclude=name, ps_text=ps_text)
+    return Burn(env).team_rotation_preview(live.get('claude', 0))
 
 
 def preempt(args, req, env, plan):
@@ -377,7 +383,7 @@ def choose(args, req, env, reservation, *, allow_preempt=True):
 
     def admit(allow_offer):
         with nullcontext() if args.dry_run else lock(reservation.parent / 'admission.lock'):
-            d = evaluate(req, env=env, name=args.name, offer=allow_offer, health=health)
+            d = evaluate(req, env=env, name=args.name, offer=allow_offer, health=health, rotate=not args.dry_run)
             if not args.dry_run:
                 if d.model:
                     atomic(reservation, {'token': args.token, 'pool': pool_of(d.model), 'launcher_pid': os.getpid()})
@@ -490,6 +496,8 @@ def start(args, req, argv, handoff):
     out = (args.out or outdir / f'{args.name}-{args.token[:10]}.md').absolute()
     tier = ('LOW', 'MID', 'TOP')[req.tier] if req.model == 'auto' else 'RAW'
     note(f'tier={tier} model={model} reason=first_usable launch_model={model_arg(model)}')
+    if pool_of(model) == 'sarvam' and out.resolve().parent != sarvam_transcripts(env):
+        raise Refusal(75, 'sarvam_output_outside_metered_transcripts')
     if args.dry_run:
         note('DRY_RUN ' + json.dumps({'out': str(out), 'type': req.role, 'tier': tier, 'model': model,
              'nested': nested_models(req, model), 'pm_role': req.pm_role, 'cwd': str(PM_REPO if req.pm_role else WORKTREES / args.name)}))

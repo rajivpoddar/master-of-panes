@@ -461,9 +461,15 @@ class Capacity:
         env, argv = v2_argv(entry, self.env)
         if env.get('PROXY_LAUNCHER_V2') == '1':
             req = v2_request(entry, env, argv)
-            decision = _MODS['v2'].evaluate(req, env=env, name=self.exclude, ps_text=self.ps_text, offer=False)
+            v2 = _MODS['v2']
+            decision = v2.evaluate(req, env=env, name=self.exclude, ps_text=self.ps_text, offer=False)
             if decision.model:
                 return True, 'burn_headroom:' + decision.model
+            if not decision.refused and any(v2.pool_of(model) == 'claude' and not reason.startswith('cooldown_until=')
+                                            for model, reason in decision.reasons):
+                possible, reason = v2.team_rotation_preview(env, name=self.exclude, ps_text=self.ps_text)
+                if possible:
+                    return True, reason
             if decision.preempt:
                 return True, 'v2_launcher_preemption:' + decision.preempt[1]
             return False, 'v2_hold:' + ','.join(f'{model}:{reason}' for model, reason in decision.reasons)

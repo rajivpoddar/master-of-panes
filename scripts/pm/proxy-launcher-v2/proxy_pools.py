@@ -41,7 +41,7 @@ ALIASES = dict(zip(('haiku', 'sonnet', 'opus', 'fable', 'luna', 'terra', 'sol', 
 TIERS = (
     (INK, ORN, *SAR, LUNA, HAIKU),
     (INK, *OC, SONNET, ULTRA[1], TERRA, GROK, *SAR),
-    (INK, OPUS, SONNET, ULTRA[1], FABLE, SOL, KIMI, GROK),
+    (INK, OPUS, SONNET, ULTRA[1], FABLE, SOL, GROK),
 )
 LOW_TYPES = frozenset({'cleanup-pr-runner', 'pm-triage-agent', 'pm-backlog-promoter'})
 TOP_TYPES = frozenset({'hd-planner', 'hd-investigator', 'explore-issue-agent', 'growth', 'donna-influencer',
@@ -147,6 +147,8 @@ def policy_reason(req, model, no_codex=False):
     if not model or name not in BY_MODEL:
         return 'unsupported_model'
     pool = pool_of(name)
+    if name == KIMI:
+        return 'provisioned_throughput_unpriced'
     if pool == 'codex' and no_codex:
         return 'codex_disabled'
     if pool == 'spark':
@@ -203,7 +205,7 @@ class Decision:
     refused: bool = False
 
 
-def decide(req, burn, live, spark_health, spark_limit, no_codex=False, *, offer=True, spark_throughput):
+def decide(req, burn, live, spark_health, spark_limit, no_codex=False, *, offer=True, spark_throughput, rotate_team=None):
     pinned = req.model != 'auto'
     considered, rejections, preempt = [], [], []
     for model in candidates(req):
@@ -228,7 +230,13 @@ def decide(req, burn, live, spark_health, spark_limit, no_codex=False, *, offer=
             else:
                 ok, detail = spark_throughput(live.get(pool, 0))
         else:
-            ok, detail = burn.check(pool, live.get(pool, 0))
+            count = live.get(pool, 0)
+            ok, detail = burn.check(pool, count)
+            if not ok and pool == 'claude' and rotate_team is not None:
+                ok, rotated = rotate_team(count)
+                if not ok:
+                    detail += ' rotation=' + rotated
+                rotate_team = None  # a rank can contain several Claude models
         if ok:
             return Decision(model, tuple(rejections))
         reason_code = detail.split(' ', 1)[0]
