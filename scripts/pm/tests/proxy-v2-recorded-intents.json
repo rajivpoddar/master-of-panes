@@ -1,0 +1,182 @@
+[
+  {
+    "role": "customer-artifact-investigator",
+    "model": "claude-sonnet-5-5",
+    "rung": 1,
+    "mode": "",
+    "priority": "",
+    "resume": true,
+    "inkling_override_present": false
+  },
+  {
+    "role": "hd-builder",
+    "model": "auto",
+    "rung": 1,
+    "mode": "rework",
+    "priority": "",
+    "resume": false,
+    "inkling_override_present": false
+  },
+  {
+    "role": "claude",
+    "model": "auto",
+    "rung": 1,
+    "mode": "",
+    "priority": "",
+    "resume": false,
+    "inkling_override_present": true
+  },
+  {
+    "role": "customer-artifact-investigator",
+    "model": "auto",
+    "rung": 1,
+    "mode": "",
+    "priority": "",
+    "resume": false,
+    "inkling_override_present": false
+  },
+  {
+    "role": "hd-builder",
+    "model": "auto",
+    "rung": 2,
+    "mode": "rework",
+    "priority": "",
+    "resume": false,
+    "inkling_override_present": false
+  },
+  {
+    "role": "hd-builder",
+    "model": "claude-sonnet-5-5",
+    "rung": 1,
+    "mode": "rework",
+    "priority": "",
+    "resume": true,
+    "inkling_override_present": false
+  },
+  {
+    "role": "remote-test-runner",
+    "model": "auto",
+    "rung": 1,
+    "mode": "",
+    "priority": "",
+    "resume": false,
+    "inkling_override_present": false
+  },
+  {
+    "role": "growth",
+    "model": "auto",
+    "rung": 1,
+    "mode": "",
+    "priority": "",
+    "resume": false,
+    "inkling_override_present": false
+  },
+  {
+    "role": "hd-proof-qa",
+    "model": "auto",
+    "rung": 1,
+    "mode": "",
+    "priority": "",
+    "resume": false,
+    "inkling_override_present": false
+  },
+  {
+    "role": "claude",
+    "model": "auto",
+    "rung": 1,
+    "mode": "",
+    "priority": "",
+    "resume": false,
+    "inkling_override_present": false
+  },
+  {
+    "role": "claude",
+    "model": "auto",
+    "rung": 1,
+    "mode": "digest",
+    "priority": "",
+    "resume": false,
+    "inkling_override_present": false
+  },
+  {
+    "role": "ci-repair-agent",
+    "model": "auto",
+    "rung": 1,
+    "mode": "",
+    "priority": "P0",
+    "resume": false,
+    "inkling_override_present": false
+  },
+  {
+    "role": "pm-admission-reviewer",
+    "model": "auto",
+    "rung": 1,
+    "mode": "",
+    "priority": "",
+    "resume": false,
+    "inkling_override_present": false
+  },
+  {
+    "role": "pm-ops-tooling",
+    "model": "auto",
+    "rung": 1,
+    "mode": "",
+    "priority": "",
+    "resume": false,
+    "inkling_override_present": false
+  },
+  {
+    "role": "pm-admission-reviewer",
+    "model": "gpt-6.1-terra",
+    "rung": 1,
+    "mode": "",
+    "priority": "",
+    "resume": false,
+    "inkling_override_present": false
+  },
+  {
+    "role": "hd-planner",
+    "model": "auto",
+    "rung": 1,
+    "mode": "plan",
+    "priority": "",
+    "resume": false,
+    "inkling_override_present": false
+  },
+  {
+    "role": "mop-main-repair",
+    "model": "auto",
+    "rung": 1,
+    "mode": "",
+    "priority": "",
+    "resume": false,
+    "inkling_override_present": false
+  },
+  {
+    "role": "ci-repair-agent",
+    "model": "auto",
+    "rung": 1,
+    "mode": "",
+    "priority": "",
+    "resume": false,
+    "inkling_override_present": false
+  },
+  {
+    "role": "hd-proof-qa",
+    "model": "auto",
+    "rung": 2,
+    "mode": "",
+    "priority": "",
+    "resume": false,
+    "inkling_override_present": false
+  },
+  {
+    "role": "hd-proof-qa",
+    "model": "gpt-6.1-terra",
+    "rung": 1,
+    "mode": "",
+    "priority": "",
+    "resume": false,
+    "inkling_override_present": false
+  }
+]

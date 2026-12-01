@@ -1,0 +1,499 @@
+#!/usr/bin/env python3
+"""V2 entrypoint: admission, worktree ownership, and durable worker handoff."""
+import argparse
+from collections import Counter
+from contextlib import contextmanager, nullcontext
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+import uuid
+
+SCRIPTS = Path(__file__).resolve().parent
+sys.path.insert(0, str(SCRIPTS))  # -I excludes the script directory; add this trusted directory only.
+from proxy_burn import Burn
+from proxy_pools import INK, QWEN, REVIEW_TYPES, Request, decide, identity, model_arg, nested_models, pool_of, resolved_type, sizing
+
+HOME = Path.home()
+INSTALLED = HOME / '.claude/scripts'
+PM_REPO = HOME / 'Downloads/projects/heydonna-app'
+WORKTREES = Path('/private/tmp/proxy-worktrees')
+MIRROR = WORKTREES / '.source.git'
+NAME = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}')
+PY = [sys.executable, '-I']
+
+
+class Refusal(Exception):
+    def __init__(self, rc, reason):
+        self.rc, self.reason = rc, reason
+
+
+def note(text):
+    print('proxy-agent: ' + text, file=sys.stderr, flush=True)
+
+
+def helper(name):
+    options = (SCRIPTS / name, SCRIPTS.parent / 'shared-assets/claude/scripts' / name, INSTALLED / name)
+    return str(next((p for p in options if p.is_file()), options[-1]))
+
+
+def number(env, key, default, lo=0, hi=float('inf')):
+    try:
+        n = float(env.get(key, default))
+    except (TypeError, ValueError):
+        return default
+    return n if lo <= n <= hi else default
+
+
+def read_json(path):
+    try:
+        d = path.read_text()
+        value = json.loads(d)
+    except (OSError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def atomic(path, value):
+    with tempfile.NamedTemporaryFile(mode='w', prefix='.publish-', dir=path.parent, delete=False) as f:
+        json.dump(value, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(f.name, path)
+
+
+def capture(args, *, timeout=5, env=None, check=False):
+    return subprocess.run(args, capture_output=True, text=True, timeout=timeout, env=env, check=check)
+
+
+def host_memory(env):
+    def get(args):
+        try:
+            return capture(args, env={**env, 'LC_ALL': 'C'}).stdout
+        except (OSError, subprocess.SubprocessError):
+            return ''
+    free = re.search(r'System-wide memory free percentage:\s*(\d+)%', get(['memory_pressure', '-Q']))
+    swap = re.search(r'\bused\s*=\s*(\d+(?:\.\d+)?)([BKMGT])\b', get(['sysctl', '-n', 'vm.swapusage']))
+    pct = int(free[1]) if free and int(free[1]) <= 100 else None
+    used = float(swap[1]) * 1024 ** ('BKMGT'.index(swap[2]) - 2) if swap else None
+    if pct is not None and pct < number(env, 'PROXY_AGENT_MIN_FREE_PCT', 20, hi=100) or (
+            used is not None and used > number(env, 'PROXY_AGENT_MAX_SWAP_MB', 1024)):
+        return False, f'MEMORY_PRESSURE free={pct} swap_used={used}'
+    return True, f'memory free={pct} swap_used={used}'
+
+
+def host_gate(env):
+    try:
+        kib = shutil.disk_usage('/').free // 1024
+    except OSError:
+        note('WARN reason=disk_free_unavailable')
+    else:
+        limit = number(env, 'PROXY_AGENT_DISK_MIN_FREE_KIB', 20 * 1024**2)
+        if kib < limit:
+            raise Refusal(75, f'disk_low free_kib={kib} min_kib={limit:g}')
+    ok, detail = host_memory(env)
+    if not ok:
+        raise Refusal(75, detail)
+
+
+def spark_limit(env):
+    env = dict(env)
+    if not env.get('SPARK_PROXY_CAP'):
+        try:
+            for line in (HOME / '.claude/state/proxy-caps.env').read_text().splitlines():
+                m = re.fullmatch(r'\s*(?:export\s+)?SPARK_PROXY_CAP\s*=\s*([0-9]+)\s*(?:#.*)?', line)
+                if m:
+                    env['SPARK_PROXY_CAP'] = m[1]
+                    break
+        except OSError:
+            pass
+    return int(number(env, 'SPARK_PROXY_CAP', 10, hi=12))
+
+
+def spark_health(env):
+    checks = {}
+
+    def served(model):
+        ink = identity(model) in (INK, 'pi/' + INK)
+        url = (env.get('INKLING_HEALTH_URL') or 'http://192.168.68.114:18120/v1/models') if ink else (
+            env.get('SPARK_MODELS_URL') or 'http://192.168.68.114:18120/v1/models')
+        if url not in checks:
+            try:
+                with urllib.request.urlopen(url, timeout=1) as r:
+                    checks[url] = {x['id'] for x in json.loads(r.read(256 * 1024))['data'] if isinstance(x, dict)}
+            except (OSError, ValueError, KeyError, TypeError):
+                checks[url] = set()
+        want = env.get('PROXY_PI_SERVED_MODEL', INK) if model == 'pi/' + INK else model
+        return want in checks[url] or model == QWEN and 'ornith-1.5-35b-a3b' in checks[url]
+    return served
+
+
+def run_root(env):
+    return Path(env.get('PROXY_AGENT_RUN_STATE_DIR') or HOME / '.local/state/proxy-agent-runs')
+
+
+@contextmanager
+def lock(path):
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with path.open('a') as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+
+
+def pid_live(pid):
+    try:
+        if type(pid) is not int or pid < 2:
+            return False
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def live_pools(env, *, exclude='', ps_text=None):
+    """Use the same ownership view for drain previews, launch and continuation."""
+    if ps_text is None:
+        ps_text = capture(['ps', '-axo', 'pid=,command='], check=True).stdout
+    lanes = {}
+    pm = 0
+    for line in ps_text.splitlines():
+        if ' --name ' not in line or ' --model ' not in line:
+            continue
+        fields = dict(re.findall(r' --(name|model) (\S+)', line))
+        if fields.get('name') and fields['name'] != exclude and fields.get('model'):
+            pool = pool_of(fields['model'])
+            if pool:
+                lanes[fields['name']] = pool
+    root = run_root(env) / '.v2-admission'
+    for path in root.glob('*.json'):
+        if path.stem == exclude or path.stem in lanes:
+            continue
+        value = read_json(path)
+        if value.get('offer_until', 0) > time.time():
+            pm += 1  # a bounded PM offer also consumes the burst estimate
+        if value.get('pool') and any(pid_live(value.get(key)) for key in ('launcher_pid', 'worker_pid')):
+            active = root.parent / path.stem / 'active/token'
+            try:
+                if active.read_text().strip() == value.get('token'):
+                    lanes[path.stem] = value['pool']
+            except OSError:
+                continue
+    return Counter([*lanes.values(), *(['pm'] * pm)])
+
+
+def evaluate(req, *, env, name='', ps_text=None, offer=True, health=None):
+    return decide(req, Burn(env), live_pools(env, exclude=name, ps_text=ps_text), health or spark_health(env),
+                  spark_limit(env), (HOME / '.claude/state/proxy-no-codex').is_file(), offer=offer)
+
+
+def preempt(args, req, env, plan):
+    model, pool = plan
+    command = [*PY, helper('proxy_preempt_adapter.py'), '--launch-name', args.name, '--model', model,
+               '--pool-full', pool, '--brief', str(args.original), '--wait', env.get('PROXY_PREEMPT_WAIT_S', '120')]
+    override = env.get('PROXY_AGENT_CAP_OVERRIDE', '')
+    if re.fullmatch(r'P0:\d+', override):
+        command += ['--override', override]
+    elif not re.match(r'^PRIORITY:\s*P0\b', req.brief):
+        return False  # do not let the legacy helper mistake an identity it cannot prove for preemption authority
+    return subprocess.run(command, env={**env, 'PROXY_AGENT_PREEMPT': '1'}, timeout=200).returncode == 0
+
+
+def review(args, action):
+    if args.role not in REVIEW_TYPES:
+        return ''
+    result = subprocess.run([*PY, helper('proxy-review-cap.py'), action, args.role, str(args.original)],
+                            stdout=subprocess.PIPE, text=True, timeout=35,
+                            env={**os.environ, 'PROXY_REVIEW_CAP_CALLER': 'proxy-agent'})
+    if result.stderr is not None:
+        sys.stderr.write(result.stderr)
+    if result.returncode or action == 'reserve' and not result.stdout.strip():
+        raise Refusal(76, 'REVIEW_CAP_REFUSED_OR_UNAVAILABLE')
+    return result.stdout.strip()
+
+
+def state(args, action, extra=(), *, check=True, capture_out=False):
+    env = {**os.environ, 'PROXY_AGENT_NAME': args.name}
+    if args.resume:
+        env['PROXY_RESUME_ORIGINAL'] = str(args.original)
+    else:
+        env.pop('PROXY_RESUME_ORIGINAL', None)
+    return subprocess.run([*PY, helper('proxy-run-state.py'), action, '--name', args.name, '--token', args.token, *extra],
+                          env=env, stdout=subprocess.PIPE if capture_out else None, text=True, check=check, timeout=55)
+
+
+def git(repo, *argv):
+    env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+    return capture(['git', '-C', str(repo), *argv], timeout=120, env=env, check=True).stdout.strip()
+
+
+def cwd_for(args, req):
+    if args.resume:
+        return args.cwd
+    if req.pm_role:
+        return PM_REPO.resolve(strict=True)
+    src = (args.cwd or PM_REPO).resolve(strict=True)
+    # An explicit cwd can refer to a registered worktree in the app repo, not
+    # another checkout whose origin/main and settings we haven't vouched for.
+    if git(src, 'rev-parse', '--path-format=absolute', '--git-common-dir') != git(PM_REPO, 'rev-parse', '--path-format=absolute', '--git-common-dir'):
+        # V1 callers also pass the dedicated clone; use the canonical repo only
+        # for that exact legacy path, never execute inside the mutable clone.
+        legacy = {str((PM_REPO.parent / name).resolve()) for name in ('heydonna-app-proxy', 'heydonna-app-proxy2')}
+        if str(src) not in legacy:
+            raise Refusal(2, 'unverified_checkout_source')
+        src = PM_REPO
+    WORKTREES.mkdir(mode=0o700, exist_ok=True)
+    if WORKTREES.is_symlink() or WORKTREES.stat().st_uid != os.getuid() or WORKTREES.stat().st_mode & 0o077:
+        raise Refusal(2, 'untrusted_worktree_root')
+    path = WORKTREES / args.name
+    if path.exists() or path.is_symlink():
+        raise Refusal(2, 'worktree_exists_use_resume')
+    # Keep both the checkout and linked Git administrative state inside the
+    # existing /tmp write fence. Never write branch custody to the PM checkout.
+    with lock(WORKTREES / '.source.lock'):
+        if not MIRROR.exists():
+            git(WORKTREES, 'init', '--bare', str(MIRROR))
+            git(MIRROR, 'remote', 'add', 'origin', git(PM_REPO, 'remote', 'get-url', 'origin'))
+        if MIRROR.is_symlink() or MIRROR.stat().st_uid != os.getuid() or git(MIRROR, 'remote', 'get-url', 'origin') != git(PM_REPO, 'remote', 'get-url', 'origin'):
+            raise Refusal(2, 'unverified_worktree_mirror')
+        git(MIRROR, 'fetch', '--no-tags', 'origin', '+refs/heads/main:refs/remotes/origin/main')
+        sha = git(MIRROR, 'rev-parse', '--verify', 'refs/remotes/origin/main^{commit}')
+        git(MIRROR, 'worktree', 'add', '--detach', str(path), sha)
+    return path
+
+
+def cleanup(cwd, name):
+    if cwd != WORKTREES / name or cwd.resolve() != cwd:
+        return
+    try:
+        if git(cwd, 'status', '--porcelain', '--untracked-files=all', '--ignored=matching'):
+            return
+        branch = git(cwd, 'branch', '--show-current')
+        ref = 'refs/heads/' + (branch or 'main')
+        remote = git(cwd, 'ls-remote', '--exit-code', 'origin', ref).split('\t', 1)[0]
+        if remote != git(cwd, 'rev-parse', 'HEAD'):
+            # A detached checkout is also eligible if main still contains it.
+            if branch:
+                return
+            git(cwd, 'fetch', '--no-tags', 'origin', 'refs/heads/main:refs/remotes/origin/main')
+            git(cwd, 'merge-base', '--is-ancestor', 'HEAD', 'refs/remotes/origin/main')
+        if git(cwd, 'rev-parse', '--path-format=absolute', '--git-common-dir') == str(MIRROR):
+            git(MIRROR, 'worktree', 'remove', str(cwd))
+    except (OSError, subprocess.SubprocessError):
+        note(f'WORKTREE_RETAINED cwd={cwd}')
+
+
+def parse(argv, env):
+    p = argparse.ArgumentParser()
+    p.add_argument('role', nargs='?')
+    p.add_argument('brief', nargs='?', type=Path)
+    p.add_argument('--model', default='auto')
+    p.add_argument('--rung', choices=[1, 2, 3], type=int, default=1)
+    p.add_argument('--cwd', type=Path)
+    p.add_argument('--out', type=Path)
+    p.add_argument('--max-turns', type=int, default=100000)
+    p.add_argument('--pm-role', action='store_true')
+    p.add_argument('--resume')
+    p.add_argument('--dry-run', action='store_true')
+    p.add_argument('--data-scope', help=argparse.SUPPRESS)
+    p.add_argument('--qa-mode', help=argparse.SUPPRESS)
+    p.add_argument('--check-segment', type=Path, help=argparse.SUPPRESS)
+    args = p.parse_args(argv)
+    args.dry_run |= env.get('PROXY_AGENT_DRY_RUN') == '1'
+    if args.check_segment:
+        return args
+    args.name = args.resume or env.get('PROXY_AGENT_NAME') or f'proxy-{args.role}-{int(time.time())}-{os.getpid()}'
+    if not NAME.fullmatch(args.name) or args.role and not NAME.fullmatch(args.role):
+        p.error('invalid lane or role name')
+    if args.resume and (args.model == 'auto' or args.cwd or args.pm_role or args.dry_run):
+        p.error('resume requires an exact model and the original cwd; use the stored brief')
+    if not args.resume and not (args.role and args.brief):
+        p.error('expected a role and brief, or --resume NAME --model MODEL')
+    args.token = uuid.uuid4().hex
+    args.original = args.brief
+    return args
+
+
+def hydrate(args, env):
+    if args.resume:
+        # Parse the legacy helper's quoted assignments without shell evaluation.
+        data = dict(word.split('=', 1) for word in shlex.split(state(args, 'resume', capture_out=True).stdout))
+        args.role, args.cwd, args.brief, args.original = data['TYPE'], Path(data['CWD']), Path(data['PROMPT_FILE']), Path(data['PROXY_RESUME_ORIGINAL'])
+        args.pm_role = data['PM_ROLE'] == '1'
+        if not args.pm_role and args.cwd != WORKTREES / args.name:
+            raise Refusal(2, 'legacy_resume_requires_v1')
+    args.brief = args.brief.resolve(strict=True)
+    args.original = args.original.resolve(strict=True)
+    brief = args.original.read_text()
+    args.role = resolved_type(args.role, brief)
+    if args.pm_role:
+        env['PROXY_AGENT_PM_ROLE'] = '1'
+    return Request(args.role, args.model, args.rung, brief, env, bool(args.resume))
+
+
+def agent_doc(role, cwd):
+    options = [HOME / '.claude/agents' / f'{role}.md', cwd / '.claude/agents' / f'{role}.md', PM_REPO / '.claude/agents' / f'{role}.md']
+    path = next((p for p in options if p.is_file()), None)
+    if path is None:
+        raise Refusal(2, 'agent_definition_missing')
+    return path
+
+
+def choose(args, req, env, reservation, *, allow_preempt=True):
+    health = spark_health(env)
+
+    def admit(allow_offer):
+        with nullcontext() if args.dry_run else lock(reservation.parent / 'admission.lock'):
+            d = evaluate(req, env=env, name=args.name, offer=allow_offer, health=health)
+            if not args.dry_run:
+                if d.model:
+                    atomic(reservation, {'token': args.token, 'pool': pool_of(d.model), 'launcher_pid': os.getpid()})
+                elif d.offer:
+                    atomic(reservation, {'token': args.token, 'offer_until': time.time() + 300})
+            return d
+    d = admit(env.get('PROXY_LAUNCHER_QUEUE_REPLAY') != '1')
+    if allow_preempt and d.preempt and not args.dry_run and env.get('PROXY_AGENT_PREEMPT', '1') != '0':
+        with lock(reservation.parent / 'preempt.lock'):
+            d = admit(False)
+            if d.preempt and preempt(args, req, env, d.preempt):
+                d = admit(False)
+    return d
+
+
+def stage_job(args, req, model, cwd, out, receipt):
+    context = {k: v for k, v in req.env.items() if k in {'PATH', 'HOME', 'LANG', 'PROXY_AGENT_CAP_OVERRIDE',
+               'PROXY_AGENT_RUN_STATE_DIR', 'PROXY_AGENT_STATE_DIR', 'PROXY_AGENT_DISK_WATCH', 'PROXY_AGENT_DISK_LOW_KIB',
+               'PROXY_AGENT_DISK_WATCH_S', 'PROXY_AGENT_INKLING_FENCE', 'PROXY_AGENT_NO_CONTINUE', 'PROXY_AGENT_MAX_CONTINUE',
+               'PROXY_AGENT_MAX_WALL_S', 'PROXY_AGENT_RUNNING_WAIT_S', 'PROXY_AGENT_INKLING_TYPE_OK', 'INKLING_BASE_URL',
+               'INKLING_HEALTH_URL', 'SPARK_MODELS_URL', 'SPARK_PROXY_CAP', 'PROXY_PI_BIN', 'PROXY_PI_SERVED_MODEL',
+               'PROXY_LANE_STARTED_AT', 'PROXY_PREDECESSOR', 'PROXY_PREDECESSOR_OUT', 'PROXY_INHERITED_HEAD', 'PROXY_ESCALATIONS'}}
+    job_dir = Path(tempfile.mkdtemp(prefix='proxy-agent-job.'))
+    job = {'dir': str(job_dir), 'scripts': str(INSTALLED), 'name': args.name, 'type': args.role, 'cwd': str(cwd),
+           'brief': str(args.brief), 'original_brief': str(args.original), 'out': str(out), 'log': str(out.with_suffix('.log')),
+           'jsonl': str(out.with_suffix('.jsonl')), 'model': identity(model), 'model_arg': model_arg(model),
+           'nested': nested_models(req, model), 'pm_role': req.pm_role, 'max_turns': args.max_turns, 'token': args.token,
+           'channel': 'proxy-v2-' + args.token, 'review_receipt': receipt, 'agent_doc': str(agent_doc(args.role, cwd)), 'env': context}
+    atomic(job_dir / 'job.json', job)
+    return job
+
+
+def check_segment(path):
+    job = read_json(path)
+    env = {**os.environ, **job['env']}
+    host_gate(env)
+    brief = Path(job['original_brief']).read_text()
+    req = Request(job['type'], job['model_arg'], 1, brief, env, True)
+    reservation = run_root(env) / '.v2-admission' / (job['name'] + '.json')
+    with lock(reservation.parent / 'admission.lock'):
+        current = read_json(reservation)
+        active = reservation.parent.parent / job['name'] / 'active/token'
+        if current.get('token') != job['token'] or not active.is_file() or active.read_text().strip() != job['token']:
+            raise Refusal(75, 'lost_reservation')
+        d = evaluate(req, env=env, name=job['name'], offer=False)
+        if not d.model:
+            raise Refusal(75, 'continuation_capacity ' + str(d.reasons))
+        atomic(reservation, {**current, 'worker_pid': os.getppid()})
+    return 0
+
+
+def start(args, req, argv, handoff):
+    env = req.env
+    reservation = run_root(env) / '.v2-admission' / (args.name + '.json')
+    original = [f'--orig-arg={a}' for a in argv]
+    if not args.dry_run:
+        state(args, 'queue', ['--type', req.role, '--brief', str(args.original), *original], check=False)
+    host_gate(env)
+    review(args, 'check')
+    d = choose(args, req, env, reservation)
+    if d.refused:
+        raise Refusal(75, f'REFUSED model={req.model} reason={d.reasons[0][1]}')
+    if d.offer:
+        print(f'IN_PROCESS_AVAILABLE type={req.role} {d.offer}')
+        return 73
+    if not d.model:
+        note('NO_CAPACITY ' + ' '.join(f'{m}:{r}' for m, r in d.reasons))
+        if d.preempt:
+            note('PREEMPT_ELIGIBLE pool=' + d.preempt[1])
+        if args.dry_run:
+            print(f'QUEUED_AWAITING_OVERRIDE lane={args.name} obligation=preview')
+            return 74
+        queued = state(args, 'capacity-wait', ['--type', req.role, '--brief', str(args.original),
+                       '--pools', ' '.join(dict.fromkeys(pool_of(m) for m, _ in d.reasons)), *original], check=False)
+        return 74 if queued.returncode == 0 else 75
+    model = d.model
+    outdir = Path(env.get('PROXY_AGENT_OUT_DIR') or env.get('LUNA_OUT_DIR') or '/tmp/proxy-agent')
+    out = (args.out or outdir / f'{args.name}-{args.token[:10]}.md').absolute()
+    tier = ('LOW', 'MID', 'TOP')[req.tier] if req.model == 'auto' else 'RAW'
+    note(f'tier={tier} model={model} reason=first_usable launch_model={model_arg(model)}')
+    if args.dry_run:
+        note('DRY_RUN ' + json.dumps({'out': str(out), 'type': req.role, 'tier': tier, 'model': model,
+             'nested': nested_models(req, model), 'pm_role': req.pm_role, 'cwd': str(PM_REPO if req.pm_role else WORKTREES / args.name)}))
+        print(f'PROXY_AGENT_PATHS out={out} delivery={out}.delivery jsonl={out.with_suffix(".jsonl")}')
+        return 0
+    out.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    cwd = cwd_for(args, req)
+    # Reserve a real review round only after worktree/settings prerequisites can be found.
+    agent_doc(args.role, cwd)
+    host_gate(env)
+    receipt = review(args, 'reserve')
+    job = stage_job(args, req, model, cwd, out, receipt)
+    rung = (3 if req.role == 'hd-builder' else 2) if req.tier == 2 else 1
+    state(args, 'start', ['--type', req.role, '--brief', str(args.brief), '--cwd', str(cwd), '--out', str(out),
+                          '--model', identity(model), '--pm-role', str(int(req.pm_role)), '--rung', str(rung),
+                          '--lane-started-at', env.get('PROXY_LANE_STARTED_AT', ''), '--predecessor', env.get('PROXY_PREDECESSOR', ''),
+                          '--predecessor-out', env.get('PROXY_PREDECESSOR_OUT', ''), '--inherited-head', env.get('PROXY_INHERITED_HEAD', ''),
+                          '--escalations', env.get('PROXY_ESCALATIONS', '')])
+    if pool_of(model) == 'spark':
+        note(f'metering model={model} pool=spark cost_usd=0.00')
+    command = shlex.join([*PY, str(SCRIPTS / 'proxy_worker.py'), str(Path(job['dir']) / 'job.json')])
+    label = 'px-' + args.name.removeprefix('proxy-')
+    window = capture(['tmux', 'new-window', '-d', '-P', '-F', '#{window_id}', '-t', env.get('PROXY_AGENT_TMUX_SESSION', '0'),
+                      '-n', label, '-c', str(cwd), command], check=True).stdout.strip()
+    handoff.append(window)
+    subprocess.run(['tmux', 'set-option', '-w', '-t', window, '@proxy_name', args.name], check=False)
+    subprocess.run(['tmux', 'wait-for', job['channel']], check=False)
+    terminal = read_json(Path(job['dir']) / 'receipt.json')
+    rc = terminal.get('rc') if type(terminal.get('rc')) is int else 2
+    if rc == 0 and terminal.get('marker') in {'DONE', 'HANDOFF'} and not req.pm_role:
+        cleanup(cwd, args.name)
+    print(f'PROXY_AGENT_DONE rc={rc} type={req.role} model={identity(model)} window={sizing(model)[0]} out={out} log={job["log"]}', flush=True)
+    return rc
+
+
+def main(argv=None):
+    argv, env = list(sys.argv[1:] if argv is None else argv), dict(os.environ)
+    args = parse(argv, env)
+    owned, handoff, rc, reason = False, [], 2, ''
+    try:
+        if args.check_segment:
+            return check_segment(args.check_segment)
+        if not args.dry_run:
+            state(args, 'acquire')
+            owned = True
+        req = hydrate(args, env)
+        rc = start(args, req, argv, handoff)
+    except Refusal as exc:
+        rc, reason = exc.rc, exc.reason
+        note(reason)
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+        note(f'PROXY_AGENT_FAILED reason={type(exc).__name__}')
+    finally:
+        if owned and not handoff:
+            try:
+                state(args, 'abandon', ['--rc', str(rc), '--disk-low', str(int(reason.startswith('disk_low'))),
+                                        '--in-process', str(int(rc == 73))], check=False)
+            except (OSError, subprocess.SubprocessError):
+                note('WARN reason=run_state_abandon_failed')
+    return rc
+
+
+if __name__ == '__main__':
+    sys.exit(main())

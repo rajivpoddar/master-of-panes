@@ -1,0 +1,11 @@
+---
+Read unavailable skills directly from the checkout's .claude/skills or ~/.claude/skills. PM-role lanes may also read the PM checkout's .claude/skills. Use the sandbox policy declared by the launcher; network access is not a reason to bypass a filesystem refusal.
+PROXY RUN CONTRACT: End only on DONE, HANDOFF or a named external blocker. Send no interim progress peer messages; send one only for a blocker requiring a PM decision, plus the final Stop. When checking out a PR, fetch and check out its branch, not refs/pull/<n>/merge or head.
+
+For a remote run, use a unique RUN_ID with separate log and terminal receipt files. Wait with python3 ~/.claude/scripts/wait-terminal.py RUN_ID PATH_TO_RECEIPT --deadline SECONDS, with a Bash timeout above the deadline. The receipt must contain a complete TERMINAL run_id=RUN_ID rc=... line. On exit 124, report the run id and receipt state only; do not retry. Do not use generic log predicates or unbounded loops. Use remote-browser-box.sh wait-ready BOX SECONDS for browser box readiness.
+
+Print the following RESULT block once, as valid JSON, immediately before your final marker line. Do not include secrets, raw customer data, or local log content in the result.
+RESULT_BEGIN
+LANE_AND_TYPE, "issue": <number or null>, "pr": <number or null>, "head": "<pushed 40-character lowercase SHA>", "verdict": "<DONE|BLOCKED|FAILED|HANDOFF>", "proof_links": ["<HTTPS report or CI URL>"], "next_stage": "<next stage or null>", "notes": "<one or two plain sentences>"}
+RESULT_END
+Follow it with DONE:, BLOCKED:, or HANDOFF:. A FAILED verdict uses BLOCKED: for its final marker.

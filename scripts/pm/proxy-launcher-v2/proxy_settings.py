@@ -1,0 +1,94 @@
+"""Per-lane settings; never edits the operator's UserPromptSubmit chain."""
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import subprocess
+
+from proxy_launcher import HOME, PM_REPO, PY, atomic, helper
+from proxy_pools import INK, first_line
+
+PM_PRETOOL = ('block-cto-mention-without-ladder', 'block-invalid-backlog-issue-create',
+              'block-status-todo-without-ready-pool', 'block-missing-directive-contract-issue-create',
+              'block-modal-secret-create', 'block-raw-tmux-slot')
+COMPANION_ROLES = {'codex-diag-reviewer', 'codex-plan-reviewer', 'codex-code-reviewer', 'codex-qa-reviewer',
+                   'codex-arch-reviewer', 'hd-planner', 'hd-builder', 'hd-proof-qa'}
+
+
+def hook(matcher, command):
+    return {'matcher': matcher, 'hooks': [{'type': 'command', 'command': command, 'timeout': 8}]}
+
+
+def shared_hooks():
+    pm = json.loads((PM_REPO / '.claude/settings.json').read_text())
+    hooks = []
+    for group in pm.get('hooks', {}).get('PreToolUse', []):
+        selected = [h for h in group.get('hooks', []) if any(s in h.get('command', '') for s in PM_PRETOOL)]
+        if selected:
+            hooks.append({'matcher': group.get('matcher', ''), 'hooks': selected})
+    if not all(any(s in h.get('command', '') for g in hooks for h in g['hooks']) for s in PM_PRETOOL):
+        raise ValueError('PM_safety_hooks_incomplete')
+    guards = HOME / '.claude/hooks'
+    relay = HOME / '.local/share/master-of-panes/current/scripts/bulk_read_guard.py'
+    hooks += [hook('Bash', shlex.join(['bash', str(guards / 'block-force-push-rebase.sh')])),
+              hook('Bash', shlex.join(['bash', str(guards / 'pretooluse-reason-wrapper.sh'),
+                                        str(guards / 'block-rm-rf-with-clean-next-hint.py')]))]
+    bulk_cmd = shlex.join(['bash', '-c', 'if [ -f "$1" ]; then python3 -I "$1"; fi; exit 0', '_', str(relay)])
+    hooks += [hook(matcher, bulk_cmd) for matcher in ('Read', 'Bash')]
+    fence_cmd = shlex.join(['bash', '-c', 'if [ -f "$1" ]; then python3 -I "$1" hook; [ "$?" = 2 ] && exit 2; fi; exit 0',
+                          '_', helper('proxy-fence.py')])
+    hooks.append(hook('Bash', fence_cmd))
+    return hooks
+
+
+def settings(job, env, brief, log):
+    tmp = Path(job['dir'])
+    pi = job['model'] == 'pi/' + INK
+    native = job['model'] == INK and env.get('PROXY_AGENT_INKLING_FENCE') == '1'
+    deny = ['git reset --hard*', 'git restore *', 'gh pr merge *', 'git push --force*', 'git push -f*',
+            'ssh *localhost*', 'ssh *127.0.0.1*', 'ssh *::1*', 'ssh *0.0.0.0*', 'ssh *heydonna.local*',
+            'ssh *heydonna *', 'ssh heydonna', 'ssh *192.168.68.111*', 'ssh *ProxyCommand*', 'ssh *LocalCommand*',
+            'ssh *PermitLocalCommand*', '*ssh *localhost*', '*ssh *127.0.0.1*', '*ssh *192.168.68.111*', '*ssh *heydonna.local*']
+    if any(marker in job['name'] for marker in ('heartbeat', 'hourly')) or re.match(r'^MODE:\s*(heartbeat|hourly)\b', first_line(brief), re.I):
+        deny += ['gh run rerun*', 'gh run cancel*', 'gh workflow run*', 'gh pr ready*', 'gh pr close*', 'gh pr edit*',
+                 '*pm-admit-ci.sh*', 'git push*']
+    roots = ['/tmp', '/private/tmp'] + [str(HOME / p) for p in ('.heydonna/qa-convex-leases', '.npm', '.bun', '.cache',
+                                                                 '.claude/state', '.claude/projects')]
+    if job['type'] in COMPANION_ROLES:
+        base = HOME / '.codex-companions'
+        roots.extend(str(base / p) for p in ('sqlite', 'sessions', 'shell_snapshots', 'thread-writer-locks', 'log', 'ipc',
+                     'tmp', 'cache', 'rollout-migrations', 'session_index.jsonl', '.sqlite-maintenance.lock',
+                     '.tmp/plugins.sync.lock', '.tmp/rollout-compression.lock', '.tmp/rollout-maintenance.lock'))
+        roots.extend(str(db) + suffix for db in sorted(base.glob('*.sqlite')) for suffix in ('', '-wal', '-shm'))
+    exclusions = [prefix + script + ' *' for prefix in (str(HOME / '.claude/scripts') + '/', '~/.claude/scripts/')
+                  for script in ('remote-test-box.sh', 'remote-browser-box.sh', 'remote-qa-spec.sh')]
+    exclusions.append(str(HOME / '.local/share/master-of-panes/current/scripts/bulk-read-lane') + ' *')
+    data = {'hooks': {'PreToolUse': shared_hooks()}, 'permissions': {'deny': [f'Bash({d})' for d in deny]},
+            'sandbox': {'enabled': pi, 'failIfUnavailable': pi, 'autoAllowBashIfSandboxed': True,
+                        'allowUnsandboxedCommands': False, 'enableWeakerNetworkIsolation': True, 'excludedCommands': exclusions,
+                        'filesystem': {'allowWrite': roots, 'denyWrite': [], 'denyRead': []}}}
+    skill_args = ['--agent-file', job['agent_doc'], '--brief', job['original_brief']]
+    if not job['pm_role']:
+        skill_args += ['--cwd', job['cwd']]
+    if env.get('PROXY_AGENT_SKILL_ALLOWLIST', '1') != '0':
+        try:
+            r = subprocess.run([*PY, helper('proxy-skill-overrides.py'), *skill_args], stdout=subprocess.PIPE,
+                               stderr=log, env=env, timeout=15, text=True, check=True)
+            overrides = json.loads(r.stdout)
+            if isinstance(overrides.get('skillOverrides'), dict):
+                data['skillOverrides'] = overrides['skillOverrides']
+        except (OSError, subprocess.SubprocessError, ValueError):
+            pass  # same discovery fallback as V1; not a permissions fallback
+    path = tmp / 'settings.json'
+    atomic(path, data)
+    profile = None
+    if native:
+        resolved = sorted({os.path.realpath(p) for p in roots})
+        if '/' in resolved:
+            raise ValueError('unbounded_write_fence')
+        profile = tmp / 'sandbox.sb'
+        profile.write_text('\n'.join(['(version 1)', '(allow default)', '(deny file-write*)',
+                                    '(allow file-write-data (literal "/dev/null"))'] +
+                                    [f'(allow file-write* (subpath {json.dumps(p, ensure_ascii=False)}))' for p in resolved]))
+    return path, profile, skill_args

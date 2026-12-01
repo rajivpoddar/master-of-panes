@@ -1,0 +1,374 @@
+#!/usr/bin/env python3
+"""Static tmux worker. The job envelope carries data, not executable shell or credentials."""
+import datetime as dt
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import threading
+import time
+
+SCRIPTS = Path(__file__).resolve().parent
+sys.path.insert(0, str(SCRIPTS))
+from proxy_burn import Burn
+from proxy_launcher import HOME, PM_REPO, PY, atomic, helper, number
+from proxy_pools import INK, ORN, QWEN, pool_of, sizing
+from proxy_settings import settings
+
+NO_CONTINUE = ('pm-lock-release', 'prod-', 'manual-lease-release', 'customer-artifact-investigator',
+               'remote-qa-runner', 'pm-admission-reviewer', 'codex-', 'main-red-skip')
+TERMINAL = re.compile(r'^\s*\**\s*(DONE|BLOCKED|HANDOFF)\s*:', re.I)
+QUOTA = re.compile(r'(?im)(?:^\s*(?:api error:|error:|http(?: status)?[: ]|status(?:_code)?[=: ]|retrying[^\n]*?\b)\s*(402|429)\b|"status"\s*:\s*(402|429)\b)')
+CONVEYOR = {'hd-planner', 'hd-builder', 'hd-proof-qa', 'hd-investigator'}
+CONTRACT = SCRIPTS / 'proxy-worker-contract.txt'
+
+
+def tail(path, size=65536, since=0):
+    try:
+        with Path(path).open('rb') as f:
+            end = f.seek(0, os.SEEK_END)
+            f.seek(min(end, max(since, end - size)))
+            return f.read(size).decode(errors='replace')
+    except OSError:
+        return ''
+
+
+def terminal_event(path):
+    for line in reversed(tail(path).splitlines()):
+        try:
+            evt = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(evt, dict) and evt.get('type') in ('result', 'error'):
+            return evt
+    return {}
+
+
+def terminal_marker(out):
+    lines = [line for line in tail(out).splitlines() if line.strip()]
+    marker = TERMINAL.match(lines[-1]) if lines else None
+    return marker[1].upper() if marker else ''
+
+
+def quota_status(events, log, offset, cli_rc):
+    event = terminal_event(events)
+    if event.get('type') == 'result' and not event.get('is_error') and not str(event.get('subtype', '')).startswith('error') and not cli_rc:
+        return 0, 0  # a successful terminal event supersedes earlier retried errors
+    text = tail(log, since=offset)
+    if event.get('type') == 'error' or event.get('is_error') or str(event.get('subtype', '')).startswith('error'):
+        text += '\n' + json.dumps({key: event.get(key) for key in ('result', 'errors', 'message', 'error', 'status')})
+        if re.search(r'"(?:type|code)"\s*:\s*"rate_limit_error"', text, re.I) and not QUOTA.search(text):
+            return 429, 3600
+    found = list(QUOTA.finditer(text))
+    if not found:
+        return 0, 0
+    match = found[-1]
+    reset = re.search(r'resets in\s*(?:(\d+)\s*h)?\s*(?:(\d+)\s*m)?\s*(?:(\d+)\s*s)?', text[match.end():], re.I)
+    seconds = sum(int(n or 0) * scale for n, scale in zip(reset.groups(), (3600, 60, 1))) if reset else 0
+    return int(match[1] or match[2]), min(seconds, 7 * 86400) or 3600
+
+
+def client_env():
+    """Read only the static client assignments, never execute a shell sourced in tmux."""
+    result = {}
+    for line in (HOME / '.config/cliproxyapi/client.env').read_text().splitlines():
+        m = re.fullmatch(r'\s*(?:export\s+)?(CLIPROXY_BASE_URL|CLIPROXY_API_KEY)\s*=\s*(.*)', line)
+        if m:
+            values = shlex.split(m[2], comments=True)
+            if len(values) == 1:
+                result[m[1]] = values[0]
+    if not result.get('CLIPROXY_API_KEY'):
+        raise ValueError('cliproxy_key_unavailable')
+    base = result.get('CLIPROXY_BASE_URL', 'http://127.0.0.1:8317')
+    if not re.fullmatch(r'https?://(?:127\.0\.0\.1|localhost)(?::\d+)?/?', base):
+        raise ValueError('cliproxy_base_not_local')
+    return base, result['CLIPROXY_API_KEY']
+
+
+def by_env(job):
+    env = {**os.environ, **job['env']}
+    for key in ('ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL', 'CLAUDECODE'):
+        env.pop(key, None)
+    model = job['model']
+    window, out = sizing(model)
+    ink = model in (INK, 'pi/' + INK)
+    base, key = (env.get('INKLING_BASE_URL', 'http://192.168.68.114:18120'), 'local-only') if ink else client_env()
+    env.update(ANTHROPIC_BASE_URL=base, ANTHROPIC_AUTH_TOKEN=key, PROXY_AGENT='1', PROXY_AGENT_RUN='1',
+               PROXY_AGENT_TYPE=job['type'], PROXY_AGENT_NAME=job['name'], PROXY_AGENT_RUN_NAME=job['name'],
+               PROXY_AGENT_RUN_TOKEN=job['token'], PROXY_LAUNCHER_V2='1', PROXY_AGENT_NOTICE_MODEL=model,
+               CLAUDE_CODE_ATTRIBUTION_HEADER='0', CLAUDE_CODE_MAX_CONTEXT_TOKENS=str(window),
+               CLAUDE_CODE_AUTO_COMPACT_WINDOW=str(min(window, 200000 if ink else 1000000)),
+               CLAUDE_CODE_MAX_OUTPUT_TOKENS=str(out))
+    for role, nested in job['nested'].items():
+        env['ANTHROPIC_DEFAULT_' + role + '_MODEL'] = model if ink else nested or 'burn-refused-' + role.lower()
+    env.setdefault('CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS', '0')
+    if ink:
+        env.update(CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC='1', CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS='1', DISABLE_AUTOUPDATER='1',
+                   PROXY_PI_BASE_URL=base)
+    if model in (ORN, QWEN):
+        env.setdefault('MAX_THINKING_TOKENS', '2048')
+    if job['type'].endswith('-reviewer') or job['type'] in {'hd-planner', 'hd-investigator', 'customer-artifact-investigator'}:
+        env['BULK_READ_EXEMPT'] = '1'
+    # Fetch credentials outside the optional write fence; never serialize them.
+    if not env.get('GH_TOKEN'):
+        try:
+            gh = subprocess.run(['gh', 'auth', 'token'], capture_output=True, text=True, timeout=10, env=env)
+            if gh.returncode == 0:
+                env['GH_TOKEN'] = gh.stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return env
+
+
+def make_prompt(job, env, original, log):
+    prompt = Path(job['dir']) / 'prompt.md'
+    values = {'lane': job['name'], 'type': job['type']}
+    contract = CONTRACT.read_text().replace('LANE_AND_TYPE', json.dumps(values)[:-1])
+    with prompt.open('w', encoding='utf-8') as p:
+        p.write(Path(job['brief']).read_text() + '\n\n' + contract)
+        if job['review_receipt']:
+            if job['type'] == 'hd-proof-qa':
+                p.write('\nFor a completed QA verdict, post exactly one PR comment starting with hd-proof-qa: <PASS|REVISE|BLOCK|FAIL> at <reviewed SHA>.')
+            p.write('\nInclude the following line verbatim in the completed verdict receipt, not in carry-forwards, S153 dispositions, or setup errors:\n')
+            p.write('REVIEW_ROUND_RECEIPT: ' + job['review_receipt'] + '\n')
+        p.flush()
+        subprocess.run([*PY, helper('proxy-handoff.py'), 'inject', '--brief', str(original), '--type', job['type'],
+                        '--name', job['name']], stdout=p, stderr=log, stdin=subprocess.DEVNULL, env=env, timeout=15)
+    return prompt
+
+
+def worker_cmd(job, env, brief, log):
+    path, profile, skill_args = settings(job, env, brief, log)
+    doc = Path(job['agent_doc']).read_text()
+    parts = doc.split('---', 2) if doc.startswith('---\n') else []
+    body = parts[2].strip() if len(parts) == 3 else doc
+    tools = re.search(r'^tools:[ \t]*(.+)$', parts[1], re.M) if len(parts) == 3 else None
+    allowed = tools[1].strip('[]\" ') if tools else ''
+    model = job['model']
+    binpath = shutil.which('claude', path=env.get('PATH'))
+    if model == 'pi/' + INK:
+        binpath = helper('pi-lane/claude')
+    if not binpath or not os.access(binpath, os.X_OK):
+        raise ValueError('lane_runtime_missing')
+    prefix = [binpath]
+    if profile:
+        if not os.access('/usr/bin/sandbox-exec', os.X_OK):
+            raise ValueError('native_write_fence_unavailable')
+        prefix = ['/usr/bin/sandbox-exec', '-f', str(profile), '/usr/bin/env', 'TMPDIR=/private/tmp', binpath]
+    # No model id is derived from the brief. The same exact argv is reused for continuations.
+    args = [*prefix, '-p', '--name', job['name'], '--model', job['model_arg'], '--max-turns', str(job['max_turns']),
+            '--output-format', 'stream-json', '--verbose', '--dangerously-skip-permissions', '--setting-sources',
+            'user' if job['pm_role'] else 'user,project', '--settings', str(path), '--append-system-prompt', body]
+    if allowed.lower() not in ('', '*', 'all tools'):
+        args += ['--allowedTools', allowed]
+    if pool_of(model) in ('claude', 'ultra'):
+        args += ['--effort', 'high']
+    if model in (INK, 'pi/' + INK):
+        args += ['--strict-mcp-config']
+    plugin = HOME / '.claude/pm-skills-plugin'
+    if job['pm_role'] and (plugin / 'skills').is_dir():
+        args += ['--plugin-dir', str(plugin)]
+    if model == 'pi/' + INK:
+        args += ['--proxy-filesystem-fence', str(path)]
+        if job['pm_role']:
+            args2 = ['--repo-skills', str(PM_REPO / '.claude/skills')]
+        else:
+            args2 = []
+        skill_path = Path(job['dir']) / 'skills.json'
+        with skill_path.open('w') as f:
+            subprocess.run([*PY, helper('proxy-skill-overrides.py'), '--skill-paths', *skill_args, *args2], check=True,
+                           stdout=f, stderr=log, env=env, timeout=15)
+        args += ['--proxy-skill-paths', str(skill_path)]
+    return args
+
+
+class Lane:
+    def __init__(self, job, jobfile):
+        self.job, self.jobfile = job, jobfile
+        self.out, self.jsonl, self.log = (Path(job[k]) for k in ('out', 'jsonl', 'log'))
+        self.stopping = threading.Event()
+        self.stop_reason = ''
+        self.children = []
+        self.env = {**os.environ, **job['env']}
+
+    def abort(self, why, sig):
+        self.stop_reason = why
+        self.stopping.set()
+        # Only the child process groups created by this worker belong to it.
+        for child in tuple(self.children):
+            if child.poll() is None:
+                try:
+                    os.killpg(child.pid, sig)
+                except ProcessLookupError:
+                    pass
+
+    def disk_watch(self):
+        every = number(self.env, 'PROXY_AGENT_DISK_WATCH_S', 60, lo=1)
+        limit = number(self.env, 'PROXY_AGENT_DISK_LOW_KIB', 10 * 1024**2)
+        while not self.stopping.wait(every):
+            try:
+                free = shutil.disk_usage('/').free // 1024
+            except OSError:
+                continue
+            if free < limit:
+                self.log.with_suffix(self.log.suffix + '.disk_low').write_text(f'disk_low free_kib={free} low_kib={limit:g}\n')
+                self.abort('disk_low', signal.SIGTERM)
+                for child in tuple(self.children):
+                    try:
+                        child.wait(timeout=8)
+                    except subprocess.TimeoutExpired:
+                        self.abort('disk_low', signal.SIGKILL)
+                return
+
+    def log_line(self, log, text):
+        log.write(f'[{dt.datetime.now(dt.timezone.utc).isoformat()}] {text}\n')
+        log.flush()
+
+    def segment(self, argv, prompt, target, events, log):
+        if self.stopping.is_set():
+            return 143, 0
+        admitted = subprocess.run([*PY, str(SCRIPTS / 'proxy_launcher.py'), '--check-segment', str(self.jobfile)],
+                                  env=self.env, stderr=log, stdin=subprocess.DEVNULL, timeout=20)
+        if admitted.returncode or self.stopping.is_set():
+            self.stop_reason = 'capacity-stop' if not self.stopping.is_set() else self.stop_reason
+            return (75 if self.stop_reason == 'capacity-stop' else 143), 0
+        with prompt.open('rb') as inputf:
+            first = subprocess.Popen(argv, stdin=inputf, stdout=subprocess.PIPE, stderr=log, env=self.env, start_new_session=True)
+            self.children = [first]
+            try:
+                snd = subprocess.Popen([*PY, '-u', helper('proxy-agent-stream.py'), str(target), str(events)],
+                                       stdin=first.stdout, stderr=log, env=self.env, start_new_session=True)
+                self.children.append(snd)
+                if self.stopping.is_set():
+                    self.abort(self.stop_reason, signal.SIGTERM)
+            finally:
+                first.stdout.close()
+            cli_rc, render_rc = first.wait(), snd.wait()
+            self.children.clear()
+        return cli_rc or render_rc, cli_rc
+
+    def rotate_or_cool(self, status, seconds, prior, log):
+        j = self.job
+        pool = pool_of(j['model'])
+        if status == 429 and pool == 'claude':
+            pin = HOME / '.claude/state/proxy-claude-account-pin'
+            try:
+                if prior and tail(pin, 256) == prior:
+                    subprocess.run([*PY, helper('cliproxy-claude-switch.py'), '--on-429'], stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=self.env, timeout=60)
+                if prior and tail(pin, 256) not in ('', prior):
+                    self.log_line(log, 'PROXY_AGENT_429_ROTATED retry=not_automatic')
+                    return
+            except (OSError, subprocess.SubprocessError):
+                self.log_line(log, 'PROXY_AGENT_429_ROTATION_UNAVAILABLE')
+        Burn(self.env).record_cooldown('*' if pool in {'claude', 'ultra', 'grok', 'opencode', 'sarvam'} else j['model'], pool, seconds)
+        self.log_line(log, f'PROXY_AGENT_MODEL_EXHAUSTED model={j["model"]} status={status} seconds={seconds}')
+
+    def run(self):
+        j = self.job
+        os.chdir(j['cwd'])
+        self.env = by_env(j)
+        if self.env.get('PROXY_AGENT_DISK_WATCH', '1') != '0':
+            threading.Thread(target=self.disk_watch, daemon=True).start()
+        with self.log.open('a', encoding='utf-8') as log:
+            original = Path(j['original_brief'])
+            refs = [re.search(r'^\s*' + k + r'\s*:\s*#?(\d+)\b', original.read_text(), re.I | re.M) for k in ('ISSUE', 'PR')]
+            self.log_line(log, f'LAUNCH name={j["name"]} ISSUE:{refs[0][1] if refs[0] else "UNKNOWN"} '
+                          f'PR:{refs[1][1] if refs[1] else "UNKNOWN"} model_id={j["model"]} MODE:{"pm" if j["pm_role"] else "dev"}')
+            argv = worker_cmd(j, self.env, original.read_text(), log)
+            prompt = make_prompt(j, self.env, original, log)
+            subprocess.Popen([*PY, helper('proxy-run-state.py'), 'running', '--name', j['name'], '--token', j['token'],
+                              '--wait-s', self.env.get('PROXY_AGENT_RUNNING_WAIT_S', '180')], stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=log, env=self.env, start_new_session=True)
+            started, sid = time.monotonic(), ''
+            limit = int(number(self.env, 'PROXY_AGENT_MAX_CONTINUE', 6, hi=100))
+            wall = number(self.env, 'PROXY_AGENT_MAX_WALL_S', 10800)
+            continuation = Path(j['dir']) / 'continue.md'
+            continuation.write_text('Continue the existing task. End with the required RESULT block and DONE:, BLOCKED:, or HANDOFF:.\n')
+            for idx in range(limit + 1):
+                segment_dir = Path(j['dir'])
+                out, events = (self.out, self.jsonl) if not idx else (segment_dir / f'result-{idx}.md', segment_dir / f'events-{idx}.jsonl')
+                extra = ['--resume', sid] if idx else []
+                prior = tail(HOME / '.claude/state/proxy-claude-account-pin', 256) if pool_of(j['model']) == 'claude' else ''
+                offset = self.log.stat().st_size
+                rc, cli_rc = self.segment(argv + extra, continuation if idx else prompt, out, events, log)
+                if rc == 75 or self.stopping.is_set():
+                    return 143 if self.stopping.is_set() else 75
+                status, seconds = quota_status(events, self.log, offset, cli_rc)
+                if idx:
+                    if out.is_file():
+                        shutil.copyfile(out, self.out)
+                    if events.is_file():
+                        with events.open('rb') as src, self.jsonl.open('ab') as dst:
+                            shutil.copyfileobj(src, dst)
+                if status:
+                    self.rotate_or_cool(status, seconds, prior, log)
+                    return rc or 1
+                result = terminal_event(events)
+                usage = result.get('usage')
+                fields = ('input_tokens', 'output_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens')
+                if isinstance(usage, dict) and all(type(usage.get(key, 0)) is int and usage.get(key, 0) >= 0 for key in fields):
+                    self.log_line(log, f'PROXY_AGENT_USAGE model={j["model"]} segment={idx + 1} ' +
+                                  ' '.join(f'{key}={usage.get(key, 0)}' for key in fields))
+                else:
+                    self.log_line(log, f'PROXY_AGENT_USAGE model={j["model"]} segment={idx + 1} unavailable')
+                if ((rc and result.get('subtype') != 'error_max_turns') or j['type'].startswith(NO_CONTINUE) or
+                        self.env.get('PROXY_AGENT_NO_CONTINUE') == '1' or time.monotonic() - started >= wall or terminal_marker(out)):
+                    return rc
+                reply = subprocess.run([*PY, helper('proxy-agent-result.py'), str(events)], capture_output=True, text=True,
+                                       env=self.env, timeout=10)
+                sid, _, terminal = reply.stdout.strip().partition('\t')
+                if terminal != '0' or not sid:
+                    return rc
+                self.log_line(log, f'PROXY_AGENT_CONTINUE n={idx + 1}')
+            return rc
+
+    def finish(self, rc):
+        j = self.job
+        env = {**self.env, 'PROXY_AGENT_RUN_TOKEN': j['token'], 'PROXY_AGENT_RUN_NAME': j['name'],
+               'PROXY_AGENT_STOP_MODEL': j['model'], 'PROXY_AGENT_STOP_LOG': str(self.log), 'PROXY_AGENT_STOP_JSONL': str(self.jsonl),
+               'PROXY_AGENT_STOP_TYPE': j['type'], 'PROXY_AGENT_STOP_BRIEF': j['original_brief'], 'PROXY_AGENT_STOP_REASON': self.stop_reason}
+        # A single opt-in worker's exit must not opt in the entire Ready Pool;
+        # queued candidate rows carry their own launcher version in their intent.
+        env.pop('PROXY_LAUNCHER_V2', None)
+        try:
+            cmd = ['/bin/bash', helper('proxy-agent-stop.sh'), j['name'], str(rc), str(self.out), str(self.out) + '.delivery']
+            subprocess.run(cmd, stdin=subprocess.DEVNULL, env=env, timeout=120)
+            if j['type'] in CONVEYOR:
+                subprocess.run([*PY, helper('proxy-agent-notify.py'), 'stop', '--type', j['type'], '--brief', j['original_brief'],
+                                '--name', j['name'], '--model', j['model'], '--out', str(self.out), '--jsonl', str(self.jsonl), '--rc', str(rc)],
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, env=env, timeout=45)
+        except (OSError, subprocess.SubprocessError) as exc:
+            print('PROXY_AGENT_WARN reason=stop_delivery_' + type(exc).__name__, file=sys.stderr)
+        finally:
+            atomic(Path(j['dir']) / 'receipt.json', {'rc': rc, 'marker': terminal_marker(self.out), 'reason': self.stop_reason})
+            subprocess.run(['tmux', 'wait-for', '-S', j['channel']], check=False, timeout=10)
+
+
+def main(jobfile):
+    meta = jobfile.lstat()
+    if not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.getuid() or meta.st_mode & 0o077:
+        return 2
+    lane = Lane(json.loads(jobfile.read_text()), jobfile)
+    for sig in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):
+        signal.signal(sig, lambda _sig, _frame: lane.abort('signal', signal.SIGTERM))
+    rc = 2
+    try:
+        rc = lane.run()
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        print('PROXY_AGENT_FAILED reason=' + type(exc).__name__, file=sys.stderr)
+        lane.abort('worker_failed', signal.SIGTERM)
+    finally:
+        lane.stopping.set()
+        lane.finish(rc)
+    return rc
+
+
+if __name__ == '__main__':
+    sys.exit(main(Path(sys.argv[1])))
