@@ -576,15 +576,6 @@ LATE_OUTCOMES = {'worker_pane_unconfirmed', 'worker_wait_deadline', 'worker_stil
                  'worker_runtime_unconfirmed', 'worker_handoff_unconfirmed'}
 
 
-def pane_live(pane, env):
-    """True/False from tmux's pane list; None when tmux itself could not answer."""
-    try:
-        listing = capture(['tmux', 'list-panes', '-a', '-F', '#{pane_id} #{pane_dead}'], timeout=5, env=env, check=True).stdout.splitlines()
-    except (OSError, subprocess.SubprocessError):
-        return None
-    return pane + ' 0' in listing
-
-
 UNKNOWN_CUSTODY_RC = 76  # worker started but neither its receipt nor a live worker could be proven: do not replay
 
 
@@ -592,8 +583,9 @@ def worker_alive(job_dir, pane, env):
     """Evidence string only from THIS job's own worker, else ''. Never touches the lane.
 
     worker.lock lives in this job's private dir and the kernel drops the flock when its holder exits, so a held lock is a live
-    worker of this job. The pane id was returned by this launch's own tmux new-window. A recently-modified stream file is NOT
-    evidence: a worker that already exited leaves one behind and would be reported STARTED while its lane is stranded."""
+    worker of this job. A live pane alone is NOT evidence (the pane can be up before the worker reaches its lock), and neither is
+    a recently-modified stream file (a worker that already exited leaves one behind): without the held lock the caller re-reads
+    the terminal receipt and otherwise exits 76 with custody kept. `pane` is accepted for call-site compatibility only."""
     try:
         with lock(job_dir / 'worker.lock', nonblocking=True):
             pass  # nobody holds it: the worker is not running (or has not started yet)
@@ -601,8 +593,6 @@ def worker_alive(job_dir, pane, env):
         return 'worker_lock_held'
     except OSError:
         pass
-    if pane and pane_live(pane, env):
-        return f'pane={pane}'
     return ''
 
 

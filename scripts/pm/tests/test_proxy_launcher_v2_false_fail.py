@@ -157,6 +157,30 @@ def test_truly_dead_worker_still_exits_2(h, capsys):
     assert 'abandon' in h.states
 
 
+def test_alive_pane_with_free_lock_and_no_receipt_is_unknown_custody_not_started(h, monkeypatch, capsys):
+    """CTO REVISE on 35187b95: a pane can be up before the worker reaches its lock; a live pane alone is never STARTED."""
+    monkeypatch.setattr(launcher, 'await_worker', lambda *_a: ({}, 'worker_pane_unconfirmed'))
+    h.panes = [PANE + ' 0']  # tmux says the pane is alive; worker.lock is unheld; no receipt
+    h.reservation().write_text(json.dumps({'token': h.args.token}))
+    rc = launcher.start(h.args, h.req, [], [])
+    out = capsys.readouterr()
+    assert rc == launcher.UNKNOWN_CUSTODY_RC == 76
+    assert 'PROXY_AGENT_STARTED' not in out.out and 'evidence=pane=' not in out.out + out.err
+    assert 'PROXY_AGENT_UNKNOWN_CUSTODY lane=proxy-lane-a' in out.err and 'custody=retained' in out.err
+    assert 'abandon' not in h.states
+    res = json.loads(h.reservation().read_text())
+    assert res['worker_unconfirmed'] is True and res['job_dir'] == str(h.jobdir)
+    assert launcher.worker_alive(h.jobdir, PANE, h.env) == ''  # the pane argument alone never yields evidence
+
+
+def test_alive_pane_with_free_lock_but_terminal_receipt_returns_receipt(h, monkeypatch, capsys):
+    _late(h, monkeypatch, {'rc': 0, 'marker': 'DONE'})
+    h.panes = [PANE + ' 0']
+    assert launcher.start(h.args, h.req, [], []) == 0
+    out = capsys.readouterr().out
+    assert 'PROXY_AGENT_DONE rc=0' in out and 'PROXY_AGENT_STARTED' not in out
+
+
 def test_unconfirmed_and_nothing_alive_is_unknown_custody(h, capsys):
     h.panes = None  # tmux blind AND no lock holder AND no fresh stream
     rc = launcher.start(h.args, h.req, [], [])
