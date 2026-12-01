@@ -1,5 +1,6 @@
 """Focused, offline contract tests for the V2 candidate; no provider calls."""
 import http.server
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,7 @@ import subprocess
 import sys
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -16,9 +18,14 @@ PM = Path(__file__).resolve().parents[1]
 SCRIPT_DIR = PM / 'proxy-launcher-v2'
 LEGACY = PM / 'shared-assets/claude/scripts'
 sys.path.insert(0, str(SCRIPT_DIR))
+import proxy_launcher as launcher
 from proxy_burn import Burn
 from proxy_launcher import parse
-from proxy_pools import INK, SOL, Request, decide, pool_of, policy_reason, resolved_type
+from proxy_pools import GROK, INK, OC, SOL, SONNET, TERRA, ULTRA, Request, decide, model_arg, pool_of, policy_reason, resolved_type
+
+
+def fast_spark(_live):
+    return True, 'spark_throughput_ok'
 
 
 class Meter:
@@ -32,16 +39,16 @@ class Meter:
         return self.details.get('cooldown', {}).get(model, '')
 
 
-def pick(role, pin='auto', brief='', env=None, *, meter=None, live=None, spark=True):
+def pick(role, pin='auto', brief='', env=None, *, meter=None, live=None, spark=True, throughput=fast_spark):
     r = Request(role, pin, 1, brief, env or {})
-    return decide(r, meter or Meter(), live or {}, lambda m: spark, 10)
+    return decide(r, meter or Meter(), live or {}, lambda m: spark, 10, spark_throughput=throughput)
 
 
 @pytest.mark.parametrize('pin', ['AUTO', 'auto(high)', 'hy4-flash-free(high)', 'opencode-go-muse-spark-1.3-contributor[1m]',
                                  'gemini-4-hydrogen-xhigh', 'claude-opus-5-5-high'])
 def test_deny_router_equivalent_identity_even_with_eligibility_override(pin):
     req = Request('hd-builder', pin, 1, 'WORK_SHAPE: small-rework', {'PROXY_AGENT_INKLING_TYPE_OK': 'rajiv:1234.5678'})
-    d = decide(req, Meter(claude=(True, 'ok'), opencode=(True, 'ok')), {}, lambda m: True, 10)
+    d = decide(req, Meter(claude=(True, 'ok'), opencode=(True, 'ok')), {}, lambda m: True, 10, spark_throughput=fast_spark)
     assert d.refused and not d.model and not d.preempt
 
 
@@ -58,9 +65,29 @@ def test_local_first_for_small_rework_but_not_unspecified_or_discovery():
     assert pick('hd-investigator', env={'PROXY_AGENT_INKLING_TYPE_OK': 'rajiv:1234.5678'}).model == INK
 
 
-@pytest.mark.parametrize('pool', ['opencode', 'grok', 'sarvam'])
-def test_middle_tier_walk_reaches_new_paid_pools(pool):
-    assert pool_of(pick('hd-builder', meter=Meter(**{pool: (True, 'burn=1 ceiling=2')})).model) == pool
+def test_mid_walk_order_from_eligible_local_through_paid_spillover():
+    models = {
+        'opencode': OC[0], 'claude': SONNET, 'ultra': ULTRA[1],
+        'codex': TERRA, 'grok': GROK, 'sarvam': 'sarvam-glm-5.3',
+    }
+    usable = dict.fromkeys(models, (True, 'burn=1 ceiling=2'))
+    brief = 'WORK_SHAPE: small-rework'
+    assert pick('hd-builder', brief=brief, meter=Meter(**usable)).model == INK
+    for pool, model in models.items():
+        assert pick('hd-builder', brief=brief, meter=Meter(**usable), spark=False).model == model
+        usable.pop(pool)
+
+
+@pytest.mark.parametrize('pin', ['opencode-go', 'opencode-go-deepseek-v4.1-flash', 'opencode-go(high)'])
+def test_legacy_opencode_raw_pin_preserves_argv_and_cannot_bypass_meter(pin):
+    ok = Meter(opencode=(True, 'burn=1 ceiling=2'), claude=(True, 'ok'))
+    selected = pick('hd-planner', pin, meter=ok)
+    assert selected.model == pin and model_arg(selected.model) == pin
+    for reason in ('over_budget burn=3 ceiling=2', 'cache_unavailable'):
+        blocked = pick('hd-planner', pin, meter=Meter(opencode=(False, reason), claude=(True, 'ok')))
+        assert (blocked.model, blocked.offer, blocked.reasons) == (None, '', ((pin, reason),))
+    auto = pick('hd-planner', meter=ok)
+    assert auto.model != pin
 
 
 def test_unknown_is_not_pressure_that_authorizes_preemption():
@@ -76,18 +103,57 @@ def test_pm_offer_never_for_reviews_queue_replay_pins_or_p0():
     assert not pick('claude', 'terra', 'MODE: hourly', meter=m).offer
     assert not pick('claude', brief='PRIORITY: P0\nMODE: heartbeat', meter=m).offer
     request = Request('claude', 'auto', 1, 'MODE: hourly', {})
-    assert not decide(request, m, {}, lambda _: False, 10, offer=False).offer
+    assert not decide(request, m, {}, lambda _: False, 10, offer=False, spark_throughput=fast_spark).offer
 
 
 def test_damping_includes_pending_candidate_and_rejects_stale(tmp_path):
     cache = tmp_path / 'meters.json'
     cache.write_text(json.dumps({'version': 1, 'generated_at': 1000, 'max_age_seconds': 600, 'pools': {
         'grok': {'observed_at': 1000, 'burn': 2.0, 'budget': 3.0, 'per_lane_rate': 0.5, 'valid_until': 3000}}}))
-    env = {'PROXY_BURN_V2_CACHE': str(cache)}
+    env = {'PROXY_BURN_V2_CACHE': str(cache), 'PROXY_AGENT_STATE_DIR': str(tmp_path)}
     burn = Burn(env, now=1000)
-    assert burn.check('grok', 1)[0]
-    assert burn.check('grok', 2)[1].startswith('over_budget')
-    assert not Burn(env, now=1601).check('grok', 0)[0]
+    assert burn.check('grok', 0) == (True, 'burn=2.5000 ceiling=3.0000')
+    assert burn.check('grok', 1) == (True, 'burn=3.0000 ceiling=3.0000')
+    assert burn.check('grok', 2) == (False, 'over_budget burn=3.5000 ceiling=3.0000')
+    assert Burn(env, now=1601).check('grok', 0) == (False, 'cache_missing_or_stale')
+    cache.write_text('{malformed')
+    assert burn.check('grok', 0) == (False, 'cache_unavailable')
+
+
+@pytest.mark.parametrize('pct', [89.99, 90, 100])
+def test_subscription_session_cap_at_refresh(pct):
+    from proxy_burn import _session
+    rows = {'5h': {'ts': 1000, 'pct': pct, 'reset': 1400}}
+    if pct < 90:
+        assert _session(rows, '5h', 1000, 600) == (1000, 1400)
+    else:
+        with pytest.raises(ValueError, match='session_unavailable_or_at_90'):
+            _session(rows, '5h', 1000, 600)
+
+
+@pytest.mark.parametrize('overrides, live, reason', [
+    ({}, 0, 'spark_throughput_ok'),
+    ({'per_request_tps': 4.2}, 0, 'spark_throughput_low_or_unavailable'),
+    ({'per_request_tps': 8}, 0, 'spark_throughput_low_or_unavailable'),
+    ({'queued_requests': 2}, 0, 'spark_queue_backlog'),
+    ({'observed_at': 969}, 0, 'spark_throughput_unavailable'),
+    ({'observed_at': 1001}, 0, 'spark_throughput_unavailable'),
+    ({'active_requests': 0, 'per_request_tps': None}, 0, 'spark_idle'),
+    ({'active_requests': 0, 'per_request_tps': None}, 1, 'spark_warming'),
+    ({}, 10, 'spark_full'),
+])
+def test_spark_gate_drives_fallthrough_without_overriding_physical_limit(tmp_path, overrides, live, reason):
+    path = tmp_path / 'spark.json'
+    path.write_text(json.dumps({**dict(observed_at=1000, active_requests=4, queued_requests=0, per_request_tps=9), **overrides}))
+    throughput = launcher.spark_throughput({'PROXY_SPARK_THROUGHPUT_CACHE': str(path)}, now=1000)
+    decision = pick('hd-builder', brief='WORK_SHAPE: small-rework', live={'spark': live},
+                    throughput=throughput, meter=Meter(opencode=(True, 'ok')))
+    if reason in ('spark_idle', 'spark_throughput_ok'):
+        assert decision.model == INK
+        assert throughput(live) == (True, reason)
+    else:
+        assert decision.model == OC[0]
+        assert decision.reasons == ((INK, reason),)
 
 
 def test_compat_alias_and_resume_argv_preserve_requested_model():
@@ -96,6 +162,140 @@ def test_compat_alias_and_resume_argv_preserve_requested_model():
     a = parse(['--resume', 'proxy-123', '--model', 'gpt-6.2-sol(xhigh)'], {})
     b = parse(['hd-builder', '/tmp/archive', '--resume', 'proxy-123', '--model', 'gpt-6.2-sol(xhigh)'], {})
     assert (a.resume, a.model) == (b.resume, b.model)
+
+
+@pytest.mark.parametrize('model, pm_ok, queue_rc, expected_rc, label', [
+    ('auto', True, 0, 73, 'IN_PROCESS_AVAILABLE'),
+    ('opencode-go', True, 0, 74, 'NO_CAPACITY'),
+    ('auto', False, 1, 75, 'NO_CAPACITY'),
+    ('hy4-flash', True, 0, 75, 'REFUSED'),
+])
+def test_return_codes_keep_offer_queue_and_refusal_distinct(tmp_path, monkeypatch, capsys, model, pm_ok, queue_rc,
+                                                           expected_rc, label):
+    brief = tmp_path / 'brief.md'
+    brief.write_text('MODE: hourly\n')
+    meter = tmp_path / 'burn.json'
+    now = time.time()
+    meter.write_text(json.dumps({'version': 1, 'generated_at': now, 'max_age_seconds': 600, 'pools': {
+        'pm': {'observed_at': now, 'burn': 1 if pm_ok else 12, 'budget': 10, 'per_lane_rate': 0.1},
+    }}))
+    for key, value in {'PROXY_AGENT_RUN_STATE_DIR': str(tmp_path / 'runs'), 'PROXY_AGENT_STATE_DIR': str(tmp_path),
+                       'PROXY_BURN_V2_CACHE': str(meter), 'SPARK_PROXY_CAP': '0', 'PROXY_AGENT_DRY_RUN': '0',
+                       'PROXY_LAUNCHER_QUEUE_REPLAY': '0', 'PROXY_AGENT_PREEMPT': '0'}.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(launcher, 'HOME', tmp_path)
+    monkeypatch.setattr(launcher, 'host_gate', lambda _: None)
+    monkeypatch.setattr(launcher, 'live_pools', lambda *_a, **_kw: {})
+    actions = []
+
+    def state(args, action, extra=(), **_kw):
+        actions.append((action, extra))
+        return SimpleNamespace(returncode=queue_rc if action == 'capacity-wait' else 0)
+
+    monkeypatch.setattr(launcher, 'state', state)
+    assert launcher.main(['claude', str(brief), '--model', model]) == expected_rc
+    out, err = capsys.readouterr()
+    assert label in out + err
+    assert [a for a, _ in actions] == ['acquire', 'queue', *(
+        ['capacity-wait'] if label == 'NO_CAPACITY' else []), 'abandon']
+    if label == 'NO_CAPACITY':
+        assert f'--orig-arg={model}' in actions[-2][1]
+
+
+def test_drain_loads_shared_policy_and_replays_a_strict_request(tmp_path, monkeypatch):
+    spec = importlib.util.spec_from_file_location('proxy_v2_test_drain', SCRIPT_DIR / 'proxy-queue-drain.py')
+    drain = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(drain)
+    monkeypatch.setitem(sys.modules, 'proxy_launcher', launcher)  # restore identity after drain's real load
+    brief = tmp_path / 'brief.md'
+    brief.write_text('MODE: PLAN\n')
+    args = ['pm-hotfix', str(brief), '--rung', '2', '--model', 'opencode-go']
+    req = drain.v2_request({'type': 'pm-hotfix', 'brief': str(brief)}, {}, args)
+    shared = drain._MODS['v2']
+    assert type(req) is Request and shared.Request is Request and shared.Burn is Burn and shared.decide is decide
+    assert (req.role, req.model, req.rung) == ('hd-planner', 'opencode-go', 2)
+    meter = tmp_path / 'burn.json'
+    now = time.time()
+    meter.write_text(json.dumps({'version': 1, 'generated_at': now, 'max_age_seconds': 600, 'pools': {
+        'opencode': {'observed_at': now, 'burn': 1, 'budget': 10, 'per_lane_rate': 0.1},
+    }}))
+    decision = shared.evaluate(req, env={'PROXY_BURN_V2_CACHE': str(meter), 'PROXY_AGENT_STATE_DIR': str(tmp_path),
+                                       'PROXY_AGENT_RUN_STATE_DIR': str(tmp_path)}, ps_text='', offer=False)
+    assert decision.model == 'opencode-go'
+
+
+@pytest.mark.parametrize('change', ['clean', 'dirty', 'unpushed'])
+def test_detached_worktree_created_at_fresh_main_and_retained_if_unsafe(tmp_path, monkeypatch, change):
+    repo, remote, root = (tmp_path / p for p in ('source', 'origin.git', 'lanes'))
+    repo.mkdir()
+    git = launcher.git
+    git(tmp_path, 'init', '--bare', str(remote))
+    git(repo, 'init', '-b', 'main')
+    git(repo, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@invalid', 'commit', '--allow-empty', '-m', 'fixture')
+    git(repo, 'remote', 'add', 'origin', str(remote))
+    git(repo, 'push', 'origin', 'HEAD:refs/heads/main')
+    expected = git(repo, 'rev-parse', 'HEAD')
+    git(repo, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@invalid', 'commit', '--allow-empty', '-m', 'local only')
+    repo_tip = git(repo, 'rev-parse', 'HEAD')
+    for key, value in {'PM_REPO': repo, 'WORKTREES': root, 'MIRROR': root / '.source.git'}.items():
+        monkeypatch.setattr(launcher, key, value)
+    args = parse(['hd-builder', str(tmp_path / 'brief.md')], {'PROXY_AGENT_NAME': 'fixture-lane'})
+    lane = launcher.cwd_for(args, Request('hd-builder', 'auto', 1, '', {}))
+    assert lane == root / args.name and git(lane, 'rev-parse', 'HEAD') == expected
+    assert git(lane, 'branch', '--show-current') == ''
+    with pytest.raises(launcher.Refusal, match='worktree_exists_use_resume'):
+        launcher.cwd_for(args, Request('hd-builder', 'auto', 1, '', {}))
+    if change == 'dirty':
+        (lane / 'pending.txt').write_text('untracked work')
+    elif change == 'unpushed':
+        git(lane, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@invalid', 'commit', '--allow-empty', '-m', 'private lane commit')
+    launcher.cleanup(lane, args.name)
+    assert lane.exists() == (change != 'clean')
+    assert git(repo, 'rev-parse', 'HEAD') == repo_tip
+
+
+@pytest.mark.parametrize('helper_rc', [0, 76])
+def test_review_cap_checks_before_reservation_and_passes_receipt_to_worker(tmp_path, monkeypatch, helper_rc):
+    brief = tmp_path / 'brief.md'
+    brief.write_text('PR: #101\n')
+    req = Request('hd-proof-qa', 'terra', 1, brief.read_text(), {'PROXY_AGENT_RUN_STATE_DIR': str(tmp_path)})
+    args = parse(['hd-proof-qa', str(brief), '--out', str(tmp_path / 'result.md')], {'PROXY_AGENT_NAME': 'review-lane'})
+    fake_helper = tmp_path / 'proxy-review-cap.py'
+    fake_helper.write_text(f'''import os, pathlib, sys
+assert os.environ['PROXY_REVIEW_CAP_CALLER'] == 'proxy-agent'
+action, role, brief = sys.argv[1:]
+assert role == 'hd-proof-qa' and pathlib.Path(brief).read_text() == 'PR: #101\\n'
+with pathlib.Path(brief).with_name('actions').open('a') as f: f.write(action + '\\n')
+if action == 'reserve': print('fixture-review-receipt')
+sys.exit({helper_rc})
+''')
+    monkeypatch.setattr(launcher, 'helper', lambda _: str(fake_helper))
+    monkeypatch.setattr(launcher, 'host_gate', lambda _: None)
+    monkeypatch.setattr(launcher, 'state', lambda *_a, **_kw: None)
+    monkeypatch.setattr(launcher, 'choose', lambda *_: pick('hd-proof-qa', 'terra', meter=Meter(codex=(True, 'ok'))))
+    monkeypatch.setattr(launcher, 'cwd_for', lambda *_: tmp_path)
+    monkeypatch.setattr(launcher, 'agent_doc', lambda *_: brief)
+    jobdir = tmp_path / 'worker-envelope'
+    jobdir.mkdir()
+    monkeypatch.setattr(launcher.tempfile, 'mkdtemp', lambda **_: str(jobdir))
+
+    def capture(command, **_kw):
+        assert command[:2] == ['tmux', 'new-window']
+        assert json.loads((jobdir / 'job.json').read_text())['review_receipt'] == 'fixture-review-receipt'
+        return SimpleNamespace(stdout='@fixture')
+
+    original_run = subprocess.run
+    monkeypatch.setattr(launcher, 'capture', capture)
+    monkeypatch.setattr(launcher.subprocess, 'run', lambda command, **kw: None if command[0] == 'tmux' else original_run(command, **kw))
+    monkeypatch.setattr(launcher, 'cleanup', lambda *_: None)
+    (jobdir / 'receipt.json').write_text('{"rc": 0, "marker": "DONE"}')
+    if helper_rc:
+        with pytest.raises(launcher.Refusal) as exc:
+            launcher.start(args, req, [], [])
+        assert exc.value.rc == 76 and not (jobdir / 'job.json').exists()
+    else:
+        assert launcher.start(args, req, [], []) == 0
+    assert (tmp_path / 'actions').read_text().splitlines() == (['check'] if helper_rc else ['check', 'reserve'])
 
 
 INTENTS = json.loads(Path(__file__).with_name('proxy-v2-recorded-intents.json').read_text())

@@ -137,6 +137,28 @@ def spark_health(env):
     return served
 
 
+def spark_throughput(env, *, now=None):
+    """Read a normalized dashboard snapshot; never poll Spark for throughput here."""
+    path = Path(env.get('PROXY_SPARK_THROUGHPUT_CACHE') or HOME / '.claude/state/spark-throughput-v2.json')
+    sample = read_json(path)
+    observed, active, queued, tps = (sample.get(k) for k in
+                                    ('observed_at', 'active_requests', 'queued_requests', 'per_request_tps'))
+    now = time.time() if now is None else now
+    if (type(observed) not in (int, float) or not now - 30 <= observed <= now or
+            type(active) is not int or active < 0 or type(queued) is not int or queued < 0):
+        return lambda _: (False, 'spark_throughput_unavailable')
+    if queued > 1:
+        return lambda _: (False, 'spark_queue_backlog')
+    if active == queued == 0:
+        # A genuinely idle engine has no rate. Allow cold start but avoid
+        # admitting a burst against the same idle sample.
+        return lambda live: (False, 'spark_warming') if live else (True, 'spark_idle')
+    floor = number(env, 'PROXY_SPARK_MIN_TPS', 8, lo=0.01)
+    if type(tps) not in (int, float) or not floor < tps < float('inf'):
+        return lambda _: (False, 'spark_throughput_low_or_unavailable')
+    return lambda _: (True, 'spark_throughput_ok')
+
+
 def run_root(env):
     return Path(env.get('PROXY_AGENT_RUN_STATE_DIR') or HOME / '.local/state/proxy-agent-runs')
 
@@ -192,7 +214,8 @@ def live_pools(env, *, exclude='', ps_text=None):
 
 def evaluate(req, *, env, name='', ps_text=None, offer=True, health=None):
     return decide(req, Burn(env), live_pools(env, exclude=name, ps_text=ps_text), health or spark_health(env),
-                  spark_limit(env), (HOME / '.claude/state/proxy-no-codex').is_file(), offer=offer)
+                  spark_limit(env), (HOME / '.claude/state/proxy-no-codex').is_file(), offer=offer,
+                  spark_throughput=spark_throughput(env))
 
 
 def preempt(args, req, env, plan):
@@ -374,6 +397,7 @@ def stage_job(args, req, model, cwd, out, receipt):
                'PROXY_AGENT_DISK_WATCH_S', 'PROXY_AGENT_INKLING_FENCE', 'PROXY_AGENT_NO_CONTINUE', 'PROXY_AGENT_MAX_CONTINUE',
                'PROXY_AGENT_MAX_WALL_S', 'PROXY_AGENT_RUNNING_WAIT_S', 'PROXY_AGENT_INKLING_TYPE_OK', 'INKLING_BASE_URL',
                'INKLING_HEALTH_URL', 'SPARK_MODELS_URL', 'SPARK_PROXY_CAP', 'PROXY_PI_BIN', 'PROXY_PI_SERVED_MODEL',
+               'PROXY_SPARK_THROUGHPUT_CACHE', 'PROXY_SPARK_MIN_TPS', 'PROXY_BURN_V2_CACHE', 'PROXY_BURN_V2_COOLDOWNS',
                'PROXY_LANE_STARTED_AT', 'PROXY_PREDECESSOR', 'PROXY_PREDECESSOR_OUT', 'PROXY_INHERITED_HEAD', 'PROXY_ESCALATIONS'}}
     job_dir = Path(tempfile.mkdtemp(prefix='proxy-agent-job.'))
     job = {'dir': str(job_dir), 'scripts': str(INSTALLED), 'name': args.name, 'type': args.role, 'cwd': str(cwd),

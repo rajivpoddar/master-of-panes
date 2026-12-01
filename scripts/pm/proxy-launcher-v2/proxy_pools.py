@@ -19,6 +19,9 @@ HAIKU, SONNET, OPUS, FABLE = ('claude-haiku-5-5', 'claude-sonnet-5-5', 'claude-o
 LUNA, TERRA, SOL, ASTRA = ('gpt-6-luna', 'gpt-6.1-terra', 'gpt-6.2-sol', 'gpt-6-astra')
 GROK = 'grok-4.7'
 OC = ('deepseek-v4.1-flash', 'glm-5.3')
+# Legacy raw pins (not auto candidates). Preserve the router spelling and
+# meter them as OpenCode; never substitute a backend for the literal pin.
+OC_PIN_ONLY = ('opencode-go', 'opencode-go-deepseek-v4.1-flash')
 SAR = ('sarvam-glm-5.3', 'sarvam-deepseek-v4.1-flash', 'sarvam-105b', 'sarvam-gemma4')
 KIMI = 'sarvam-kimi-k3'
 TEAM = (HAIKU, SONNET, OPUS)
@@ -29,7 +32,7 @@ POOLS = (
     Pool('ultra', ULTRA, ULTRA, output=64_000),
     Pool('codex', (LUNA, TERRA, SOL, ASTRA, 'gpt-6.1-sol'), (LUNA, TERRA, SOL), 1_050_000, 128_000),
     Pool('grok', (GROK,), (GROK,) * 3, 500_000),
-    Pool('opencode', OC, ('', '', '')),
+    Pool('opencode', (*OC, *OC_PIN_ONLY), ('', '', '')),
     Pool('sarvam', (*SAR, KIMI), ('', '', ''), 1_048_576),
 )
 BY_MODEL = {model: pool for pool in POOLS for model in pool.models}
@@ -170,7 +173,7 @@ def candidates(req):
 
 
 def model_arg(model):
-    if model != identity(model) or model == KIMI:
+    if model != identity(model) or model == KIMI or model in OC_PIN_ONLY:
         return model
     return model + '(high)' if pool_of(model) in {'codex', 'grok', 'sarvam', 'opencode'} else model
 
@@ -200,7 +203,7 @@ class Decision:
     refused: bool = False
 
 
-def decide(req, burn, live, spark_health, spark_limit, no_codex=False, *, offer=True):
+def decide(req, burn, live, spark_health, spark_limit, no_codex=False, *, offer=True, spark_throughput):
     pinned = req.model != 'auto'
     considered, rejections, preempt = [], [], []
     for model in candidates(req):
@@ -223,7 +226,7 @@ def decide(req, burn, live, spark_health, spark_limit, no_codex=False, *, offer=
             elif live.get(pool, 0) >= spark_limit:
                 ok, detail = False, 'spark_full'
             else:
-                ok, detail = True, 'spark_room'
+                ok, detail = spark_throughput(live.get(pool, 0))
         else:
             ok, detail = burn.check(pool, live.get(pool, 0))
         if ok:
