@@ -103,7 +103,7 @@ test("all eight versioned launch wrappers pin the GPT-6 Luna profile and preserv
     "utf8",
   );
   assert.match(launcher, /5\) SLOT_NAME="Revati"/);
-  assert.match(launcher, /6\) SLOT_NAME="Pushya"/);
+  assert.match(launcher, /6\) SLOT_NAME="Slot6"/);
   assert.match(launcher, /7\) SLOT_NAME="Swati"/);
   assert.match(launcher, /8\) SLOT_NAME="Anuradha"/);
   assert.match(launcher, /22-slot-swati\.md/);
@@ -121,7 +121,7 @@ test("all eight versioned launch wrappers pin the GPT-6 Luna profile and preserv
   assert.match(launcher, /\.config\/ornith15\/api-key/);
   assert.match(launcher, /20-buddhi-dev\.md/);
   assert.match(launcher, /22-slot-revati\.md/);
-  assert.match(launcher, /22-slot-pushya\.md/);
+  assert.match(launcher, /22-slot-6-retired\.md/);
   const firstPreflight = launcher.indexOf("preflight_rule_link \"$DEV_SLOT_RULES/20-buddhi-dev.md\"");
   const lastPreflight = launcher.indexOf("preflight_rule_link \"$PROJECT_RULES/21-lessons.md\"");
   const firstMutation = launcher.indexOf("repair_rule_link \"$DEV_SLOT_RULES/20-buddhi-dev.md\"");
@@ -146,7 +146,7 @@ test("eight-slot DB initialization adds S5-S8 without rewriting existing state",
     assert.equal(db.getSlot(5)?.occupied, false);
     assert.equal(db.getSlot(6)?.occupied, false);
     assert.equal(db.getSlot(5)?.name, "Revati");
-    assert.equal(db.getSlot(6)?.name, "Pushya");
+    assert.equal(db.getSlot(6)?.name, "Slot6");
     assert.equal(db.getSlot(7)?.occupied, false);
     assert.equal(db.getSlot(8)?.occupied, false);
     assert.equal(db.getSlot(7)?.name, "Swati");
@@ -164,7 +164,7 @@ test("all eight slots have stable human names", () => {
     3: "Ashwini",
     4: "Chitra",
     5: "Revati",
-    6: "Pushya",
+    6: "Slot6",
     7: "Swati",
     8: "Anuradha",
   });

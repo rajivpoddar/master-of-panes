@@ -91,13 +91,13 @@
       "source_path": "claude/dev-slot-rules/22-slot-anuradha.md"
     },
     {
-      "canonical_target": "/Users/rajiv/.claude/dev-slot-rules/22-slot-pushya.md",
+      "canonical_target": "/Users/rajiv/.claude/dev-slot-rules/22-slot-6-retired.md",
       "dependencies": [],
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-slot-identity",
-      "sha256": "92b9107001f833e34209d9170ec076ee214c366464409083ad81111eda731cf1",
-      "source_path": "claude/dev-slot-rules/22-slot-pushya.md"
+      "sha256": "120f9b521a8c3ee3dabe4024bda21059991ffe07b13a1b82efc20edbeda7b4d4",
+      "source_path": "claude/dev-slot-rules/22-slot-6-retired.md"
     },
     {
       "canonical_target": "/Users/rajiv/.claude/dev-slot-rules/22-slot-revati.md",
@@ -357,7 +357,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-mop-mcp-runtime",
-      "sha256": "e0d2fbca7f86ebf1c7770d4c3217517a12bcb7f0836724cc6e2ae77acb439e67",
+      "sha256": "64c59d3a8f3835e047fbc736f79a93d2eb33718cf5323e5afff7a1f880c56056",
       "source_path": "claude/plugins/master-of-panes/1.0.0/dist/slotConfig.js"
     },
     {
@@ -2567,7 +2567,7 @@
     ],
     "selected_count": 281,
     "source_roots": [
-      "~/.claude/dev-slot-rules/22-slot-pushya.md",
+      "~/.claude/dev-slot-rules/22-slot-6-retired.md",
       "~/.claude/dev-slot-rules/22-slot-revati.md",
       "~/.claude/plugins/cache/rajiv-plugins/master-of-panes/1.0.0/hooks/hooks.json",
       "~/.claude/plugins/cache/rajiv-plugins/master-of-panes/1.0.0/dist",
