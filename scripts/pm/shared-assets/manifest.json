@@ -402,7 +402,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-pm-review-agents",
-      "sha256": "8a8c3f66d9d4c7a0738f1693a60d100fcff54e09d674723d722954c60d39e1df",
+      "sha256": "fa5b0c110c0184ae10f9db508d1421c4a829e6ba6cf66dfc8af210065b2ec28e",
       "source_path": "claude/project-agents/pm-code-reviewer.md"
     },
     {
@@ -411,7 +411,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-pm-review-agents",
-      "sha256": "6387b763e1e49a12c7ced9aa111ce2eeee7726a954e7f7d107acfc1435f7b29b",
+      "sha256": "c5d1c309614f29e67842a015ded6f7d834a67ceb62b2e0d410690fd0c67bd105",
       "source_path": "claude/project-agents/pm-plan-reviewer.md"
     },
     {
