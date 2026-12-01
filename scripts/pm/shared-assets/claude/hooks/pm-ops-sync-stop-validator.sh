@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections import Counter
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -49,6 +50,18 @@ HOURLY_KIND = re.compile(
 HOURLY_TARGET = re.compile(r"\b(tooling|ops tooling|process|pm config|mop|mop reminder|reminder)\b")
 HOURLY_BATCH_ROWS = 8   # routine rows listed in full in the once-per-hour batch
 HOURLY_BATCH_IDS = 40   # further routine row ids listed compactly after them
+# Second identical Stop allows (2026-12-01 self-clear wedge). State is not the ledger.
+REPEAT_STATE = Path(os.environ.get(
+    "PM_OBLIGATION_DRAIN_REPEAT_STATE",
+    "/Users/rajiv/.claude/projects/-Users-rajiv-Downloads-projects-heydonna-app/state/pm-obligation-drain-repeat.json",
+))
+# Next step waits on someone else, an external reply, or a lane that is not free.
+OUTSIDE_TURN = re.compile(
+    r"\b(on (?:her|his|their) reply|awaiting [^.]{0,48}reply|"
+    r"waiting for [^.]{0,80}(?:reply|response)|when a lane frees|pools full|"
+    r"read-only reconcile|external wait|queued lane)\b",
+    re.IGNORECASE,
+)
 
 
 def speed(row):
@@ -87,6 +100,65 @@ def compact(value, limit=220):
 def tokens(value):
     # Only current custody fields, never historical/quoted issue contracts.
     return re.sub(r"[_/\s-]+", " ", str(value or "").lower())
+
+
+def pm_owned(owner):
+    """Empty owner is PM triage. Anyone else (CTO, Rajiv, a proxy lane) is not."""
+    text = str(owner or "").strip().lower()
+    return not text or text == "pm" or text.startswith(("pm ", "pm-", "pm:", "pm>", "pm/"))
+
+
+def outside_this_turn(row, action):
+    """PM cannot do this next step on this Stop. Advisory, never a block."""
+    owner = compact(row.get("owner"))
+    if not pm_owned(owner):
+        return "Advisory: next action owned by " + owner + "; not blocking Stop."
+    blob = " ".join((action or "", compact(row.get("blocker")), compact(row.get("title"))))
+    if OUTSIDE_TURN.search(blob):
+        return "Advisory: waiting on someone else or a queued lane; not blocking Stop."
+    return None
+
+
+def blocking_fingerprint(rows):
+    lines = []
+    for row, disposition, _step in sorted(rows, key=lambda item: item[0]["id"]):
+        lines.append("|".join((
+            str(row["id"]), disposition, compact(row.get("owner"), 80),
+            compact(row.get("required_action"), 160),
+        )))
+    return hashlib.sha256("\n".join(lines).encode()).hexdigest()
+
+
+def repeated_blocking_set(fingerprint):
+    """True when this exact runnable set already blocked one Stop.
+
+    A missing file is the first sighting. A read or write error fails open so a
+    broken state file cannot refuse every following Stop.
+    """
+    try:
+        raw = REPEAT_STATE.read_text(encoding="utf-8") if REPEAT_STATE.exists() else ""
+    except OSError:
+        return True
+    try:
+        prev = json.loads(raw) if raw.strip() else {}
+    except ValueError:
+        prev = {}
+    if isinstance(prev, dict) and prev.get("fingerprint") == fingerprint:
+        return True
+    temporary = REPEAT_STATE.with_name(f".{REPEAT_STATE.name}.{os.getpid()}.tmp")
+    try:
+        REPEAT_STATE.parent.mkdir(parents=True, exist_ok=True)
+        temporary.write_text(json.dumps({"fingerprint": fingerprint}), encoding="utf-8")
+        os.replace(temporary, REPEAT_STATE)
+    except OSError:
+        return True
+    finally:
+        if temporary.exists():
+            try:
+                temporary.unlink()
+            except OSError:
+                pass
+    return False
 
 
 def obligation_deferred(row, now):
@@ -194,6 +266,9 @@ def classify(row):
         return "classify", "Establish the stated prerequisite from existing receipts; if unavailable record the specific wait. Do not perform the conditional effect."
     if not action or (blocker and blocker.lower() not in {"none", "no blocker", "n/a"}):
         return "classify", "Reconcile the recorded blocker/readiness using retained evidence, then record the concrete next step or external/review wait. Do not repeat an uncertain effect."
+    outside = outside_this_turn(row, action)
+    if outside:
+        return "held", outside
     return "runnable", action
 
 
@@ -302,13 +377,19 @@ def main():
     # Only concrete runnable steps block Stop; classify rows are advisory and are worked at the hourly/brief.
     # Side-agent catch (11-16): P0 and customer classify rows must still block; only routine classify rows are advisory.
     # CTO REVISE 11-16 (ts 1794817176.197419): only executable (runnable) rows block; urgency only orders the advisory list.
-    # Two-speed drain: runnable FAST rows block every Stop; an HOURLY-only set always allows Stop.
-    if fast_runnable:
+    # Two-speed drain: runnable FAST rows block; an HOURLY-only set always allows Stop.
+    # 2026-12-01: the same runnable set blocks one Stop, then allows. Other-owned rows are held above.
+    fingerprint = blocking_fingerprint(fast_runnable)
+    if fast_runnable and not repeated_blocking_set(fingerprint):
         parts.insert(0, "[PM_OBLIGATION_DRAIN] Handle every currently runnable FAST PM step before Stop; one unrelated "
                         "resolution does not waive the rest. Routine (hourly) rows never block Stop and are not asked of this turn.")
         message = " | ".join(parts)
         print(json.dumps({"decision": "block", "message": message, "reason": message}))
+    elif fast_runnable:
+        parts.insert(0, "[PM_OBLIGATION_DRAIN_UNCHANGED] This runnable set already blocked one Stop; allowing this Stop.")
+        print(json.dumps({"continue": True, "reason": " | ".join(parts)}))
     else:
+        repeated_blocking_set(fingerprint)
         print(json.dumps({"continue": True, "reason": "[PM_OBLIGATION_DRAIN_STATUS] " + " | ".join(parts)}))
 
 

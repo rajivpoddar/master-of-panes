@@ -231,7 +231,7 @@
       "dependency_status": "closed",
       "mode": 493,
       "ownership_class": "shared-claude-pm-ops-sync-stop-validator",
-      "sha256": "b2469e69498d3640fc78429d01fb447f69e2acaf2da159688126a7654aa73665",
+      "sha256": "fe01069b3310ea153b453c190a8483f5f4adeaf561a61067f5f8df4af0a0b38e",
       "source_path": "claude/hooks/pm-ops-sync-stop-validator.sh"
     },
     {
@@ -269,6 +269,24 @@
       "ownership_class": "shared-claude-issue-triage",
       "sha256": "64fb84cf4b336888899e1e63c58c5a908b906ba94eec4ff71d72d021a74d8fbf",
       "source_path": "claude/hooks/ready-pool-low-stop-validator.sh"
+    },
+    {
+      "canonical_target": "/Users/rajiv/Downloads/projects/heydonna-app/.claude/hooks/slack-reply-due.py",
+      "dependencies": [],
+      "dependency_status": "closed",
+      "mode": 493,
+      "ownership_class": "shared-claude-slack-reply-due",
+      "sha256": "2809a81d3448ae0227e439379e9d9635d52756e2bc60f045e482fff69535afd4",
+      "source_path": "claude/hooks/slack-reply-due.py"
+    },
+    {
+      "canonical_target": "/Users/rajiv/Downloads/projects/heydonna-app/.claude/hooks/slack-reply-due.sh",
+      "dependencies": [],
+      "dependency_status": "closed",
+      "mode": 493,
+      "ownership_class": "shared-claude-slack-reply-due",
+      "sha256": "f5fdf42fa572905bfc2a03460ea2fdac99de6443a3b9c0f3a6b21e6d2e2fc9a6",
+      "source_path": "claude/hooks/slack-reply-due.sh"
     },
     {
       "canonical_target": "/Users/rajiv/.claude/hooks/validate-codex-review-agent-result.py",
@@ -2538,7 +2556,7 @@
         "path": "~/.codex/skills/codex-stdio-send-message/.git"
       }
     ],
-    "selected_count": 278,
+    "selected_count": 280,
     "source_roots": [
       "~/.claude/dev-slot-rules/22-slot-pushya.md",
       "~/.claude/dev-slot-rules/22-slot-revati.md",
@@ -2650,7 +2668,9 @@
       "~/.claude/scripts/proxy-agent.sh",
       "~/.claude/scripts/lane-worktree.sh",
       "~/.claude/scripts/proxy-agent-notify.py",
-      "~/.claude/scripts/proxy-pm-burn.py"
+      "~/.claude/scripts/proxy-pm-burn.py",
+      "/Users/rajiv/Downloads/projects/heydonna-app/.claude/hooks/slack-reply-due.py",
+      "/Users/rajiv/Downloads/projects/heydonna-app/.claude/hooks/slack-reply-due.sh"
     ]
   },
   "owner": "master-of-panes",

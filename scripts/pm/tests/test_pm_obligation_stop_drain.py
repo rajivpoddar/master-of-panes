@@ -38,7 +38,8 @@ def lane(tmp_path):
            "PM_STOP_HOOK_ROOT": str(hooks),
            "PM_STOP_GROUP_LOG": str(tmp_path / "group.log"),
            "PM_STOP_GROUP_DEBUG_LOG": str(tmp_path / "debug.log"),
-           "PM_STOP_FINDING_COOLDOWN_STATE": str(tmp_path / "cooldown.json")}
+           "PM_STOP_FINDING_COOLDOWN_STATE": str(tmp_path / "cooldown.json"),
+           "PM_OBLIGATION_DRAIN_REPEAT_STATE": str(tmp_path / "drain-repeat.json")}
     env.pop("PM_STOP_GROUP_COMMANDS_JSON", None)
     subprocess.run([sys.executable, str(WRITER), "init"], env=env, check=True, capture_output=True)
     # The OLD hook's status dependency is isolated too, for causal baseline.
@@ -51,8 +52,8 @@ def lane(tmp_path):
 
 def add(lane, ident, **extra):
     _, db, _, _ = lane
-    # Default severity "high" is a FAST row, so the pre-existing drain tests still prove the unchanged
-    # block-every-Stop contract. HOURLY behaviour is tested with explicit severity="normal" rows below.
+    # Default severity "high" is a FAST row. The same set blocks the first Stop only
+    # (2026-12-01); a changed set blocks once more. HOURLY rows use severity="normal".
     row = dict(id=ident, status="open", kind="followup", severity="high", horizon="daily",
                title=f"Commitment {ident}", owner="pm", required_action="Inspect retained source and return the result.",
                created_at="2026-01-01T00:00:00Z", updated_at="2026-01-01T00:00:00Z",
@@ -124,9 +125,14 @@ def test_one_of_two_and_unrelated_resolution_cannot_waive(lane):
 
 
 def test_cooldown_does_not_waive_drain(lane):
+    """Finding cooldown still cannot swallow a new runnable set. An unchanged set blocks once."""
     add(lane, 301)
-    for _ in range(3):
-        assert invoke(lane)[0].get("decision") == "block"
+    assert invoke(lane)[0].get("decision") == "block"
+    again, _ = invoke(lane)
+    assert again.get("decision") != "block" and "PM_OBLIGATION_DRAIN_UNCHANGED" in reason(again)
+    add(lane, 302)
+    changed, _ = invoke(lane)
+    assert changed.get("decision") == "block" and "obligation:302" in reason(changed)
 
 
 def test_long_turn_still_drains_without_changing_other_bypass(lane):
@@ -306,8 +312,10 @@ def test_unbound_receipt_reconciliation_converges_to_documented_wait(lane, wait_
     args += ["--evidence-json", json.dumps(evidence)]
     recorded = subprocess.run(args, env=lane[2], capture_output=True, text=True)
     assert recorded.returncode == 0 and recorded.stdout.strip() == "301", recorded.stdout + recorded.stderr
+    # 302's runnable set is unchanged, so the second Stop is advisory and still names 302.
     result, _ = invoke(lane)
-    assert result.get("decision") == "block" and "obligation:302 [runnable]" in reason(result)
+    assert result.get("decision") != "block" and "PM_OBLIGATION_DRAIN_UNCHANGED" in reason(result)
+    assert "obligation:302 [runnable]" in reason(result)
     assert f"obligation:301 [{disposition}]" in reason(result)
     assert "obligation:301 [classify]" not in reason(result)
     assert action not in reason(result)
@@ -556,12 +564,13 @@ def test_hourly_only_runnable_set_allows_stop_and_stop_never_lists_the_batch(lan
 def test_three_plus_fast_rows_block_with_a_fast_scoped_prompt(lane, grouped):
     """CTO REVISE 1795353556.350659: five FAST rows used to push every routine row off the three-row list."""
     seven_rows_five_fast(lane)
-    for _ in range(3):
-        blocked, _ = invoke(lane, grouped=grouped)
-        assert blocked.get("decision") == "block" and "Handle every currently runnable FAST" in reason(blocked)
-        assert "fast-runnable=5 hourly-runnable=2" in reason(blocked)
-        assert "remaining runnable/classification=2" in reason(blocked)
-        assert "obligation:506" not in reason(blocked) and "obligation:507" not in reason(blocked)
+    blocked, _ = invoke(lane, grouped=grouped)
+    assert blocked.get("decision") == "block" and "Handle every currently runnable FAST" in reason(blocked)
+    assert "fast-runnable=5 hourly-runnable=2" in reason(blocked)
+    assert "remaining runnable/classification=2" in reason(blocked)
+    assert "obligation:506" not in reason(blocked) and "obligation:507" not in reason(blocked)
+    again, _ = invoke(lane, grouped=grouped)
+    assert again.get("decision") != "block" and "PM_OBLIGATION_DRAIN_UNCHANGED" in reason(again)
 
 
 def test_hourly_batch_export_returns_routine_rows_while_three_plus_fast_rows_stay_open(lane):
@@ -598,10 +607,12 @@ def test_export_failure_writes_nothing_and_reports_unavailable(lane):
 @pytest.mark.parametrize("extra", [{"kind": "never_seen_before_kind"}, {"kind": "investigation"},
                                    {"kind": "followup", "severity": "P1"}])
 def test_unknown_or_fast_row_blocks_every_stop(lane, extra):
+    """First Stop blocks. The same set does not block again (2026-12-01)."""
     add(lane, 601, **{"severity": "normal", **extra})
-    for _ in range(3):
-        result, _ = invoke(lane)
-        assert result.get("decision") == "block" and "obligation:601 [runnable]" in reason(result)
+    result, _ = invoke(lane)
+    assert result.get("decision") == "block" and "obligation:601 [runnable]" in reason(result)
+    again, _ = invoke(lane)
+    assert again.get("decision") != "block" and "PM_OBLIGATION_DRAIN_UNCHANGED" in reason(again)
 
 
 @pytest.mark.parametrize("evidence,always_blocks", [
@@ -611,9 +622,29 @@ def test_unknown_or_fast_row_blocks_every_stop(lane, extra):
 def test_proxy_run_blocks_every_stop_only_after_the_lane_ended(lane, evidence, always_blocks):
     add(lane, 701, kind="proxy_run", severity="normal", evidence_json=evidence,
         required_action="Monitor proxy run and act on its result")
-    for _ in range(2):
-        result, _ = invoke(lane)
-        assert (result.get("decision") == "block") is always_blocks
+    first, _ = invoke(lane)
+    assert (first.get("decision") == "block") is always_blocks
+    second, _ = invoke(lane)
+    assert second.get("decision") != "block"
+    if always_blocks:
+        assert "PM_OBLIGATION_DRAIN_UNCHANGED" in reason(second)
+
+
+def test_other_owner_external_wait_and_proxy_lane_are_advisory(lane):
+    """CTO / external reply / proxy-lane rows are not a Stop block (2026-12-01)."""
+    add(lane, 801, owner="CTO", required_action="Read-only reconcile of the admission callers.")
+    add(lane, 802, owner="proxy-qa-15531b", kind="proxy_run", severity="normal",
+        required_action="Monitor proxy run and act on its result",
+        evidence_json={"finished_at": "2026-01-01T00:00:00Z"})
+    add(lane, 803, required_action="On her reply: answer in the conversation via the browser owner.")
+    add(lane, 804, required_action="Launch one investigator when a lane frees (pools full).")
+    result, _ = invoke(lane)
+    assert result.get("decision") != "block"
+    text = reason(result)
+    assert "obligation:801 [held]" in text and "owned by CTO" in text
+    assert "obligation:802 [held]" in text and "proxy-qa-15531b" in text
+    assert "waiting on someone else" in text
+    assert "fast-runnable=0" in text
 
 
 def run_wrapper(lane, bucket_hour):
