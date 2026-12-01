@@ -48,6 +48,7 @@ import sys
 import tempfile
 import time
 
+SARVAM_FINISHED = "sarvam_finished"  # top-level cooldowns key: finish times of lanes/segments since the last balance sample
 POOLS = ("codex", "claude", "ultra", "pm", "grok", "sarvam", "opencode")
 GROK_UNAVAILABLE = 'grok_weekly_usage_unavailable'
 LEGACY_SLOTS = {"grok-4.7": "grok", "gpt-6-luna": "luna",
@@ -441,6 +442,16 @@ class Burn:
             raise MeterUnavailable('budget_period_expired')
         return burn + (live + 1) * rate, budget
 
+    def _sarvam_finished_since(self, observed):
+        """Lanes recorded as finished at or after the balance sample (not yet absorbed by it)."""
+        try:
+            stamps = _load(self.cooldowns).get(SARVAM_FINISHED, [])
+        except FileNotFoundError:
+            return 0
+        if not isinstance(stamps, list) or any(not _number(v) or v < 0 for v in stamps):
+            raise ValueError('invalid finished-lane state')
+        return sum(v >= observed for v in stamps)
+
     def _team_pressure(self, d, pin, live, now, age, exhausted):
         key = _team_key(pin)
         if pin in exhausted or self._marks('claude').get(key, 0) > now:
@@ -481,15 +492,20 @@ class Burn:
                     return False, 'sarvam_balance_unknown'
                 if credit <= 0 or marks.get('balance_zero_at', 0) >= seeded:
                     return False, 'sarvam_balance_zero'
-                if marks.get('usage_changed_at', 0) >= observed:
-                    return False, 'sarvam_awaiting_usage_settlement'
                 cost, reserve = d.get('est_lane_cost_inr'), d.get('reserve_inr', 0)
-                if _number(cost) and cost > 0 and _number(reserve) and reserve >= 0:
-                    # Concurrent admission: each live lane is assumed to still owe one lane's cost.
-                    spare = credit - (live + 1) * cost - reserve
+                sized = _number(cost) and cost > 0 and _number(reserve) and reserve >= 0
+                if not sized and marks.get('usage_changed_at', 0) >= observed:
+                    return False, 'sarvam_awaiting_usage_settlement'
+                if sized:
+                    # Concurrent admission: each live lane is assumed to still owe one lane's
+                    # cost, and each lane that finished since this balance sample is still
+                    # charged one lane's cost until the next sample absorbs its spend.
+                    done = self._sarvam_finished_since(observed)
+                    lanes = live + done + 1
+                    spare = credit - lanes * cost - reserve
                     if spare <= 0:
-                        return False, f'sarvam_credit_reserved credit_inr={credit:.4f} lanes={live + 1} cost={cost:g} reserve={reserve:g}'
-                    return True, f'estimated_remaining_inr={credit:.4f} spare_inr={spare:.4f}'
+                        return False, f'sarvam_credit_reserved credit_inr={credit:.4f} lanes={lanes} cost={cost:g} reserve={reserve:g}'
+                    return True, f'estimated_remaining_inr={credit:.4f} spare_inr={spare:.4f} finished_since_sample={done}'
                 if live:  # no lane-cost sizing configured: stay serial
                     return False, 'sarvam_awaiting_usage_settlement'
                 return True, f'estimated_remaining_inr={credit:.4f}'
@@ -612,7 +628,7 @@ class Burn:
             if type(seconds) is not int or seconds <= 0:
                 raise ValueError('invalid cooldown')
             updates.update(balance_zero_at=now, **{'*': now + seconds})
-        self._record_marks('sarvam', updates)
+        self._record_marks('sarvam', updates, finished=now)
 
     def record_team_cooldown(self, pin, seconds):
         if not pin:
@@ -625,7 +641,7 @@ class Burn:
         model = model.split('(', 1)[0]
         self._record_marks(pool, {model: self._now() + seconds})
 
-    def _record_marks(self, pool, updates):
+    def _record_marks(self, pool, updates, finished=None):
         self.cooldowns.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         lock_path = self.cooldowns.with_name(self.cooldowns.name + ".lock")
         fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
@@ -644,6 +660,12 @@ class Burn:
                     if not _number(old):
                         raise ValueError('invalid cooldown deadline')
                     entries[key] = max(old, value)
+                if finished is not None:
+                    stamps = state.get(SARVAM_FINISHED, [])
+                    if not isinstance(stamps, list) or any(not _number(v) for v in stamps):
+                        raise ValueError('invalid finished-lane state')
+                    # Entries only matter until the next balance sample; keep a day, bounded.
+                    state[SARVAM_FINISHED] = [v for v in stamps if v > finished - 86400][-999:] + [finished]
                 _atomic(self.cooldowns, state)
             finally:
                 fcntl.flock(lock, fcntl.LOCK_UN)

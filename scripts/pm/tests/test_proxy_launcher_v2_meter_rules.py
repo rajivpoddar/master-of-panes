@@ -217,3 +217,65 @@ def test_sarvam_deducts_published_per_token_usage_from_seed_and_402_zeroes(tmp_p
     new_seed = {'credit_seed': {'inr': 20, 'observed_at': NOW + 21}}
     assert meter._sarvam(new_seed, env, NOW + 22)['remaining_inr'] == 20
     assert route(burn, KIMI).reasons == ((KIMI, 'provisioned_throughput_unpriced'),)
+
+
+SIZED = {'seeded_at': NOW - 5, 'remaining_inr': 300.0, 'est_lane_cost_inr': 50, 'reserve_inr': 100}
+
+
+def sized_burn(tmp_path, *, sample_at=NOW, now=NOW, **over):
+    cache = tmp_path / 'meters.json'
+    data = {**SIZED, 'observed_at': sample_at, **over}
+    meter._atomic(cache, {'version': 1, 'generated_at': now, 'max_age_seconds': 600, 'pools': {'sarvam': data}})
+    return meter.Burn({'PROXY_BURN_V2_CACHE': str(cache), 'PROXY_AGENT_STATE_DIR': str(tmp_path)}, now=now)
+
+
+def test_sarvam_sized_finished_lane_no_longer_blocks_while_headroom_remains(tmp_path):
+    burn = sized_burn(tmp_path)
+    burn.record_sarvam_usage()  # one lane finished since the NOW sample
+    # 300 - (0 live + 1 finished + 1 new) * 50 - 100 reserve = 100 > 0: admitted, finished lane charged.
+    assert burn.check('sarvam', 0) == (True, 'estimated_remaining_inr=300.0000 spare_inr=100.0000 finished_since_sample=1')
+    assert burn.check('sarvam', 1) == (True, 'estimated_remaining_inr=300.0000 spare_inr=50.0000 finished_since_sample=1')
+    assert route(burn, KIMI).reasons == ((KIMI, 'provisioned_throughput_unpriced'),)  # Kimi K3 stays off
+
+
+def test_sarvam_sized_finished_lanes_still_charged_and_refuse_at_zero_headroom(tmp_path):
+    burn = sized_burn(tmp_path)
+    for _ in range(2):
+        burn.record_sarvam_usage()
+    assert burn.check('sarvam', 0)[0] is True  # 300 - 3*50 - 100 = 50
+    # live + finished + 1 = 4 lanes -> 300 - 200 - 100 = 0 <= 0: refuse.
+    assert burn.check('sarvam', 1) == (False, 'sarvam_credit_reserved credit_inr=300.0000 lanes=4 cost=50 reserve=100')
+    burn.record_sarvam_usage()
+    assert burn.check('sarvam', 0) == (False, 'sarvam_credit_reserved credit_inr=300.0000 lanes=4 cost=50 reserve=100')
+    assert route(burn, KIMI).reasons == ((KIMI, 'provisioned_throughput_unpriced'),)
+
+
+def test_sarvam_sized_new_balance_sample_absorbs_finished_lanes(tmp_path):
+    burn = sized_burn(tmp_path)
+    for _ in range(3):
+        burn.record_sarvam_usage()
+    assert burn.check('sarvam', 0)[0] is False
+    later = sized_burn(tmp_path, sample_at=NOW + 10, now=NOW + 10)  # refresh ran after those lanes finished
+    assert later.check('sarvam', 0) == (True, 'estimated_remaining_inr=300.0000 spare_inr=150.0000 finished_since_sample=0')
+    later.record_sarvam_usage()  # a lane finishing after the new sample is charged again
+    assert later.check('sarvam', 0) == (True, 'estimated_remaining_inr=300.0000 spare_inr=100.0000 finished_since_sample=1')
+    state = json.loads(later.cooldowns.read_text())
+    assert state['sarvam_finished'] == [NOW, NOW, NOW, NOW + 10] and state['sarvam']['usage_changed_at'] == NOW + 10
+
+
+def test_sarvam_sized_zero_balance_and_bad_state_still_fail_closed_and_stamps_are_pruned(tmp_path):
+    burn = sized_burn(tmp_path)
+    burn.record_sarvam_usage(exhausted=True, seconds=20)
+    assert burn.check('sarvam', 0) == (False, 'sarvam_balance_zero')
+    old = meter.Burn(burn.env, now=NOW + 3 * 86400)
+    old.record_sarvam_usage()
+    assert json.loads(old.cooldowns.read_text())['sarvam_finished'] == [NOW + 3 * 86400]
+    old.cooldowns.write_text(json.dumps({'sarvam': {}, 'sarvam_finished': ['x']}))
+    assert sized_burn(tmp_path).check('sarvam', 0) == (False, 'cache_unavailable')
+
+
+def test_sarvam_unsized_keeps_serial_settlement_guard(tmp_path):
+    burn = sized_burn(tmp_path, est_lane_cost_inr=None)
+    assert burn.check('sarvam', 0)[0] is True
+    burn.record_sarvam_usage()
+    assert burn.check('sarvam', 0) == (False, 'sarvam_awaiting_usage_settlement')
