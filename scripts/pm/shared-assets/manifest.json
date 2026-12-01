@@ -1237,6 +1237,15 @@
       "source_path": "claude/scripts/proxy-preempt.py"
     },
     {
+      "canonical_target": "/Users/rajiv/.claude/scripts/proxy-queue-drain.py",
+      "dependencies": [],
+      "dependency_status": "closed",
+      "mode": 420,
+      "ownership_class": "shared-claude-proxy-launcher",
+      "sha256": "12ffe52557c4a73a51a7e9f96a86b7db078ac14a058926c1f564ff827cc2b893",
+      "source_path": "claude/scripts/proxy-queue-drain.py"
+    },
+    {
       "canonical_target": "/Users/rajiv/.claude/scripts/proxy-review-cap.py",
       "dependencies": [],
       "dependency_status": "closed",
