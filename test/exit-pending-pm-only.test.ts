@@ -30,35 +30,30 @@ function deliver(health: any, db: MoPDatabase, boot: number) {
   return health.deliverPMRestartContinuation("%40", boot, "exit", db.getExitStatus().episode);
 }
 
-test("health tick finalizes a verified PM-only exit whose continuation is no longer waiting", async () => {
+test("Stop holds clear until the verified exit continuation is consumed, without replaying an uncertain send", async () => {
   const db = database();
   try {
     db.setExitPending(true, false, true, "resume");
     const episode = db.getExitStatus().episode!;
     db.setConfig(PM_EXIT_CONSUMED_EPISODE_KEY, episode);
-    db.setConfig("exit_pending_continuation_delivery", "attempted");
-    db.setConfig("pm_exit_handoff_episode", episode);
-    db.setConfig("pm_exit_handoff_requested_at", "2026-12-01T05:18:00.000Z");
     markPmCycled(db);
     db.setPendingClear(0);
-    const health = new ProcessHealthChecker(db, { observeExitAttempts: async () => {} } as any);
-    await (health as any).checkExitPending();
+    let sends = 0;
+    const health = new ProcessHealthChecker(db, { observeExitAttempts: async () => {} } as any) as any;
+    health.deliverPMRestartContinuation = async () => { sends++; throw Error("must not replay"); };
+    await health.checkExitPending();
+    assert.equal(db.getExitStatus().continuation_delivery, "waiting");
+    assert.equal(db.getExitPending(), true);
+    assert.equal(selectPmStopMaintenance(db, { ops: null }), "exit_custody");
+    // An uncertain send is consumed rather than retried, and the health finalizer releases custody.
+    db.setConfig("exit_pending_continuation_delivery", "attempted");
+    await health.checkExitPending();
+    await health.checkExitPending();
     assert.equal(db.getExitPending(), false);
     assert.equal(db.getConfig(PM_EXIT_CONSUMED_EPISODE_KEY), "");
-    assert.equal(db.getConfig("pm_exit_handoff_episode"), "");
-    assert.equal(db.getConfig("pm_exit_handoff_requested_at"), "");
+    assert.equal(db.getConfig("exit_pending_continuation_delivery"), "attempted");
     assert.equal(selectPmStopMaintenance(db, { ops: null }), "clear");
-    const waiting = database();
-    try {
-      waiting.setExitPending(true, false, true, "resume");
-      waiting.setConfig(PM_EXIT_CONSUMED_EPISODE_KEY, waiting.getExitStatus().episode!);
-      markPmCycled(waiting);
-      waiting.setPendingClear(0);
-      const held = new ProcessHealthChecker(waiting, { observeExitAttempts: async () => {} } as any);
-      await (held as any).checkExitPending();
-      assert.equal(waiting.getExitPending(), true, "a waiting continuation is still owed");
-      assert.equal(selectPmStopMaintenance(waiting, { ops: null }), "clear");
-    } finally { waiting.close(); }
+    assert.equal(sends, 0);
   } finally { db.close(); }
 });
 
