@@ -317,8 +317,6 @@ try:
     grok = str(data["grok"])
     opus = str(data["ag_opus_rf"])
     sonnet = str(data["ag_sonnet_rf"])
-    grok_pct = str(data.get("grok_used_pct", "none"))
-    grok_resets = str(data.get("grok_resets", ""))
 except Exception:
     print("miss")
     raise SystemExit(0)
@@ -349,8 +347,9 @@ print(rf)
 print(grok)
 print(opus)
 print(sonnet)
-print(grok_pct)
-print(grok_resets)
+# Do not reuse weekly usage from the retired interactive probe.
+print("none")
+print("")
 print(gemini_pro)
 PY
 }
@@ -1252,7 +1251,7 @@ proxy_agent_norm_rf() {
 }
 
 proxy_agent_load_probes() {
-  local state="$1" cached gemini gemini_pro grok opus sonnet block rest grok_pct grok_resets grok_usage_json
+  local state="$1" cached gemini gemini_pro grok opus sonnet block rest grok_pct grok_resets
   local opus_until sonnet_until gemini_pro_until gemini_flash_until grok_until clarified now
   if [[ -n "${PROXY_AGENT_STUB_GEMINI_PRO:-}" || -n "${PROXY_AGENT_STUB_GEMINI:-}" || -n "${PROXY_AGENT_STUB_GROK:-}" || -n "${PROXY_AGENT_STUB_AG_OPUS:-}" || -n "${PROXY_AGENT_STUB_AG_SONNET:-}" || -n "${PROXY_AGENT_STUB_GROK_USED_PCT:-}" ]]; then
     gemini="$(proxy_agent_norm_rf "${PROXY_AGENT_STUB_GEMINI:-fail}")"
@@ -1362,28 +1361,10 @@ proxy_agent_load_probes() {
   if [[ "$grok_until" -gt "$now" ]]; then
     grok="429"
   fi
+  # The weekly-usage helper launches the Grok TUI and can open a browser login.
+  # Without a noninteractive weekly meter, report unavailable.
   grok_pct="none"
   grok_resets=""
-  if [[ -x "$HOME/.claude/scripts/grok-weekly-usage.sh" ]]; then
-    grok_usage_json="$("$HOME/.claude/scripts/grok-weekly-usage.sh" 2>/dev/null || printf '{"error":"exec_failed"}\n')"
-    eval "$(python3 -I - "$grok_usage_json" <<'PY'
-import json, sys
-raw = sys.argv[1]
-pct = "none"
-resets = ""
-try:
-    data = json.loads(raw)
-    if "used_pct" in data and isinstance(data["used_pct"], (int, float)):
-        pct = str(int(data["used_pct"]))
-    if "resets" in data and isinstance(data["resets"], str):
-        resets = data["resets"].replace('"', '').replace("'", "")
-except Exception:
-    pct = "fail"
-print(f'grok_pct="{pct}"')
-print(f'grok_resets="{resets}"')
-PY
-)"
-  fi
   proxy_agent_write_cache "$state" "$gemini" "$grok" "$opus" "$sonnet" "$grok_pct" "$grok_resets" "$opus_until" "$sonnet_until" "$gemini_pro" "$gemini_pro_until" "$gemini_flash_until" "$grok_until" 2>/dev/null || true
   if [[ "$held" -eq 1 ]]; then
     rmdir "$lock" 2>/dev/null || true
