@@ -21,7 +21,7 @@ sys.path.insert(0, str(SCRIPT_DIR))
 import proxy_launcher as launcher
 from proxy_burn import Burn
 from proxy_launcher import parse
-from proxy_pools import GROK, INK, OC, SOL, SONNET, TERRA, ULTRA, Request, decide, model_arg, pool_of, policy_reason, resolved_type
+from proxy_pools import GROK, INK, OC, OPUS, SOL, SONNET, TERRA, ULTRA, Request, decide, model_arg, pool_of, policy_reason, resolved_type
 
 
 def fast_spark(_live):
@@ -60,7 +60,14 @@ def test_strict_p0_pin_in_cooldown_neither_falls_through_nor_preempts():
 
 def test_local_first_for_small_rework_but_not_unspecified_or_discovery():
     assert pick('hd-builder', brief='WORK_SHAPE: small-rework').model == INK
-    assert pick('hd-builder').model is None
+    # Builders and proof-QA are Inkling-eligible by default so Spark is not starved...
+    assert pick('hd-builder').model == INK
+    assert pick('hd-proof-qa').model == INK
+    # ...except P0, judgment work, and the save/sync lockout / M88 stream (both header spellings).
+    assert pick('hd-builder', brief='PRIORITY: P0').model != INK
+    assert pick('hd-builder', brief='WORK_SHAPE: judgment').model != INK
+    for header in ('WORKSTREAM: lockout', 'WORK_FLAVOR: save-lockout', 'WORKSTREAM: m88', 'WORK_FLAVOR: sync-lockout'):
+        assert pick('hd-builder', brief=header).model != INK, header
     assert pick('hd-investigator', brief='WORK_SHAPE: small-rework').model is None
     assert pick('hd-investigator', env={'PROXY_AGENT_INKLING_TYPE_OK': 'rajiv:1234.5678'}).model == INK
 
@@ -160,7 +167,7 @@ def test_codex_weekly_does_not_require_a_5h_sample():
 def test_spark_gate_drives_fallthrough_without_overriding_physical_limit(tmp_path, overrides, live, reason):
     path = tmp_path / 'spark.json'
     path.write_text(json.dumps({**dict(observed_at=1000, active_requests=4, queued_requests=0, per_request_tps=9), **overrides}))
-    throughput = launcher.spark_throughput({'PROXY_SPARK_THROUGHPUT_CACHE': str(path)}, now=1000)
+    throughput = launcher.spark_throughput({'PROXY_SPARK_THROUGHPUT_CACHE': str(path), 'PROXY_SPARK_DASHBOARD_WS': ''}, now=1000)
     decision = pick('hd-builder', brief='WORK_SHAPE: small-rework', live={'spark': live},
                     throughput=throughput, meter=Meter(opencode=(True, 'ok')))
     if reason in ('spark_idle', 'spark_throughput_ok'):
@@ -169,6 +176,26 @@ def test_spark_gate_drives_fallthrough_without_overriding_physical_limit(tmp_pat
     else:
         assert decision.model == OC[0]
         assert decision.reasons == ((INK, reason),)
+
+
+def test_stale_spark_cache_falls_back_to_a_direct_dashboard_read(tmp_path, monkeypatch):
+    # proxy_burn refreshes every 300s, so the 30s cache is normally stale; read Spark directly instead of failing closed.
+    path = tmp_path / 'spark.json'
+    path.write_text(json.dumps(dict(observed_at=500, active_requests=4, queued_requests=0, per_request_tps=1)))
+    env = {'PROXY_SPARK_THROUGHPUT_CACHE': str(path)}
+    live_sample = dict(observed_at=1000, active_requests=4, queued_requests=0, per_request_tps=9)
+    monkeypatch.setattr(launcher, 'spark_dashboard', lambda *_a, **_k: live_sample)
+    assert launcher.spark_throughput(env, now=1000)({}) == (True, 'spark_throughput_ok')
+    monkeypatch.setattr(launcher, 'spark_dashboard', lambda *_a, **_k: {})
+    assert launcher.spark_throughput(env, now=1000)({}) == (False, 'spark_throughput_unavailable')
+
+
+def test_opus_lockout_scope_accepts_both_header_spellings():
+    meter = Meter(claude=(True, 'ok'), ultra=(True, 'ok'))
+    for header in ('WORKSTREAM: lockout', 'WORK_FLAVOR: save-lockout'):
+        d = pick('hd-builder', 'opus', f'PRIORITY: P1\n{header}', meter=meter)
+        assert d.model == OPUS and not d.reasons, header
+    assert pick('hd-builder', 'opus', 'PRIORITY: P1', meter=meter).reasons[0][1] == 'opus_priority_scope'
 
 
 def test_compat_alias_and_resume_argv_preserve_requested_model():
@@ -373,7 +400,7 @@ def replay(tmp_path):
         observed = time.time()
         pools = {p: {'observed_at': observed, 'valid_until': observed + 600, 'budget': 10, 'burn': 1, 'per_lane_rate': .1}
                  for p in ('codex', 'ultra', 'pm')}
-        pools['grok'] = {'error': 'grok_weekly_usage_unavailable'}
+        pools['grok'] = {'observed_at': observed, 'mode': 'cooldown_only', 'soft_live_ceiling': 8}
         pools['opencode'] = {**pools['codex'], 'windows': {
             k: {**pools['codex'], 'pct': 10} for k in ('rolling', 'weekly', 'monthly')}}
         cache = tmp_path / 'meter.json'

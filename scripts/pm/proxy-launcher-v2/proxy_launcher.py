@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """V2 entrypoint: admission, worktree ownership, and durable worker handoff."""
 import argparse
+import base64
 from collections import Counter
 from contextlib import contextmanager, nullcontext
 import fcntl
@@ -10,6 +11,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -137,13 +139,75 @@ def spark_health(env):
     return served
 
 
-def spark_throughput(env, *, now=None):
-    """Read a normalized dashboard snapshot; never poll Spark for throughput here."""
-    path = Path(env.get('PROXY_SPARK_THROUGHPUT_CACHE') or HOME / '.claude/state/spark-throughput-v2.json')
-    sample = read_json(path)
+SPARK_DASHBOARD_WS = 'ws://192.168.68.114:3000/ws'
+
+
+def spark_dashboard(env, now, *, timeout=1.0):
+    """One dashboard frame, normalized like the cache; {} on any failure.
+
+    Reading Spark directly means a stale cache file (the 5-minute burn refresh
+    never produced one) cannot fail Spark closed. Total budget is `timeout`
+    seconds; set PROXY_SPARK_DASHBOARD_WS to an empty string to disable.
+    """
+    url = env.get('PROXY_SPARK_DASHBOARD_WS', SPARK_DASHBOARD_WS)
+    m = re.fullmatch(r'ws://([^/:]+)(?::(\d+))?(/\S*)?', url or '')
+    if not m:
+        return {}
+    host, port, path = m[1], int(m[2] or 80), m[3] or '/'
+    deadline = time.monotonic() + timeout
+
+    def left():
+        n = deadline - time.monotonic()
+        if n <= 0:
+            raise TimeoutError
+        return n
+    try:
+        with socket.create_connection((host, port), timeout=left()) as s:
+            key = base64.b64encode(os.urandom(16)).decode()
+            s.sendall((f'GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nUpgrade: websocket\r\n'
+                       f'Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n').encode())
+
+            def take(n):
+                buf = b''
+                while len(buf) < n:
+                    s.settimeout(left())
+                    chunk = s.recv(n - len(buf))
+                    if not chunk:
+                        raise EOFError
+                    buf += chunk
+                return buf
+            head = b''
+            while b'\r\n\r\n' not in head:
+                head += take(1)
+                if len(head) > 8192:
+                    return {}
+            if not head.startswith(b'HTTP/1.1 101'):
+                return {}
+            message = b''
+            while True:
+                b0, b1 = take(2)
+                size = b1 & 0x7f
+                if size == 126:
+                    size = int.from_bytes(take(2), 'big')
+                elif size == 127:
+                    size = int.from_bytes(take(8), 'big')
+                if size > 1024 * 1024:
+                    return {}
+                data = take(size)  # servers never mask
+                if b0 & 0xf in (0, 1, 2):
+                    message += data
+                    if b0 & 0x80:
+                        break
+            metrics = json.loads(message)['engines'][0]['metrics']
+    except (OSError, EOFError, TimeoutError, ValueError, KeyError, IndexError, TypeError):
+        return {}
+    return {'observed_at': now, 'active_requests': metrics.get('active_requests'),
+            'queued_requests': metrics.get('queued_requests'), 'per_request_tps': metrics.get('per_request_tps')}
+
+
+def _spark_gate(env, sample, now):
     observed, active, queued, tps = (sample.get(k) for k in
                                     ('observed_at', 'active_requests', 'queued_requests', 'per_request_tps'))
-    now = time.time() if now is None else now
     if (type(observed) not in (int, float) or not now - 30 <= observed <= now or
             type(active) is not int or active < 0 or type(queued) is not int or queued < 0):
         return lambda _: (False, 'spark_throughput_unavailable')
@@ -157,6 +221,27 @@ def spark_throughput(env, *, now=None):
     if type(tps) not in (int, float) or not floor < tps < float('inf'):
         return lambda _: (False, 'spark_throughput_low_or_unavailable')
     return lambda _: (True, 'spark_throughput_ok')
+
+
+def spark_throughput(env, *, now=None):
+    """Lazy Spark gate: a fresh (<=30s) cache snapshot, else one direct read.
+
+    Nothing is read until a Spark candidate is actually considered, so a
+    paused Spark (SPARK_PROXY_CAP=0) costs no network call.
+    """
+    gate = []
+
+    def check(live):
+        if not gate:
+            t = time.time() if now is None else now
+            path = Path(env.get('PROXY_SPARK_THROUGHPUT_CACHE') or HOME / '.claude/state/spark-throughput-v2.json')
+            sample = read_json(path)
+            observed = sample.get('observed_at')
+            if type(observed) not in (int, float) or not t - 30 <= observed <= t:
+                sample = spark_dashboard(env, t) or sample
+            gate.append(_spark_gate(env, sample, t))
+        return gate[0](live)
+    return check
 
 
 def run_root(env):

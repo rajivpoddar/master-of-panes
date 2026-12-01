@@ -55,6 +55,10 @@ INK_SHAPE_TYPES = frozenset({'hd-builder', 'hd-proof-qa', 'remote-test-runner', 
                              'ci-repair-agent', 'pm-ops-tooling'})
 MODE = re.compile(r'^\s*MODE\s*[:\-]\s*([\w-]+)(?![\w-])', re.I)
 INK_SHAPES = frozenset({'small-rework', 'test-only', 'spec-only', 'run-commands'})
+INK_DEFAULT_TYPES = frozenset({'hd-builder', 'hd-proof-qa'})
+# V1 spelled the lockout header WORKSTREAM:, V2's first draft WORK_FLAVOR:; accept both.
+LOCKOUT = re.compile(r'^(?:WORKSTREAM|WORK_FLAVOR):\s*(?:(?:save|sync)-)?lockout\s*$|^(?:WORKSTREAM|WORK_FLAVOR):\s*m88\b',
+                     re.I | re.M)
 P0 = re.compile(r'^PRIORITY:\s*P0\b', re.I)
 DATED_OVERRIDE = re.compile(r'rajiv:[0-9]+\.[0-9]+')
 DESTRUCTIVE = re.compile(r'^\s*MODE:\s*(?:cleanup|deletion|prune|retention)\b|'
@@ -131,10 +135,25 @@ class Request:
 
     @property
     def inkling(self):
+        """Inkling is free local GPU: saturate it first (Rajiv ts 1796128988.026949).
+
+        hd-builder / hd-proof-qa are eligible by default. Excluded: P0, work a
+        brief declares as judgment (an explicit WORK_SHAPE outside INK_SHAPES)
+        and the M88 / save-sync lockout lane. Other roles still need a
+        declared small WORK_SHAPE.
+        """
         if DATED_OVERRIDE.fullmatch(self.env.get('PROXY_AGENT_INKLING_TYPE_OK', '')):
             return True
+        if self.p0:
+            return False
+        if self.low:
+            return True
+        if self.role not in INK_SHAPE_TYPES:
+            return False
         shape = re.search(r'^WORK_SHAPE:\s*([a-z-]+)\s*$', self.brief, re.M)
-        return not self.p0 and (self.low or self.role in INK_SHAPE_TYPES and shape and shape[1] in INK_SHAPES)
+        if self.role in INK_DEFAULT_TYPES:
+            return not (shape and shape[1] not in INK_SHAPES) and not LOCKOUT.search(self.brief)
+        return bool(shape and shape[1] in INK_SHAPES)
 
 
 def policy_reason(req, model, no_codex=False):
@@ -160,7 +179,7 @@ def policy_reason(req, model, no_codex=False):
             return 'ornith_ineligible'
     if name in (OPUS, ULTRA[2]):
         if req.role != 'hd-builder' or not re.search(r'^PRIORITY:\s*P[01]\b', req.brief, re.M | re.I) or not re.search(
-                r'^WORK_FLAVOR:\s*(?:save-lockout|lockout|sync-lockout)\s*$', req.brief, re.M | re.I):
+                r'^(?:WORKSTREAM|WORK_FLAVOR):\s*(?:(?:save|sync)-)?lockout\s*$', req.brief, re.M | re.I):
             return 'opus_priority_scope'
     return ''
 

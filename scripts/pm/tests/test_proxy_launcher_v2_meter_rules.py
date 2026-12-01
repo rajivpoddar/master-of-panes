@@ -51,10 +51,48 @@ def test_refresh_does_not_run_installed_grok_tui_and_cooldown_still_wins(tmp_pat
                    'PROXY_BURN_SNAPSHOT': str(log)})
     assert not (tmp_path / 'grok-tui-started').exists()
     assert log.read_text() == ''
-    assert json.loads(burn.cache.read_text())['pools']['grok'] == {'error': 'grok_weekly_usage_unavailable'}
-    assert route(burn, GROK).reasons == unavailable
+    # Without a usable meter Grok is admitted on cooldown plus a soft concurrency ceiling (default 8).
+    assert json.loads(burn.cache.read_text())['pools']['grok'] == {
+        'observed_at': NOW, 'mode': 'cooldown_only', 'soft_live_ceiling': 8}
+    assert route(burn, GROK).model == GROK
+    assert burn.check('grok', 7) == (True, 'grok_cooldown_only live=7 ceiling=8')
+    assert burn.check('grok', 8) == (False, 'grok_soft_ceiling live=8 ceiling=8')
     burn.record_cooldown('*', 'grok', 30)
     assert route(burn, GROK).reasons == ((GROK, f'cooldown_until={NOW + 30}'),)
+    assert burn.check('grok', 0) == (False, 'grok_cooldown')
+
+
+def test_grok_ceiling_must_be_a_positive_int(tmp_path, monkeypatch):
+    monkeypatch.setenv('HOME', str(tmp_path))
+    monkeypatch.setattr(meter.time, 'time', lambda: NOW)
+    log = tmp_path / 'usage.jsonl'
+    log.touch()
+    snapshotter = tmp_path / 'snapshot.py'
+    snapshotter.write_text('raise SystemExit(0)\n')
+    config = tmp_path / 'policy.json'
+    config.write_text(json.dumps({'pools': {'grok': {'soft_live_ceiling': 0}}}))
+    burn = fixture_burn(tmp_path)
+    meter.refresh({**burn.env, 'HOME': str(tmp_path), 'PROXY_BURN_V2_CONFIG': str(config),
+                   'PM_BURN_SNAPSHOTTER': str(snapshotter), 'PROXY_BURN_DIAL': str(tmp_path / 'no-dial.py'),
+                   'PROXY_BURN_SNAPSHOT': str(log)})
+    assert json.loads(burn.cache.read_text())['pools']['grok'] == {'error': 'grok_weekly_usage_unavailable'}
+    assert burn.check('grok', 0) == (False, 'grok_weekly_usage_unavailable')
+
+
+def test_idle_session_window_is_not_a_missing_meter():
+    # The usage endpoint emits no 5h row while no window is open; a fresh weekly row proves the account is idle.
+    weekly = {'ts': NOW, 'pct': 61, 'reset': NOW + 86400}
+    rows = {'claude:ultra-x:weekly': weekly}
+    assert meter._session(rows, 'claude:ultra-x:session', NOW, 600) == (NOW, NOW + 86400)
+    # An older session row at 100% from a closed window does not block an idle account.
+    old = {'ts': NOW - 7200, 'pct': 100, 'reset': NOW - 60}
+    assert meter._session({**rows, 'claude:ultra-x:session': old}, 'claude:ultra-x:session', NOW, 600)[0] == NOW
+    # A current session row at 90% still blocks, and a stale weekly row proves nothing.
+    busy = {'ts': NOW, 'pct': 95, 'reset': NOW + 3600}
+    with pytest.raises(meter.MeterUnavailable, match='session_unavailable_or_at_90'):
+        meter._session({**rows, 'claude:ultra-x:session': busy}, 'claude:ultra-x:session', NOW, 600)
+    with pytest.raises(meter.MeterUnavailable, match='session_missing'):
+        meter._session({'claude:ultra-x:weekly': {**weekly, 'ts': NOW - 7200}}, 'claude:ultra-x:session', NOW, 600)
 
 
 def test_opencode_requires_all_three_and_uses_tightest_measured_window(tmp_path):

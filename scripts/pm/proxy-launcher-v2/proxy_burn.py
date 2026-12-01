@@ -12,13 +12,21 @@ policy (per_lane_rate is illustrative, not a default, in percentage points/h):
     "claude": {"model": "<bound model>", "per_lane_rate": 0.1},
     "ultra": {"weekly_key": "<snapshot key>", "session_key": "<snapshot key>", "per_lane_rate": 0.1},
     "pm": {"session_key": "<snapshot key>", "per_lane_rate": 0.1},
-    "grok": {},
+    "grok": {"soft_live_ceiling": 8},
     "opencode": {"per_lane_rate": 0.1},
-    "sarvam": {"credit_seed": null, "kimi_k3_capacity_cost": null}}}
+    "sarvam": {"credit_seed": null, "est_lane_cost_inr": null, "reserve_inr": 0,
+               "kimi_k3_capacity_cost": null}}}
 Sarvam's seed, when set by PM, is the estimated available credit at that time:
 {"inr": positive amount, "observed_at": epoch seconds}. After a 402, only a
-new seed with a later timestamp can restore credit. Kimi's slot is reserved;
+new seed with a later timestamp can restore credit. With est_lane_cost_inr set,
+Sarvam admits concurrently while remaining - (live+1)*cost > reserve_inr; unset
+keeps it serial. Kimi's slot is reserved;
 setting it has no effect until a separate capacity-cost rule is implemented.
+
+Grok has no usage meter (its weekly helper opens a TUI): it is admitted on 402/429
+cooldown plus soft_live_ceiling concurrent lanes (default 8). Ultra and PM session
+meters treat a missing 5h row as an idle window when the weekly row is fresh, because
+the usage endpoint omits windows that are not open.
 
 Damping projects measured burn + (live + 1) * per_lane_rate. It does not
 reserve concurrent admissions: the caller must serialize count/check/admit.
@@ -92,6 +100,14 @@ def _session(rows, key, now, age):
     if not isinstance(key, str) or not key:
         raise MeterUnavailable("session_key_missing")
     row = rows.get(key)
+    # The usage endpoint omits the 5h window while an account has none open (ultra and
+    # the PM keychain login are often idle), so no row is emitted. A fresh weekly row for
+    # the same account, newer than any older session row, proves the window is idle (0%).
+    weekly = rows.get(key.removesuffix(':session') + ':weekly') if key.endswith(':session') else None
+    if isinstance(weekly, dict) and _fresh(weekly.get('ts'), now, age) and _number(weekly.get('reset')) \
+            and weekly['reset'] > now and (not isinstance(row, dict) or not _number(row.get('ts'))
+                                           or row['ts'] < weekly['ts'] - 1):
+        return weekly['ts'], weekly['reset']
     if not isinstance(row, dict):
         raise MeterUnavailable("session_missing")
     ts, pct, reset = (row.get(k) for k in ("ts", "pct", "reset"))
@@ -288,13 +304,20 @@ def _sarvam(config, env, now):
         raise MeterUnavailable('sarvam_credit_seed_invalid')
     meter = Burn(env)
     state = meter._marks('sarvam')
+    # Optional concurrency sizing: admit while remaining - (live+1)*cost > reserve.
+    sizing = {}
+    cost, reserve = config.get('est_lane_cost_inr'), config.get('reserve_inr', 0)
+    if cost is not None:
+        if not _number(cost) or cost <= 0 or not _number(reserve) or reserve < 0:
+            raise MeterUnavailable('sarvam_lane_cost_invalid')
+        sizing = {'est_lane_cost_inr': cost, 'reserve_inr': reserve}
     if state.get('balance_zero_at', 0) >= seeded_at:
-        return {'observed_at': now, 'seeded_at': seeded_at, 'remaining_inr': 0.0}
+        return {'observed_at': now, 'seeded_at': seeded_at, 'remaining_inr': 0.0, **sizing}
     helper = _module(_path(env, 'PROXY_SARVAM_USAGE', '~/.claude/scripts/cost/sarvam-usage.py'), 'v2_sarvam_usage')
     used = helper.seed_spend(seeded_at, now, root=sarvam_transcripts(env))
     if not _number(used) or used < 0:
         raise MeterUnavailable('sarvam_usage_unverified')
-    return {'observed_at': now, 'seeded_at': seeded_at, 'remaining_inr': max(0., amount - used)}
+    return {'observed_at': now, 'seeded_at': seeded_at, 'remaining_inr': max(0., amount - used), **sizing}
 
 
 def refresh(env=None):
@@ -335,8 +358,15 @@ def refresh(env=None):
     for pool in POOLS:
         try:
             if pool == 'grok':
-                # The installed weekly helper opens a TUI. No verified read-only source exists.
-                raise MeterUnavailable(GROK_UNAVAILABLE)
+                # The installed weekly helper opens a TUI, so no usage meter exists. Grok is
+                # admitted on 402/429 cooldown plus a soft concurrency ceiling until it is fixed.
+                item = configs.get('grok')
+                ceiling = item.get('soft_live_ceiling', 8) if isinstance(item, dict) else None
+                if not isinstance(ceiling, int) or isinstance(ceiling, bool) or ceiling < 1:
+                    raise MeterUnavailable(GROK_UNAVAILABLE)
+                cache['pools'][pool] = {'observed_at': time.time(), 'mode': 'cooldown_only',
+                                        'soft_live_ceiling': ceiling}
+                continue
             item = configs.get(pool)
             if not isinstance(item, dict):
                 raise MeterUnavailable('pool_config_missing')
@@ -426,11 +456,20 @@ class Burn:
     def check(self, pool: str, live: int) -> tuple[bool, str]:
         if pool not in POOLS or isinstance(live, bool) or not isinstance(live, int) or live < 0:
             return False, 'invalid_pool_or_live'
-        if pool == 'grok':
-            return False, GROK_UNAVAILABLE  # A pre-fix cache may still contain TUI readings.
         try:
             now = self._now()
             d, age = self._cached(pool, now)
+            if pool == 'grok':
+                # No usage meter: only a cooldown_only cache entry (never a TUI reading) admits.
+                ceiling = d.get('soft_live_ceiling')
+                if (d.get('mode') != 'cooldown_only' or not _fresh(d.get('observed_at'), now, age)
+                        or not isinstance(ceiling, int) or isinstance(ceiling, bool) or ceiling < 1):
+                    return False, GROK_UNAVAILABLE
+                if any(v > now for v in self._marks(pool).values()):
+                    return False, 'grok_cooldown'
+                if live >= ceiling:
+                    return False, f'grok_soft_ceiling live={live} ceiling={ceiling}'
+                return True, f'grok_cooldown_only live={live} ceiling={ceiling}'
             if pool == 'sarvam':
                 marks = self._marks(pool)
                 seeded, credit, observed = (d.get(k) for k in ('seeded_at', 'remaining_inr', 'observed_at'))
@@ -438,7 +477,16 @@ class Burn:
                     return False, 'sarvam_balance_unknown'
                 if credit <= 0 or marks.get('balance_zero_at', 0) >= seeded:
                     return False, 'sarvam_balance_zero'
-                if live or marks.get('usage_changed_at', 0) >= observed:
+                if marks.get('usage_changed_at', 0) >= observed:
+                    return False, 'sarvam_awaiting_usage_settlement'
+                cost, reserve = d.get('est_lane_cost_inr'), d.get('reserve_inr', 0)
+                if _number(cost) and cost > 0 and _number(reserve) and reserve >= 0:
+                    # Concurrent admission: each live lane is assumed to still owe one lane's cost.
+                    spare = credit - (live + 1) * cost - reserve
+                    if spare <= 0:
+                        return False, f'sarvam_credit_reserved credit_inr={credit:.4f} lanes={live + 1} cost={cost:g} reserve={reserve:g}'
+                    return True, f'estimated_remaining_inr={credit:.4f} spare_inr={spare:.4f}'
+                if live:  # no lane-cost sizing configured: stay serial
                     return False, 'sarvam_awaiting_usage_settlement'
                 return True, f'estimated_remaining_inr={credit:.4f}'
             if pool == 'claude':
