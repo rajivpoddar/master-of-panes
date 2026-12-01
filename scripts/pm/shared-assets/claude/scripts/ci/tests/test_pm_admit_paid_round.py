@@ -411,6 +411,28 @@ class TrustedClassifier(unittest.TestCase):
         self.assertIn(f"classifier: trusted origin/main:scripts/ci/change_scope.py @ {m[:12]}", text)
         self.assertIn("change_scope.py=" + tr["sha256"]["change_scope.py"][:12], text)
 
+    def test_sibling_modules_the_classifier_imports_are_materialized_beside_it(self):
+        """App #15471: change_scope.py imports scripts/ci/unit_pack.py (itself importing a further sibling); a lone copy died with ModuleNotFoundError."""
+        import subprocess as sp
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp, "repo")
+            repo.mkdir()
+            sh(repo, "init", "-q", "-b", "main")
+            classifier = ("import json, os, sys\nsys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # as the real change_scope.py does under python3 -I\nfrom unit_pack import PACKED\nimport json as _j\n"
+                          "print(json.dumps({'mode': 'selected', 'reason': 'area', 'specs': ['packed=' + str(PACKED)]}))\n")
+            m = commit(repo, {"README.md": "x", "scripts/ci/change_scope.py": classifier, "scripts/ci/unit_pack.py": "from pack_helper import PACKED\n",
+                              "scripts/ci/pack_helper.py": "PACKED = 7\n", "scripts/ci/unrelated.py": "raise SystemExit(9)\n",
+                              "scripts/ci/change-scope-rules.json": "{}", "scripts/ci/e2e-functional-areas.json": "{}"}, "main")
+            sh(repo, "update-ref", "refs/remotes/origin/main", m)
+            with tempfile.TemporaryDirectory() as t2:
+                tr = ppr._materialize_trusted_classifier(str(repo), t2)
+                names = sorted(p.name for p in Path(tr["dir"]).iterdir())
+                self.assertEqual(names, ["change-scope-rules.json", "change_scope.py", "e2e-functional-areas.json", "pack_helper.py", "unit_pack.py"])  # imported siblings only
+                self.assertIn("scripts/ci/unit_pack.py", tr["files"])
+                out = sp.run(["python3", "-I", tr["script"]], capture_output=True, text=True, cwd=tr["dir"])
+                self.assertEqual(out.returncode, 0, out.stderr)
+                self.assertIn("packed=7", out.stdout)
+
     def test_unreadable_trusted_main_is_unresolved_never_falls_back_to_the_checkout(self):
         with tempfile.TemporaryDirectory() as tmp:
             marker = Path(tmp, "pr-code-ran")

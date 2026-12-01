@@ -26,6 +26,20 @@ def exempt(repo, pr, head):
         for name in ('change_scope.py', 'change-scope-rules.json'):
             data = api(repo, f'contents/scripts/ci/{name}?ref=main')
             Path(tmp, name).write_bytes(base64.b64decode(data['content']))
+        # change_scope.py imports sibling scripts/ci modules (unit_pack.py since app #15471); a lone copy cannot import them.
+        listing = api(repo, 'contents/scripts/ci?ref=main')
+        siblings = {e.get('name') for e in listing if isinstance(e, dict)} if isinstance(listing, list) else set()
+        pending, seen = ['change_scope.py'], {'change_scope.py'}
+        while pending:
+            src = Path(tmp, pending.pop()).read_text(errors='replace')
+            for mod in re.findall(r'^[ \t]*(?:from|import)[ \t]+([A-Za-z_]\w*)', src, re.M):
+                name = mod + '.py'
+                if name in seen or name not in siblings:
+                    continue
+                seen.add(name)
+                data = api(repo, f'contents/scripts/ci/{name}?ref=main')
+                Path(tmp, name).write_bytes(base64.b64decode(data['content']))
+                pending.append(name)
         out = subprocess.check_output([
             'python3', '-I', str(Path(tmp, 'change_scope.py')), '--rules',
             str(Path(tmp, 'change-scope-rules.json')), '--repo', repo,

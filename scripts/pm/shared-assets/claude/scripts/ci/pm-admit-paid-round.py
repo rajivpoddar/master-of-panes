@@ -323,6 +323,22 @@ def _materialize_trusted_classifier(repo_dir: str, tmp: str) -> dict:
             raise OSError(f"trusted file unreadable at origin/main {sha_out[:12]}: {rel}")
         Path(tdir, Path(rel).name).write_bytes(shown.stdout)
         files[rel] = hashlib.sha256(shown.stdout).hexdigest()
+    # change_scope.py imports sibling scripts/ci modules (unit_pack.py since app #15471); materialize every one it imports, transitively, from the same pinned sha.
+    pending, seen = ["change_scope.py"], {"change_scope.py"}
+    while pending:
+        text = Path(tdir, pending.pop()).read_text(errors="replace")
+        for mod in re.findall(r"^[ \t]*(?:from|import)[ \t]+([A-Za-z_]\w*)", text, re.M):
+            name = mod + ".py"
+            rel = f"scripts/ci/{name}"
+            if name in seen or rel in files:
+                continue
+            shown = subprocess.run(["git", "-C", str(repo_dir), "show", f"{sha_out}:{rel}"], capture_output=True, timeout=60)
+            if shown.returncode or not shown.stdout:
+                continue  # stdlib / third-party, not a scripts/ci sibling
+            seen.add(name)
+            Path(tdir, name).write_bytes(shown.stdout)
+            files[rel] = hashlib.sha256(shown.stdout).hexdigest()
+            pending.append(name)
     return {"sha": sha_out, "dir": str(tdir), "script": str(Path(tdir, "change_scope.py")), "files": files}
 
 

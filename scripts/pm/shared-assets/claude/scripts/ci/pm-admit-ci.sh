@@ -420,13 +420,42 @@ PY
   return $rc
 }
 
+# Copy origin/main's change_scope.py, its rules and every scripts/ci sibling module it imports (e.g. unit_pack.py, since app #15471)
+# into one flat dir. A lone change_scope.py dies with ModuleNotFoundError and scope_gate then fails closed to a full paid round.
+materialize_scope_classifier() {
+  local dir="$1"
+  git -C "$MAIN_REPO" show origin/main:scripts/ci/change_scope.py > "$dir/change_scope.py" 2>/dev/null && \
+    git -C "$MAIN_REPO" show origin/main:scripts/ci/change-scope-rules.json > "$dir/change-scope-rules.json" 2>/dev/null && \
+    python3 -I - "$MAIN_REPO" "$dir" <<'PY'
+import re, subprocess, sys
+from pathlib import Path
+repo, dest = sys.argv[1], Path(sys.argv[2])
+def show(name):
+    r = subprocess.run(["git", "-C", repo, "show", f"origin/main:scripts/ci/{name}"], capture_output=True, timeout=60)
+    return r.stdout if r.returncode == 0 else None
+pending, seen = ["change_scope.py"], {"change_scope.py"}
+while pending:
+    src = (dest / pending.pop()).read_text(errors="replace")
+    for mod in re.findall(r"^[ \t]*(?:from|import)[ \t]+([A-Za-z_]\w*)", src, re.M):
+        name = mod + ".py"
+        if name in seen:
+            continue
+        data = show(name)
+        if data is None:
+            continue  # stdlib / third-party, not a scripts/ci sibling
+        seen.add(name)
+        (dest / name).write_bytes(data)
+        pending.append(name)
+PY
+}
+
 scope_gate() {
-  local head="$1" res rc=0
+  local head="$1" res rc=0 sdir
   git -C "$MAIN_REPO" fetch -q origin main >/dev/null 2>&1 || true
-  res=$(git -C "$MAIN_REPO" show origin/main:scripts/ci/change_scope.py > "${TMPDIR:-/tmp}/change_scope_$PR.py" 2>/dev/null && \
-    git -C "$MAIN_REPO" show origin/main:scripts/ci/change-scope-rules.json > "${TMPDIR:-/tmp}/change_scope_rules_$PR.json" && \
-    python3 "${TMPDIR:-/tmp}/change_scope_$PR.py" --rules "${TMPDIR:-/tmp}/change_scope_rules_$PR.json" --repo "$REPO" --pr "$PR" --expected-head "$head") || rc=$?
-  [ -e "${TMPDIR:-/tmp}/change_scope_$PR.py" ] && /Users/rajiv/.local/bin/trash "${TMPDIR:-/tmp}/change_scope_$PR.py" "${TMPDIR:-/tmp}/change_scope_rules_$PR.json" >/dev/null 2>&1 || true
+  sdir=$(mktemp -d "${TMPDIR:-/tmp}/change_scope_$PR.XXXXXX") || sdir=""
+  res=$([ -n "$sdir" ] && materialize_scope_classifier "$sdir" && \
+    python3 "$sdir/change_scope.py" --rules "$sdir/change-scope-rules.json" --repo "$REPO" --pr "$PR" --expected-head "$head") || rc=$?
+  [ -n "$sdir" ] && [ -d "$sdir" ] && /Users/rajiv/.local/bin/trash "$sdir" >/dev/null 2>&1 || true
   if [ $rc -ne 0 ]; then echo "scope gate: classifier failed (rc=$rc); failing closed to normal admission"; return 0; fi
   local exempt
   exempt=$(printf '%s' "$res" | python3 -c 'import json,sys;d=json.load(sys.stdin);print("yes" if (d["site_scoped"] or d["paid_ci_exempt"] or (not d["ci_required"] and not d["e2e_required"])) else "no", d["scope"])')
