@@ -17,6 +17,16 @@ format, but ONLY for the latest verdict of the stage, when it is trusted (author
 all-`other`, bound to the FULL 40-hex head sha (a prefix is rejected) that is the PR's live head, and has none yet.
 An older verdict, an older head, or a verdict superseded by any newer one (blocker, PASS, another REVISE) renders
 nothing; unreadable GitHub state renders nothing. PM publishes the candidate through the existing review path.
+Abandoned 12b launches (PM, 1 Dec; phantom rounds on #15486 and #15389: two reviewer lanes killed before any verdict
+left REVIEW_CAP_2 with zero reviews). A 12b reservation made by the launcher is stored as a record
+{token, created_at, pid, out_file}; a bare uuid string is a legacy row. A new-format reservation stops counting only when
+NOTHING can still produce or hold a verdict for it: no receipt carries its token, its out file (when one is recorded) is
+readable-or-absent, holds no verdict marker (a `PM 12b: <verdict>` line, a REVIEW_ROUND_RECEIPT line, or the token itself)
+and was not written in the last 15 minutes, and either its launcher pid is gone or it is older than 6 hours. A record with
+no out file (the in-process 12b path) is released only by the 6 hour age. Anything unreadable, oversized or unknown keeps
+counting. A legacy bare-uuid row has no age, pid or out file, so nothing proves its launch died: it ALWAYS keeps counting
+and is released only by hand, by exact token, after the PM has read the lane's out file. Release never drops a posted
+verdict: a receipt carrying a released token still counts as its own round, so pairing with REVIEW_ROUND_RECEIPT holds.
 """
 import json
 import os
@@ -25,9 +35,14 @@ import re
 import sqlite3
 import subprocess
 import sys
+import time
 import uuid
 
 STAGES = {"pm-admission-reviewer": "12b", "hd-proof-qa": "qa"}
+RESERVATION_STALE_S = 6 * 3600  # a 12b lane's wall clock is 3 h (PROXY_AGENT_MAX_WALL_S); 6 h with no receipt is abandoned
+OUT_ACTIVE_S = 15 * 60  # an out file written this recently may still belong to a running lane
+OUT_SCAN_MAX_BYTES = 16 * 1024 * 1024  # a larger out file is not scanned, so its reservation keeps counting
+OUT_VERDICT = re.compile(r"PM 12b(?: delta)?: (?:PASS|REVISE|BLOCK|FAIL)|REVIEW_ROUND_RECEIPT: [0-9a-f]{32}")
 SHA = r"[0-9a-fA-F]{7,40}"
 FULL_SHA = r"[0-9a-fA-F]{40}"  # a disposition binds the full head sha, never a prefix
 PM = re.compile(rf"^#{{0,6}} ?PM 12b( delta)?: (PASS|REVISE|BLOCK|FAIL) at {SHA}(?=$|[\s.,;)])")
@@ -218,13 +233,103 @@ def is_debug_brief(brief):
     return False
 
 
-def round_counts(stage, receipts, reservations):
+def reservation_token(entry):
+    """The receipt token of a reservation row: a legacy bare uuid string, or a record {token, created_at, pid, out_file}."""
+    if isinstance(entry, str):
+        return entry
+    if isinstance(entry, dict) and isinstance(entry.get("token"), str):
+        return entry["token"]
+    raise ValueError("unexpected reservation record")  # fails closed: the caller reports REVIEW_CAP_UNKNOWN
+
+
+def new_reservation(token, environ, now):
+    """The record stored for a launch. The launcher passes its pid and out file; the in-process path passes neither."""
+    entry = {"token": token, "created_at": now}
+    pid = environ.get("PROXY_REVIEW_CAP_PID", "")
+    if re.fullmatch(r"[0-9]{1,10}", pid) and int(pid) > 0:
+        entry["pid"] = int(pid)
+    out_file = environ.get("PROXY_REVIEW_CAP_OUT", "")
+    if out_file.startswith("/"):
+        entry["out_file"] = out_file
+    return entry
+
+
+def pid_alive(pid):
+    """True / False, or None when the pid is unknown or cannot be probed (that keeps the reservation)."""
+    if type(pid) is not int or pid <= 0:
+        return None
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return None
+    return True
+
+
+def out_state(path, token, now):
+    """What a lane's out file proves: `verdict` (a marker or the token is in it), `active` (written in the last
+    OUT_ACTIVE_S), `unknown` (unreadable or too large to scan) or `none` (absent, or readable with no marker)."""
+    try:
+        info = os.stat(path)
+    except FileNotFoundError:
+        return "none"
+    except OSError:
+        return "unknown"
+    if now - info.st_mtime < OUT_ACTIVE_S:
+        return "active"
+    if info.st_size > OUT_SCAN_MAX_BYTES:
+        return "unknown"
+    try:
+        text = Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return "unknown"
+    return "verdict" if token in text or OUT_VERDICT.search(text) else "none"
+
+
+def reservation_abandoned(entry, posted, now):
+    """True only when a new-format 12b reservation is proven abandoned (see the module docstring); every doubt keeps it.
+
+    `posted` is every receipt token on GitHub or in the ledger: a reservation any receipt carries is a posted review.
+    """
+    if not isinstance(entry, dict):
+        return False  # legacy bare uuid: no age, pid or out file to prove anything
+    token = reservation_token(entry)
+    created = entry.get("created_at")
+    if token in posted or type(created) not in (int, float):
+        return False
+    stale = now - created >= RESERVATION_STALE_S
+    out_file = entry.get("out_file")
+    if not isinstance(out_file, str) or not out_file:
+        return stale  # in-process 12b path: no out file to read, only the age decides
+    if out_state(out_file, token, now) != "none":
+        return False
+    return stale or pid_alive(entry.get("pid")) is False
+
+
+def split_reservations(stage, receipts, reservations, now=None):
+    """(counted tokens, released tokens) of the stored reservations. Only 12b releases abandoned launches."""
+    now = time.time() if now is None else now
+    waived = {token for key, token in receipts.items() if key.startswith(WAIVED) and token}
+    posted = {token for token in receipts.values() if token}
+    counted, released = set(), set()
+    for entry in reservations:
+        token = reservation_token(entry)
+        if token in waived:
+            continue
+        (released if stage == "12b" and reservation_abandoned(entry, posted, now) else counted).add(token)
+    return counted, released
+
+
+def round_counts(stage, receipts, reservations, now=None):
     """Shared by launch admission and the read-only hourly report."""
     # A matching receipt and reservation are one review, including reposts of
     # that receipt. An untagged receipt cannot silently free a reserved slot.
-    # An all-`other` verdict is a PASS: it takes no round and frees its reservation.
-    waived = {token for key, token in receipts.items() if key.startswith(WAIVED) and token}
-    reserved = set(reservations) - waived
+    # An all-`other` verdict is a PASS: it takes no round and frees its reservation. A 12b launch proven abandoned
+    # (reservation_abandoned) is freed too; its token is on no receipt, so no posted verdict can be lost by that.
+    reserved = split_reservations(stage, receipts, reservations, now)[0]
     tokens = [token for key, token in receipts.items() if key != S153_ROUND_TWO and not key.startswith(WAIVED)]
     if stage == "qa":
         # Only posted, distinct verdicts occupy a QA round.
@@ -236,7 +341,8 @@ def round_counts(stage, receipts, reservations):
     return occupied, len(tokens), len(reserved)
 
 
-def check(conn, stage, pr, reserve, debug=False):
+def check(conn, stage, pr, reserve, debug=False, environ=None):
+    now = time.time()
     key = (pr, stage)
     label = f"stage={stage} pr={pr}"
     saved = conn.execute("SELECT receipts, reservations FROM rounds WHERE pr=? AND stage=?", key).fetchone() if conn else None
@@ -248,8 +354,11 @@ def check(conn, stage, pr, reserve, debug=False):
     except (OSError, subprocess.SubprocessError, ValueError):
         return 76, f"REVIEW_CAP_UNKNOWN {label} reason=github_history_unavailable", ""
     receipts = merge_receipts(receipts, current)
-    occupied, receipt_count, reservation_count = round_counts(stage, receipts, reservations)
+    occupied, receipt_count, reservation_count = round_counts(stage, receipts, reservations, now)
     summary = f"{label} revise_rounds={occupied} receipts={receipt_count} reservations={reservation_count}"
+    released = len(split_reservations(stage, receipts, reservations, now)[1])
+    if released:
+        summary += f" released={released}"  # abandoned 12b launches that no longer count; their rows stay in the ledger
     token = ""
     if occupied >= 2 and stage == "qa" and debug:
         # MODE: DEBUG never posts a verdict, so it takes no reservation and gets no receipt token.
@@ -261,7 +370,7 @@ def check(conn, stage, pr, reserve, debug=False):
         note = f"REVIEW_CAP_OK {summary} round={occupied + 1}"
         if reserve:
             token = uuid.uuid4().hex
-            reservations.append(token)
+            reservations.append(new_reservation(token, os.environ if environ is None else environ, now))
     if reserve:
         conn.execute("INSERT OR REPLACE INTO rounds VALUES (?, ?, ?, ?)",
                      (*key, json.dumps(receipts), json.dumps(reservations)))

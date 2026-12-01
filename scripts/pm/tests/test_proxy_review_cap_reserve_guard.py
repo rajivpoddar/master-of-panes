@@ -68,17 +68,30 @@ class ReserveGuardTests(unittest.TestCase):
             self.assertIn("MANUAL_RESERVE_FOR_PROXY_LAUNCH", result.stderr)
         self.assertEqual(self.reservations(), [])
 
+    def tokens(self):
+        # A reservation is a record {token, created_at, pid, out_file} since the phantom-12b repair; legacy rows are bare strings.
+        return [row if isinstance(row, str) else row["token"] for row in self.reservations()]
+
     def test_proxy_agent_path_reserves(self):
         result = self.run_helper("reserve", **{CALLER_ENV: "proxy-agent"})
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("REVIEW_CAP_OK stage=12b pr=321 revise_rounds=0", result.stderr)
-        self.assertEqual(self.reservations(), [result.stdout.strip()])
+        self.assertEqual(self.tokens(), [result.stdout.strip()])
+
+    def test_proxy_agent_path_records_the_launcher_pid_and_out_file(self):
+        out_file = str(pathlib.Path(self.tmp.name) / "lane.md")
+        result = self.run_helper("reserve", **{CALLER_ENV: "proxy-agent", "PROXY_REVIEW_CAP_PID": "4242",
+                                               "PROXY_REVIEW_CAP_OUT": out_file})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        (record,) = self.reservations()
+        self.assertEqual((record["token"], record["pid"], record["out_file"]), (result.stdout.strip(), 4242, out_file))
+        self.assertIsInstance(record["created_at"], float)
 
     def test_inprocess_path_reserves(self):
         result = self.run_helper("reserve", **{INPROCESS_ENV: "1"})
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertRegex(result.stdout.strip(), r"^[0-9a-f]{32}$")
-        self.assertEqual(self.reservations(), [result.stdout.strip()])
+        self.assertEqual(self.tokens(), [result.stdout.strip()])
 
     def test_check_is_read_only_and_unchanged(self):
         result = self.run_helper("check")
@@ -97,8 +110,11 @@ class ReserveGuardTests(unittest.TestCase):
 
     def test_launcher_marks_its_own_helper_call(self):
         launcher = LAUNCHER.read_text(encoding="utf-8")
+        # The launcher also hands over its own pid and out file, so a launch that died before any verdict can be told
+        # from a running or finished one (phantom 12b rounds, #15486/#15389).
         self.assertRegex(launcher, re.compile(
-            r'PROXY_REVIEW_CAP_CALLER=proxy-agent python3 -I "\$REVIEW_CAP_HELPER" "\$1" "\$TYPE" "\$ROLE_BRIEF"'))
+            r'PROXY_REVIEW_CAP_CALLER=proxy-agent PROXY_REVIEW_CAP_PID="\$\$" PROXY_REVIEW_CAP_OUT="\$\{OUT:-\}" '
+            r'python3 -I "\$REVIEW_CAP_HELPER" "\$1" "\$TYPE" "\$ROLE_BRIEF"'))
 
 
 if __name__ == "__main__":

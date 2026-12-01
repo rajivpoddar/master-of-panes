@@ -47,6 +47,11 @@ if sys.argv[1] == 'new-session':
         assert b'REVIEW_ROUND_RECEIPT' not in run.read_bytes()
     else:
         assert re.search(rb'REVIEW_ROUND_RECEIPT: [0-9a-f]{32}', run.read_bytes())
+    # A started lane writes its out file (the stream renderer's output). That fresh file is what keeps a 12b reservation
+    # counting after the launcher exits; a launch that dies before writing it is an abandoned reservation.
+    out = re.search(rb'proxy-agent-stream\.py (\S+\.md) ', run.read_bytes())
+    if out:
+        pathlib.Path(out.group(1).decode()).write_text('lane output\n')
     with open(os.environ['STARTS'], 'a') as stream:
         print('START', file=stream)
     run.with_name('rc').write_text('0\n')
@@ -254,3 +259,31 @@ for type in hd-builder codex-code-reviewer; do
 done
 unset FIXTURE_NO_RECEIPT
 [[ $(wc -l < "$STARTS") -eq 16 ]]
+
+# Phantom 12b reservations (PM, 1 Dec; #15486 and #15389 hit REVIEW_CAP_2 with zero reviews after two lanes were killed).
+# A reservation counts while its lane is alive or has output; once the launcher is gone and the lane's out file is quiet with
+# no verdict, the launch is abandoned and takes no round. The stub tmux writes each started lane's out file (fresh = live).
+age_lanes() {  # age_lanes <pr> <seconds>: backdate every reserved lane's out file, as a lane that stopped writing
+  python3 -I - "$HOME/.claude/state/proxy-review-cap.sqlite3" "$1" "$2" <<'PY'
+import json, os, sqlite3, sys, time
+db, pr, seconds = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+row = sqlite3.connect(db).execute("SELECT reservations FROM rounds WHERE pr=? AND stage='12b'", (pr,)).fetchone()
+stamp = time.time() - seconds
+for entry in json.loads(row[0]):
+    os.utime(entry["out_file"], (stamp, stamp))
+PY
+}
+printf 'PR: 350\n' > "$work/brief"
+printf '%s\n' '[[]]' > "$FIXTURE"
+run lane-1 "$pm" 0 'REVIEW_CAP_OK stage=12b pr=350 revise_rounds=0 receipts=0 reservations=0 round=1'
+run lane-2 "$pm" 0 'REVIEW_CAP_OK stage=12b pr=350 revise_rounds=1 receipts=0 reservations=1 round=2'
+# Both lanes just wrote their out files: each reservation counts although its launcher has exited, so a duplicate is refused.
+run lane-live "$pm" 76 'REVIEW_CAP_2 stage=12b pr=350 revise_rounds=2 receipts=0 reservations=2'
+# Both lanes stop writing with no verdict (killed, capacity stop): neither was a review, and the cap is open again.
+age_lanes 350 3600
+run lane-abandoned "$pm" 0 'REVIEW_CAP_OK stage=12b pr=350 revise_rounds=0 receipts=0 reservations=0 released=2 round=1'
+# Released rows stay in the ledger but add nothing; two POSTED verdicts still cap the PR.
+age_lanes 350 3600
+printf '%s\n' '[[{"id":1,"body":"PM 12b: REVISE at abcdef1"},{"id":2,"body":"PM 12b: REVISE at abcdef2"}]]' > "$FIXTURE"
+run lane-two-receipts "$pm" 76 'REVIEW_CAP_2 stage=12b pr=350 revise_rounds=2 receipts=2 reservations=0 released=3'
+[[ $(wc -l < "$STARTS") -eq 19 ]]

@@ -3085,7 +3085,9 @@ proxy_agent_review_cap() {
     pm-admission-reviewer|hd-proof-qa)
       local rc=0
       if [[ -r "$REVIEW_CAP_HELPER" ]]; then
-        PROXY_REVIEW_CAP_CALLER=proxy-agent python3 -I "$REVIEW_CAP_HELPER" "$1" "$TYPE" "$ROLE_BRIEF" || rc=$?
+        # The launcher's own pid ($$ outlives the lane: it waits on the tmux channel) and out file let the helper tell a
+        # launch that died before any verdict from a running or finished one (phantom 12b rounds, #15486/#15389).
+        PROXY_REVIEW_CAP_CALLER=proxy-agent PROXY_REVIEW_CAP_PID="$$" PROXY_REVIEW_CAP_OUT="${OUT:-}" python3 -I "$REVIEW_CAP_HELPER" "$1" "$TYPE" "$ROLE_BRIEF" || rc=$?
         [[ "$rc" != 76 ]] || return 76
         [[ "$rc" != 0 ]] || return 0
       fi
