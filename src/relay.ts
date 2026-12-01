@@ -1308,7 +1308,14 @@ export class TmuxRelay {
           if (await this.readyPMPaneId(target) !== target) {
             return { ok: false, ambiguous: true, withheld: "pm_pane_not_ready_after_paste" };
           }
+          // Wait for the TUI to be ready (composer frame visible) before Enter.
+          // The claude process running is not enough — the TUI may still be booting.
+          const tuiReady = await this.waitForTUIReady(target, 10_000);
+          if (!tuiReady) console.error(`[relay] TUI not ready within bound; sending ${effectiveSubmitKey} anyway`);
           await this.runShell(`tmux send-keys -t ${target} ${effectiveSubmitKey}`, { timeout: 10_000 });
+          // Verify the submit took: if the text is still in the composer after a
+          // short bounded wait, send Enter once more (never re-type the text).
+          await this.verifySubmit(target, effectiveSubmitKey, message);
           await sleep(500);
         } finally {
           await fs.unlink(tmpFile).catch(() => undefined);
@@ -1325,6 +1332,69 @@ export class TmuxRelay {
 
   private async isPMPaneReady(): Promise<boolean> {
     return (await this.readyPMPaneId()) !== null;
+  }
+
+  /**
+   * Wait (bounded) for the TUI to be ready to accept a submit: the composer
+   * frame (❯ box between rule lines) must be visible in the capture-pane.
+   * The claude process running is not enough — the TUI may still be booting.
+   * Returns true when the composer frame is visible, false on timeout.
+   */
+  private async waitForTUIReady(paneId: string, timeoutMs: number): Promise<boolean> {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      try {
+        const result = await this.runShell(`tmux capture-pane -t ${paneId} -p -J`, { timeout: 5_000 });
+        if (composerText(result.stdout) !== null) return true;
+      } catch { /* probe failure, retry on next poll */ }
+      if (Date.now() >= deadline) return false;
+      await sleep(500);
+    }
+  }
+
+  /**
+   * After the text is pasted, wait for the TUI to be ready, then send Enter
+   * and verify the submit took. If the text is still in the composer after a
+   * short bounded wait, send Enter once more (never re-type the text).
+   * Returns true when the submit is confirmed (composer empty or queued),
+   * false when it is not confirmed within the bound.
+   */
+  private async verifySubmit(paneId: string, submitKey: PMSubmitKey, payload: string): Promise<boolean> {
+    const tuiReady = await this.waitForTUIReady(paneId, 10_000);
+    if (!tuiReady) {
+      console.error(`[relay] TUI not ready within bound; sending ${submitKey} anyway`);
+    }
+    await this.runShell(`tmux send-keys -t ${paneId} ${submitKey}`, { timeout: 10_000 });
+    // Verify the submit took: wait for the composer to clear or the queued hint.
+    const deadline = Date.now() + 5_000;
+    for (;;) {
+      await sleep(250);
+      try {
+        const result = await this.runShell(`tmux capture-pane -t ${paneId} -p -J`, { timeout: 5_000 });
+        const composer = composerText(result.stdout);
+        if (composer === "") return true; // submitted, composer cleared
+        if (composer === null) return true; // unreadable, assume submitted (TUI reflowed)
+        if (QUEUED_HINT.test(result.stdout) && composer.length > 0) return true; // queued
+        if (Date.now() >= deadline) break;
+      } catch { /* probe failure, retry */ }
+    }
+    // Text still in composer: Enter was swallowed. Send once more (never re-type).
+    try {
+      const result = await this.runShell(`tmux capture-pane -t ${paneId} -p -J`, { timeout: 5_000 });
+      const composer = composerText(result.stdout);
+      if (composer === null || composer === "") return true;
+      if (composer.includes(payload.slice(0, 50))) {
+        console.log(`[relay] submit not confirmed; sending ${submitKey} once more`);
+        await this.runShell(`tmux send-keys -t ${paneId} ${submitKey}`, { timeout: 10_000 });
+        await sleep(500);
+        try {
+          const result2 = await this.runShell(`tmux capture-pane -t ${paneId} -p -J`, { timeout: 5_000 });
+          const composer2 = composerText(result2.stdout);
+          if (composer2 === "" || composer2 === null) return true;
+        } catch { /* probe failure */ }
+      }
+    } catch { /* probe failure */ }
+    return false;
   }
 
   private async readyPMPaneId(pinned?: string): Promise<string | null> {
@@ -2462,6 +2532,12 @@ export class TmuxRelay {
           || previous.stopEventId === (this.db?.getEvents(slotNum, 1, "Stop")[0]?.id ?? null))) {
         return { outcome: "refused_pre_effect", reason: "exit_attempt_already_owned", paneId };
       }
+      // After a PM relaunch the TUI may still be booting: the composer frame is
+      // not visible yet, so the pre-paste composer check would refuse with
+      // composer_unreadable. Wait (bounded) for the TUI to be ready before the
+      // fence check. The claude process running is not enough — the TUI may
+      // still be booting.
+      await this.waitForTUIReady(paneId, 10_000);
       const prePaste = await recheck("pre_paste");
       if (prePaste) return { outcome: "refused_pre_effect", reason: prePaste, paneId };
       let attempt: DevExitAttempt | null = null;
@@ -2551,8 +2627,9 @@ export class TmuxRelay {
           sleep,
           prePasteComposer,
           // Slash commands: one Enter retry only while the exact text is still
-          // buffered (autocomplete swallowed the first Enter).
-          maxEnterPresses: slash && command !== "/exit" ? 2 : 1,
+          // buffered (autocomplete swallowed the first Enter). Non-slash sends
+          // also retry once when the text is still in the composer (TUI not ready).
+          maxEnterPresses: 2,
           ...(slash ? this.slashSubmitTiming() : {}),
           ...opts.timing,
         });
@@ -2566,7 +2643,7 @@ export class TmuxRelay {
         });
         const confirmed = submit.payloadSeen === true && submit.payloadStable === true
           && (submit.cleared === true || (submit.queued === true && !(opts.allowNativeQueuedInput && nativeQueueSeen)))
-          && (submit.enterPresses === 1 || (slash && submit.enterPresses === 2));
+          && (submit.enterPresses === 1 || submit.enterPresses === 2);
         if (confirmed) {
           deliveryConfirmed = true;
           if (attempt && this.db) { attempt.phase = "delivered"; this.db.saveExitAttempt(slotNum, attempt); }

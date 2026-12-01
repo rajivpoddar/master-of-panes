@@ -691,6 +691,20 @@ export async function submitWithComposerCheck(payload: string, deps: SubmitCheck
 
   await deps.sleep(dwellMs);
 
+  // After a PM relaunch the TUI may still be booting: the composer frame is not
+  // visible yet, so composerText returns null and the loop would break immediately
+  // with enterPresses: 0 — the text sits in the input box. Wait (bounded) for the
+  // composer frame to become visible before proceeding.
+  let composerVisibleWaited = 0;
+  const composerVisibleGraceMs = deps.payloadStableGraceMs ?? payloadGraceMs + payloadStableMs;
+  for (;;) {
+    const probe = composerText(await deps.capture());
+    if (probe !== null) break;
+    await deps.sleep(pollMs);
+    composerVisibleWaited += pollMs;
+    if (composerVisibleWaited >= composerVisibleGraceMs) break;
+  }
+
   let payloadSeen: boolean | null = null;
   let payloadDiscovered = false;
   let payloadWaited = 0;
