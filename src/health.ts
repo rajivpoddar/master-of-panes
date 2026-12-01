@@ -1450,6 +1450,18 @@ export class ProcessHealthChecker {
   private async checkExitPending(): Promise<void> {
     await this.relay.observeExitAttempts();
     const status = this.db.getExitStatus();
+    const attempt = status.attempts[0];
+    const verifiedPmOnly = status.pending && status.pm_only && !status.with_devs && !!status.episode
+      && attempt?.phase === "verified" && attempt.episode === status.episode;
+    // Verified replacement, and this tick is not inside the restart/resume that still
+    // owes a "waiting" continuation (that send's fence needs the episode pending).
+    // Anything else — delivered held by a stale confirmation, or attempted with no
+    // receipt — ends here so custody cannot outlive the new PM process.
+    if (verifiedPmOnly && !this.pmRestartInFlight && !this.pmResumeInFlight
+        && status.continuation_delivery !== "waiting") {
+      this.db.finalizeVerifiedPmOnlyExit(status.episode!, "replacement process verified; exit custody ends");
+      return;
+    }
     // A PM-only episode whose continuation was delivered while its /exit dialog confirmation was still open ends here.
     if (status.pending && status.pm_only && !status.with_devs && status.continuation_delivery === "delivered") {
       this.completePMOnlyEpisode(status.episode, "health_observer");

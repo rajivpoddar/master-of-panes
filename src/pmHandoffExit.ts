@@ -212,11 +212,20 @@ export function pmExitHandoffReadiness(db: Db, options: {
   return via ? { kind: "ready", via, requestedAt: live.requestedAt } : { kind: "waiting", saved: false };
 }
 
-/** An exit attempt for the current episode was taken and may have been written. */
+/**
+ * An exit attempt for the current episode was taken and may have been written.
+ * A verified PM-only replacement has already taken over: keeping custody then
+ * made every later Stop select exit_custody and defer a pending clear (episode
+ * cfbba4ba, memory-threshold exit, verified 1 Dec 2026, stuck ~13h). with_devs
+ * stays in custody until the dev slots of that episode settle.
+ */
 export function pmExitInCustody(db: Pick<MoPDatabase, "getConfig" | "getExitStatus">): boolean {
   const status = db.getExitStatus();
   const consumed = db.getConfig(PM_EXIT_CONSUMED_EPISODE_KEY) || "";
-  return !!consumed && status.pending && status.pm_only && status.episode === consumed;
+  if (!consumed || !status.pending || !status.pm_only || status.episode !== consumed) return false;
+  const attempt = status.attempts?.[0];
+  if (!status.with_devs && attempt?.phase === "verified" && attempt.episode === status.episode) return false;
+  return true;
 }
 
 const PM_EXIT_NO_ATTEMPT_MS = 5 * 60_000;

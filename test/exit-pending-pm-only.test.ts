@@ -3,6 +3,7 @@ import test from "node:test";
 import { MoPDatabase } from "../src/db.js";
 import { HookProcessor } from "../src/hooks.js";
 import { PM_RESTART_CONTINUATION_PROMPT, ProcessHealthChecker } from "../src/health.js";
+import { PM_EXIT_CONSUMED_EPISODE_KEY, selectPmStopMaintenance } from "../src/pmHandoffExit.js";
 import { DEFAULT_CONFIG } from "../src/types.js";
 
 const database = () => new MoPDatabase({ ...DEFAULT_CONFIG, dbPath: ":memory:" });
@@ -28,6 +29,38 @@ function deliver(health: any, db: MoPDatabase, boot: number) {
   health.PM_PROMPT_TIMEOUT_MS = 0;
   return health.deliverPMRestartContinuation("%40", boot, "exit", db.getExitStatus().episode);
 }
+
+test("health tick finalizes a verified PM-only exit whose continuation is no longer waiting", async () => {
+  const db = database();
+  try {
+    db.setExitPending(true, false, true, "resume");
+    const episode = db.getExitStatus().episode!;
+    db.setConfig(PM_EXIT_CONSUMED_EPISODE_KEY, episode);
+    db.setConfig("exit_pending_continuation_delivery", "attempted");
+    db.setConfig("pm_exit_handoff_episode", episode);
+    db.setConfig("pm_exit_handoff_requested_at", "2026-12-01T05:18:00.000Z");
+    markPmCycled(db);
+    db.setPendingClear(0);
+    const health = new ProcessHealthChecker(db, { observeExitAttempts: async () => {} } as any);
+    await (health as any).checkExitPending();
+    assert.equal(db.getExitPending(), false);
+    assert.equal(db.getConfig(PM_EXIT_CONSUMED_EPISODE_KEY), "");
+    assert.equal(db.getConfig("pm_exit_handoff_episode"), "");
+    assert.equal(db.getConfig("pm_exit_handoff_requested_at"), "");
+    assert.equal(selectPmStopMaintenance(db, { ops: null }), "clear");
+    const waiting = database();
+    try {
+      waiting.setExitPending(true, false, true, "resume");
+      waiting.setConfig(PM_EXIT_CONSUMED_EPISODE_KEY, waiting.getExitStatus().episode!);
+      markPmCycled(waiting);
+      waiting.setPendingClear(0);
+      const held = new ProcessHealthChecker(waiting, { observeExitAttempts: async () => {} } as any);
+      await (held as any).checkExitPending();
+      assert.equal(waiting.getExitPending(), true, "a waiting continuation is still owed");
+      assert.equal(selectPmStopMaintenance(waiting, { ops: null }), "clear");
+    } finally { waiting.close(); }
+  } finally { db.close(); }
+});
 
 test("PM-only arming persists the prompt without resetting any dev flag; health scan sends nothing", async () => {
   const db = database();

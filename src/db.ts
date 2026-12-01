@@ -2934,6 +2934,33 @@ export class MoPDatabase {
     })();
   }
 
+  /**
+   * End a PM-only exit once its replacement process is verified. observeExitAttempts
+   * records phase "verified" without clearing pending, so exit_status.pending and
+   * pm_exit_handoff_consumed_episode stayed set and selectPmStopMaintenance returned
+   * exit_custody at every later Stop (episode cfbba4ba). setExitPending(false) clears
+   * pending, the consumed-episode key and the handoff keys together. The continuation
+   * marker is restored, not upgraded to "delivered". with_devs episodes are left open.
+   * Returns false unless this exact episode is still pending and slot 0 is verified.
+   */
+  finalizeVerifiedPmOnlyExit(episode: string, reason: string): boolean {
+    return this.db.transaction((): boolean => {
+      const status = this.getExitStatus();
+      const attempt = this.getExitAttempt(0);
+      if (!episode || !status.pending || !status.pm_only || status.with_devs || status.episode !== episode) return false;
+      if (!attempt || attempt.phase !== "verified" || attempt.episode !== episode) return false;
+      const previousDelivery = status.continuation_delivery;
+      const previousPrompt = status.continuation_prompt;
+      this.setExitPending(false);
+      if (previousPrompt) this.setConfig("exit_pending_continuation_prompt", previousPrompt);
+      if (previousDelivery) this.setConfig("exit_pending_continuation_delivery", previousDelivery);
+      this.logEvent(0, "pm_exit_verified_finalized", null, null, {
+        episode, reason, continuation_delivery: previousDelivery,
+      });
+      return true;
+    })();
+  }
+
   getExitAttempt(slot: number): import("./devExitAttempt.js").DevExitAttempt | null {
     try {
       const attempt = JSON.parse(this.getConfig(`exit_attempt_${slot}`) || "null");
