@@ -17,6 +17,42 @@ def install_file(target, contents):
             raise SystemExit(f"Refusing to overwrite {target}")
 
 
+RECALL_BEGIN = "<!-- mop-cto-recall:begin -->"
+
+
+def install_recall(workspace, source, target):
+    """Expose the recall skill to agy and add its --no-index usage to AGENTS.md.
+
+    The skill is a symlink to the live ~/.claude/skills/recall, so updates to
+    recall.py reach agy without a reinstall. AGENTS.md is the role file authored
+    at cutover: it is never created or rewritten here, only given one marked
+    block, once.
+    """
+    skills = workspace / ".agents" / "skills"
+    skills.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if skills.is_symlink():
+        raise SystemExit(f"Expected a local skills directory: {skills}")
+    recall_src = (Path.home() / ".claude" / "skills" / "recall").resolve(strict=True)
+    if not (recall_src / "SKILL.md").is_file():
+        raise SystemExit(f"Missing recall skill: {recall_src}")
+    link = skills / "recall"
+    if link.is_symlink():
+        if link.resolve() != recall_src:
+            raise SystemExit(f"Refusing to retarget {link}")
+    elif link.exists():
+        raise SystemExit(f"Refusing to replace {link}")
+    else:
+        link.symlink_to(recall_src, target_is_directory=True)
+    section = (source / "cto-agy-recall-section.md").read_text()
+    install_file(target / "recall-section.md", section)
+    agents = workspace / "AGENTS.md"
+    if not agents.is_file() or agents.is_symlink():
+        print(f"{agents} not present yet; add {target / 'recall-section.md'} to it, or rerun this installer afterwards")
+    elif RECALL_BEGIN not in agents.read_text():
+        with agents.open("a") as stream:
+            stream.write("\n" + section)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("workspace", type=Path)
@@ -46,6 +82,7 @@ def main():
     hooks = {"mop-cto-lifecycle": {event: [{"command": command}]
                                   for event in ("PreInvocation", "PostInvocation", "Stop")}}
     install_file(hooks_dir / "hooks.json", json.dumps(hooks, indent=2) + "\n")
+    install_recall(path, source, target)
     print(f"Prepared agy launcher and hooks in {target}; nothing started")
 
 
