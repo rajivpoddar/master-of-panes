@@ -38,7 +38,7 @@ test("verifyCtoPane: accepts pinned 0:0.1 regardless of the shared window name",
   assert.equal(ok.snapshot.paneId, cfg.paneId);
 });
 
-test("verifyCtoPane: refuses pane 0 even when the PM ID is mispinned and cwd matches AGY_HOME", async () => {
+test("verifyCtoPane: refuses pane 0 even when the PM ID is mispinned and cwd matches the app", async () => {
   const pm = run(ctoLine({ paneId: pmPaneId, paneIndex: "0" }));
   const r = await verifyCtoPane({ ...cfg, paneId: pmPaneId }, pm);
   assert.ok(!r.ok);
@@ -83,6 +83,24 @@ test("CTO pseudo-slot is rejected by the PM/dev identity verifier", async () => 
 test("verifyCtoPane: recognizes session ID and admits a pinned dead pane to health", async () => {
   const r = await verifyCtoPane({ ...cfg, session: "$2" }, run(ctoLine({ dead: "1" })), undefined, true);
   assert.ok(r.ok && r.snapshot.dead);
+});
+
+test("verifyPaneIdentity(0): fallback excludes pinned CTO ID at another index as well as pane 1", async () => {
+  const previous = process.env.CTO_TMUX_PANE;
+  process.env.CTO_TMUX_PANE = cfg.paneId;
+  try {
+    const pm = await verifyPaneIdentity(0, async (command) => {
+      if (command.startsWith("tmux display-message")) return { stdout: "", stderr: "" };
+      if (command.startsWith("tmux list-panes")) return { stdout: `0|${pmPaneId}|${pmHome}\n1|%99|${pmHome}\n2|${cfg.paneId}|${pmHome}\n`, stderr: "" };
+      if (command.startsWith("git -C")) return { stdout: `${pmHome}\n`, stderr: "" };
+      assert.fail(`unexpected probe: ${command}`);
+    });
+    assert.ok(pm.ok, JSON.stringify(pm));
+    assert.equal(pm.snapshot.paneId, pmPaneId);
+  } finally {
+    if (previous === undefined) delete process.env.CTO_TMUX_PANE;
+    else process.env.CTO_TMUX_PANE = previous;
+  }
 });
 
 test("verifyPaneIdentity(0): direct lookup and shared-window fallback resolve only the PM checkout", async () => {
