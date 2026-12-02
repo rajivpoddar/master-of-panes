@@ -1,0 +1,8 @@
+ ┃ Introducing Gemini 4 Neon
+ ┃ Our best balance of intelligence, cost, and latency. Get building today with Neon.
+ ┃ esc to dismiss
+────────────────────────────────────────
+> hello cto
+────────────────────────────────────────
+   auto · Gemini 4 Neon · high
+

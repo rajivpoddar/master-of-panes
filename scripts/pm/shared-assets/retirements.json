@@ -6,6 +6,21 @@
   "deletion_authority": "scripts/install-release.py shared-retire --candidate <release> --installed-root <root> --rollback-bundle <dir>",
   "items": [
     {
+      "absolute_current_path": "/Users/rajiv/.claude/dev-slot-rules/22-slot-pushya.md",
+      "disposition": "DELETE",
+      "preimage_sha256": "92b9107001f833e34209d9170ec076ee214c366464409083ad81111eda731cf1",
+      "preimage_mode": 420,
+      "installed_root": "/Users/rajiv/.claude/dev-slot-rules",
+      "registration": "NOT_REGISTERED_IN_SETTINGS",
+      "retirement_reason": "Slot 6 is no longer the Pushya persona. The CTO agy cutover retires that rule file and the manifest entry now points at 22-slot-6-retired.md.",
+      "replacement": "claude/dev-slot-rules/22-slot-6-retired.md installed at ~/.claude/dev-slot-rules/22-slot-6-retired.md",
+      "relocated_to": "/Users/rajiv/.claude/dev-slot-rules/22-slot-6-retired.md",
+      "deletion_proof": {
+        "check": "launch-dev-slot-claude.sh slot 6 names 22-slot-6-retired.md and the old pushya rule path is absent after shared-retire",
+        "status": "SATISFIED"
+      }
+    },
+    {
       "absolute_current_path": "/Users/rajiv/.claude/hooks/block-unrouted-status-todo.sh",
       "disposition": "DELETE",
       "preimage_sha256": "249486794c40534d076c8e4aa9f675938b0324812750d5903f5f10f9d3cb7ff6",

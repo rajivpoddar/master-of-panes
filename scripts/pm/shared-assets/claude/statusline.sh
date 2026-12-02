@@ -44,7 +44,7 @@ case "$PROJECT_ROOT" in
   /Users/rajiv/Downloads/projects/heydonna-app-3003) SLOT_NAME=Ashwini ;;
   /Users/rajiv/Downloads/projects/heydonna-app-3004) SLOT_NAME=Chitra ;;
   /Users/rajiv/Downloads/projects/heydonna-app-3005) SLOT_NAME=Revati ;;
-  /Users/rajiv/Downloads/projects/heydonna-app-3006) SLOT_NAME=Pushya ;;
+  /Users/rajiv/Downloads/projects/heydonna-app-3006) SLOT_NAME=Slot6 ;;
   /Users/rajiv/Downloads/projects/heydonna-app-3007) SLOT_NAME=Swati ;;
   /Users/rajiv/Downloads/projects/heydonna-app-3008) SLOT_NAME=Anuradha ;;
   *) SLOT_NAME=${SLOT_NAME:-$(grep '^SLOT_NAME=' "${PROJECT_ROOT}/.env.local" 2>/dev/null | cut -d= -f2- | tr -d '"' || echo "")} ;;

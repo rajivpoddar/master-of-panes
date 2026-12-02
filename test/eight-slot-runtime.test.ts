@@ -91,7 +91,7 @@ test("all eight versioned launch wrappers pin the GPT-6 Luna profile and preserv
       new RegExp(`exec /Users/rajiv/\\.claude/scripts/launch-dev-slot-claude\\.sh ${slot} "\\$@"`),
     );
   }
-  for (const name of ["pushya", "revati", "swati", "anuradha"]) {
+  for (const name of ["6-retired", "revati", "swati", "anuradha"]) {
     const entry = manifest.entries.find((item) => item.source_path === `claude/dev-slot-rules/22-slot-${name}.md`);
     assert.ok(entry);
     assert.equal(entry?.canonical_target, `/Users/rajiv/.claude/dev-slot-rules/22-slot-${name}.md`);
@@ -103,7 +103,7 @@ test("all eight versioned launch wrappers pin the GPT-6 Luna profile and preserv
     "utf8",
   );
   assert.match(launcher, /5\) SLOT_NAME="Revati"/);
-  assert.match(launcher, /6\) SLOT_NAME="Pushya"/);
+  assert.match(launcher, /6\) SLOT_NAME="Slot6"/);
   assert.match(launcher, /7\) SLOT_NAME="Swati"/);
   assert.match(launcher, /8\) SLOT_NAME="Anuradha"/);
   assert.match(launcher, /22-slot-swati\.md/);
@@ -112,7 +112,7 @@ test("all eight versioned launch wrappers pin the GPT-6 Luna profile and preserv
   assert.match(launcher, /SPARK_MODEL="\$\{GPT61SOL_SPARK_MODEL:-gpt-6\.1-sol\}"/);
   assert.match(launcher, /SPARK_KEY_ENV_FILE="\$\{GPT6LUNA_SPARK_KEY_ENV_FILE:-\/Users\/rajiv\/\.config\/cliproxyapi\/client\.env\}"/);
   assert.match(launcher, /CLAUDE_CODE_SUBAGENT_MODEL="\$\{SPARK_MODEL%\\\[1m\\\]\}"/);
-  assert.match(launcher, /SPARK_PROFILE="\$\{DEV_SLOT_SPARK_PROFILE:-ornith\}"/);
+  assert.match(launcher, /SPARK_PROFILE="\$\{DEV_SLOT_SPARK_PROFILE:-gpt6luna\}"/);
   assert.match(launcher, /CLAUDE_CODE_MAX_CONTEXT_TOKENS="\$\{DEV_SLOT_SPARK_MAX_CONTEXT_TOKENS:-\$\{SPARK_MAX_CONTEXT_TOKENS:-240000\}\}"/);
   assert.match(launcher, /CLAUDE_CODE_MAX_OUTPUT_TOKENS="\$\{DEV_SLOT_SPARK_MAX_OUTPUT_TOKENS:-\$\{SPARK_MAX_OUTPUT_TOKENS:-32000\}\}"/);
   assert.match(launcher, /MAX_THINKING_TOKENS="\$\{SPARK_MAX_THINKING_TOKENS:-\$\{DEV_SLOT_SPARK_MAX_THINKING_TOKENS:-2048\}\}"/);
@@ -121,7 +121,7 @@ test("all eight versioned launch wrappers pin the GPT-6 Luna profile and preserv
   assert.match(launcher, /\.config\/ornith15\/api-key/);
   assert.match(launcher, /20-buddhi-dev\.md/);
   assert.match(launcher, /22-slot-revati\.md/);
-  assert.match(launcher, /22-slot-pushya\.md/);
+  assert.match(launcher, /22-slot-6-retired\.md/);
   const firstPreflight = launcher.indexOf("preflight_rule_link \"$DEV_SLOT_RULES/20-buddhi-dev.md\"");
   const lastPreflight = launcher.indexOf("preflight_rule_link \"$PROJECT_RULES/21-lessons.md\"");
   const firstMutation = launcher.indexOf("repair_rule_link \"$DEV_SLOT_RULES/20-buddhi-dev.md\"");
@@ -146,7 +146,7 @@ test("eight-slot DB initialization adds S5-S8 without rewriting existing state",
     assert.equal(db.getSlot(5)?.occupied, false);
     assert.equal(db.getSlot(6)?.occupied, false);
     assert.equal(db.getSlot(5)?.name, "Revati");
-    assert.equal(db.getSlot(6)?.name, "Pushya");
+    assert.equal(db.getSlot(6)?.name, "Slot6");
     assert.equal(db.getSlot(7)?.occupied, false);
     assert.equal(db.getSlot(8)?.occupied, false);
     assert.equal(db.getSlot(7)?.name, "Swati");
@@ -164,7 +164,7 @@ test("all eight slots have stable human names", () => {
     3: "Ashwini",
     4: "Chitra",
     5: "Revati",
-    6: "Pushya",
+    6: "Slot6",
     7: "Swati",
     8: "Anuradha",
   });
@@ -195,7 +195,7 @@ test("pane configuration refuses nine before any tmux operation", () => {
   }
 });
 
-test("assignment HTTP accepts S8 and refuses S9 before mutation", async () => {
+test("assignment HTTP refuses retired S8 and the non-dev CTO slot before mutation", async () => {
   const directory = mkdtempSync(join(tmpdir(), "mop-six-slot-route-"));
   const db = new MoPDatabase({ ...DEFAULT_CONFIG, dbPath: join(directory, "mop.db") });
   try {
@@ -216,11 +216,11 @@ test("assignment HTTP accepts S8 and refuses S9 before mutation", async () => {
     const headers = {
       "content-type": "application/json",
     };
-    const accepted = await app.request("/slots/8/assign", { method: "POST", headers, body: JSON.stringify(body) });
-    assert.equal(accepted.status, 200);
-    assert.equal(db.getSlot(8)?.issue, 600);
-    assert.equal(db.getSlot(8)?.pr, 600);
-    assert.equal(db.getSlot(8)?.head_sha, "a".repeat(40));
+    const before = db.getSlot(8);
+    const retired = await app.request("/slots/8/assign", { method: "POST", headers, body: JSON.stringify(body) });
+    assert.equal(retired.status, 409);
+    assert.equal((await retired.json() as { reason: string }).reason, "slot_decommissioned");
+    assert.deepEqual(db.getSlot(8), before);
     const refused = await app.request("/slots/9/assign", { method: "POST", headers, body: JSON.stringify(body) });
     assert.equal(refused.status, 400);
     assert.equal(db.getSlot(9), undefined);

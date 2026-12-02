@@ -39,7 +39,7 @@ case "$SLOT_NUMBER" in
   3) SLOT_NAME="Ashwini" ;;
   4) SLOT_NAME="Chitra" ;;
   5) SLOT_NAME="Revati" ;;
-  6) SLOT_NAME="Pushya" ;;
+  6) SLOT_NAME="Slot6" ;;
   7) SLOT_NAME="Swati" ;;
   8) SLOT_NAME="Anuradha" ;;
   *) echo "Usage: launch-dev-slot-claude.sh <1|2|3|4|5|6|7|8> [claude args...]" >&2; exit 2 ;;
@@ -285,7 +285,7 @@ case "$SLOT_NUMBER" in
   3) IDENTITY_RULE="22-slot-ashwini.md" ;;
   4) IDENTITY_RULE="22-slot-chitra.md" ;;
   5) IDENTITY_RULE="22-slot-revati.md" ;;
-  6) IDENTITY_RULE="22-slot-pushya.md" ;;
+  6) IDENTITY_RULE="22-slot-6-retired.md" ;;
   7) IDENTITY_RULE="22-slot-swati.md" ;;
   8) IDENTITY_RULE="22-slot-anuradha.md" ;;
 esac

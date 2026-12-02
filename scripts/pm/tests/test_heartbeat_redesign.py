@@ -945,7 +945,7 @@ def test_slot_block_shows_unprovisioned_s7_s8_without_idle_actions(monkeypatch):
     monkeypatch.setenv("PM_ACTIVE_SLOT_MAX", "8")  # provisioning pin, not the decommission cap
     monkeypatch.setattr(compose, "slot_provisioned", lambda n: int(n) <= 6)
     doc = {"slots": [
-        {"slot": 6, "name": "Pushya", "occupied": False, "last_activity": "2026-09-29T00:00:00Z"},
+        {"slot": 6, "name": "Slot6", "occupied": False, "last_activity": "2026-09-29T00:00:00Z"},
         {"slot": 7, "name": "Swati", "occupied": False, "last_activity": None},
         {"slot": 8, "name": "Anuradha", "occupied": False, "last_activity": None},
     ]}
@@ -967,7 +967,7 @@ def test_slot_block_omits_free_decommissioned_slots_above_active_max(monkeypatch
         {"slot": 3, "name": "Ashwini", "occupied": False, "last_activity": stale},
         {"slot": 4, "name": "Chitra", "occupied": True, "issue": 44, "last_activity": stale},
         {"slot": 5, "name": "Revati", "occupied": False, "last_activity": stale},
-        {"slot": 6, "name": "Pushya", "occupied": True, "issue": 66, "last_activity": stale},
+        {"slot": 6, "name": "Slot6", "occupied": True, "issue": 66, "last_activity": stale},
         {"slot": 7, "name": "Swati", "occupied": False, "last_activity": None},
         {"slot": 8, "name": "Anuradha", "occupied": False, "last_activity": stale},
     ]}
@@ -977,7 +977,7 @@ def test_slot_block_omits_free_decommissioned_slots_above_active_max(monkeypatch
     for gone in ("S5", "S7", "S8"):
         assert gone not in text
         assert not any(a.startswith(f"idle-slot {gone} ") for a in actions)
-    assert "S6 Pushya" in text, "occupied slots above the max still show"
+    assert "S6 Slot6" in text, "occupied slots above the max still show"
     assert any(a.startswith("idle-slot S6 #66") for a in actions)
     idle = [a for a in actions if a.startswith("idle-slot")]
     assert sorted(a.split()[1] for a in idle) == ["S3", "S4", "S6"]

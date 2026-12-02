@@ -44,7 +44,7 @@ class NarrowPane {
       RULE,
       ...visible.map((row, i) => (i === 0 ? `❯ ${row}` : `  ${row}`)),
       RULE,
-      "   Pushya  gpt-6.1-sol · heydonna-app-3006",
+      "   Slot6  gpt-6.1-sol · heydonna-app-3006",
       "",
     ].join("\n");
   }

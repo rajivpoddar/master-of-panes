@@ -24,7 +24,7 @@ export const DEV_SLOT_NAMES = Object.freeze({
     3: "Ashwini",
     4: "Chitra",
     5: "Revati",
-    6: "Pushya",
+    6: "Slot6",
     7: "Swati",
     8: "Anuradha",
 });
