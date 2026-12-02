@@ -93,6 +93,29 @@ test("send: pastes, submits, accepted only on agy's own turn-start hook; replay 
   assert.equal(conflict.status, 409);
 });
 
+test("send: submits only a single matching counted agy paste placeholder", async () => {
+  const payload = "long message ".repeat(100).trim();
+  for (const [label, visible, expected] of [
+    ["match", `[Pasted text #1 ${payload.length} chars]`, 200],
+    ["mismatch", `[Pasted text #1 ${payload.length + 1} chars]`, 502],
+    ["two", `[Pasted text #1 ${payload.length} chars][Pasted text #1 ${payload.length} chars]`, 502],
+    ["extra", `[Pasted text #1 ${payload.length} chars] extra`, 502],
+  ] as const) {
+    let h: ReturnType<typeof harness>;
+    h = harness({ paste: async (_pane, text) => {
+      h.fake.pastes.push(text);
+      h.fake.screen = typed(visible);
+      return true;
+    } });
+    const res = await h.send(`k-placeholder-${label}`, payload);
+    assert.equal(res.status, expected, label);
+    assert.equal(h.fake.submits, expected === 200 ? 1 : 0, label);
+    const body = await res.json() as Record<string, unknown>;
+    assert.equal(expected === 200 ? body.acceptance : body.reason,
+      expected === 200 ? "hook_turn_start" : "cto_paste_unverified", label);
+  }
+});
+
 test("send: waits for a slowly rendered soft-wrapped payload", async () => {
   let captures = 0;
   let h: ReturnType<typeof harness>;

@@ -27,10 +27,16 @@ test("agyComposer on real frames: placeholder is empty, typed, multi-line paste,
   assert.equal(agyComposer(IDLE.replace("Auto mode: edits & safe commands auto-approved", "Draft: check CLI options")).kind, "text");
 });
 
-test("agyComposerHolds requires the whole payload and refuses paste placeholders", () => {
+test("agyComposerHolds requires the whole payload and accepts only an exact counted placeholder", () => {
   assert.equal(agyComposerHolds(agyComposer(PASTED), "line one line two line three"), true);
   assert.equal(agyComposerHolds(agyComposer(TYPED), "hello cto and more"), false);
   assert.equal(agyComposerHolds({ kind: "text", text: "line one\n[Pasted text #1 +40 lines]" }, "x"), false);
+  assert.equal(agyComposerHolds({ kind: "text", text: "[Pasted text #1 3 chars]" }, "a\r\nb"), true);
+  assert.equal(agyComposerHolds({ kind: "text", text: "[Pasted text #1 4 chars]" }, "a\r\nb"), true);
+  assert.equal(agyComposerHolds({ kind: "text", text: "[Pasted text #1 5 chars]" }, "a\r\nb"), false);
+  assert.equal(agyComposerHolds({ kind: "text", text: "[Pasted text #2 3 chars]" }, "abc"), false);
+  assert.equal(agyComposerHolds({ kind: "text", text: "[Pasted text #1 3 chars][Pasted text #1 3 chars]" }, "abc"), false);
+  assert.equal(agyComposerHolds({ kind: "text", text: "[Pasted text #1 3 chars] extra" }, "abc"), false);
   assert.equal(agyComposerHolds({ kind: "unknown", reason: "x" }, "x"), false);
   assert.equal(agyComposerHolds({ kind: "text", text: '{"url":"https://exam\nple.test/path"}' }, '{"url":"https://example.test/path"}'), true);
   assert.equal(agyComposerHolds({ kind: "text", text: "x" }, "  \n"), false);

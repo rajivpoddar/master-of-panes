@@ -3,6 +3,7 @@
  * Unknown frames are neither empty nor proof of a wedge. PM composer and acceptance behavior is unchanged.
  */
 import { completeLines, normalizePrompt, promptMatchesSent } from "./pmAcceptance.js";
+import { composerShowsNewPastePlaceholder } from "./composer.js";
 import type { TranscriptRecord } from "./pmAcceptance.js";
 
 export type AgyProfile = {
@@ -85,7 +86,14 @@ export function agyIsBusy(pane: string, profile: AgyProfile = DEFAULT_AGY_PROFIL
 /** True when the composer visibly holds the whole payload (so Enter will submit exactly it). */
 export function agyComposerHolds(composer: AgyComposer, payload: string): boolean {
   if (composer.kind !== "text") return false;
-  if (/\[Pasted text/i.test(composer.text)) return false;
+  if (/\[Pasted text/i.test(composer.text)) {
+    // The caller proved the composer empty before pasting. Agy adds a character count
+    // to the numbered placeholder understood by the shared new-paste check.
+    const match = /^\[Pasted text #(1) (\d+) chars\]$/i.exec(composer.text);
+    if (!match || !composerShowsNewPastePlaceholder(`[Pasted text #${match[1]}]`, "")) return false;
+    const count = Number(match[2]);
+    return payload.length > 0 && (count === payload.length || count === payload.replace(/\r\n/g, "\n").length);
+  }
   const normalize = (s: string) => s.replace(/\s+/g, "");
   const expected = normalize(payload);
   return expected.length > 0 && normalize(composer.text).includes(expected);
