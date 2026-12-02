@@ -3,6 +3,7 @@ import { resolve } from "node:path";
 import type { ExecShellResult } from "./asyncCommand.js";
 import { execShell } from "./asyncCommand.js";
 import { DEFAULT_DEV_SLOT_COUNT, runtimeIdentity } from "./slotConfig.js";
+import { loadCtoPaneConfig } from "./ctoPane.js";
 
 export type PaneIdentitySnapshot = {
   slot: number;
@@ -100,6 +101,7 @@ export async function verifyPaneIdentity(
     return { ok: false, reason: "unknown_slot", detail: `no runtime identity is configured for slot ${slot}` };
   }
   const address = paneAddress(slot);
+  const ctoPaneId = slot === 0 ? loadCtoPaneConfig().paneId : "";
   const expired: PaneIdentityResult = { ok: false, reason: "pane_unavailable", detail: `pane ${address} identity probe deadline expired` };
   try {
     const firstTimeout = commandTimeout(deadline, 3_000);
@@ -112,7 +114,7 @@ export async function verifyPaneIdentity(
       { timeout: firstTimeout },
     );
     const direct = parsePaneIdentityLine(result.stdout.trimEnd().split(/\r?\n/, 1)[0] ?? "");
-    if (direct) {
+    if (direct && (!ctoPaneId || direct.paneId !== ctoPaneId)) {
       const gitTimeout = commandTimeout(deadline, 3_000);
       if (gitTimeout === null) return expired;
       try {
@@ -133,7 +135,7 @@ export async function verifyPaneIdentity(
     const listTimeout = commandTimeout(deadline, 3_000);
     if (listTimeout === null) return expired;
     const listed = await runShell(
-      `tmux list-panes -t ${address.slice(0, address.lastIndexOf("."))} -F '#{pane_id}|#{pane_current_path}'`,
+      `tmux list-panes -t ${address.slice(0, address.lastIndexOf("."))} -F '${slot === 0 ? "#{pane_index}|" : ""}#{pane_id}|#{pane_current_path}'`,
       { timeout: listTimeout },
     );
     const matches: PaneIdentitySnapshot[] = [];
@@ -142,10 +144,16 @@ export async function verifyPaneIdentity(
       return { ok: false, reason: "pane_unavailable", detail: `pane ${address} returned no enumerable immutable panes` };
     }
     for (const line of lines) {
-      const candidate = parsePaneIdentityLine(line);
+      const separator = slot === 0 ? line.indexOf("|") : -1;
+      const index = slot === 0 ? line.slice(0, separator) : "";
+      if (slot === 0 && (separator < 0 || !/^\d+$/.test(index))) {
+        return { ok: false, reason: "pane_unavailable", detail: `pane ${address} enumeration contained malformed index` };
+      }
+      const candidate = parsePaneIdentityLine(slot === 0 ? line.slice(separator + 1) : line);
       if (!candidate) {
         return { ok: false, reason: "pane_unavailable", detail: `pane ${address} enumeration contained malformed identity` };
       }
+      if (slot === 0 && (index === "1" || (ctoPaneId && candidate.paneId === ctoPaneId))) continue;
       // A scan cut short by the deadline cannot prove "exactly one match": fail closed, never a partial answer.
       const scanTimeout = commandTimeout(deadline, 3_000);
       if (scanTimeout === null) return expired;

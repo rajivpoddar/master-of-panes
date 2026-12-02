@@ -15,7 +15,7 @@ const fx = (name: string) => readFileSync(new URL(`./fixtures/agy/${name}.txt`, 
 
 function fakeAgy() {
   let now = 10_000;
-  const config: CtoPaneConfig = { paneId: "%7", session: "$2", agyHome: "/fake/agy home", executable: "/fake/agy", launchCommand: "bash '/fake/agy home/.mop/launch-cto-agy.sh' --continue" };
+  const config: CtoPaneConfig = { paneId: "%7", session: "$2", agyHome: "/fake/agy home", cwd: "/fake/checkout", executable: "/fake/agy", launchCommand: "bash '/fake/agy home/.mop/launch-cto-agy.sh' --continue" };
   const tracker = new CtoTurnTracker(() => now);
   const inputs = { screen: fx("idle"), dead: false, available: true, owned: true, command: "agy", restartFails: false };
   const commands: string[] = [];
@@ -116,7 +116,7 @@ test("real isolated tmux retains and recovers only CTO at 0:0.1 without changing
   assert.equal(pmState(), originalPM);
   process.kill(Number(pid), "SIGTERM");
   for (let i = 0; i < 30 && tmux("display-message", "-t", paneId, "-p", "#{pane_dead}").trim() !== "1"; i++) await setTimeout(20);
-  const base = { paneId, session, agyHome: scratch, executable: "/bin/sleep", launchCommand: "/bin/sleep 20" };
+  const base = { paneId, session, agyHome: scratch, cwd: scratch, executable: "/bin/sleep", launchCommand: "/bin/sleep 20" };
   const run = async (command: string) => ({
     stdout: execFileSync("/bin/bash", ["-c", command.replace(/^tmux /, `tmux -L ${socket} `)], { encoding: "utf8", timeout: 3_000 }), stderr: "",
   });

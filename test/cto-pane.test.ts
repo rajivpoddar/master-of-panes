@@ -6,9 +6,9 @@ import { verifyPaneIdentity } from "../src/paneIdentity.js";
 
 const pmPaneId = "%11";
 const pmHome = "/Users/rajiv/Downloads/projects/heydonna-app";
-const cfg = { paneId: "%12", session: "0", agyHome: "/h/.local/share/heydonna-cto-agy", launchCommand: "x", executable: "/h/bin/agy" };
+const cfg = { paneId: "%12", session: "0", agyHome: "/h/.local/share/heydonna-cto-agy", cwd: pmHome, launchCommand: "x", executable: "/h/bin/agy" };
 const ctoLine = (overrides: Partial<{ paneId: string; session: string; windowIndex: string; paneIndex: string; dead: string; cwd: string }> = {}) => {
-  const { paneId = cfg.paneId, session = cfg.session, windowIndex = "0", paneIndex = "1", dead = "0", cwd = cfg.agyHome } = overrides;
+  const { paneId = cfg.paneId, session = cfg.session, windowIndex = "0", paneIndex = "1", dead = "0", cwd = cfg.cwd } = overrides;
   return `${paneId}|$2|${session}|${windowIndex}|${paneIndex}|${dead}|0|100|${dead === "1" ? "" : "agy"}|${cwd}`;
 };
 const run = (line: string | Error) => async () => {
@@ -53,7 +53,7 @@ test("verifyCtoPane: rejects mismatched IDs, session, location and cwd and handl
     [ctoLine({ session: "other" }), "identity_mismatch"],
     [ctoLine({ windowIndex: "4" }), "identity_mismatch"],
     [ctoLine({ paneIndex: "2" }), "identity_mismatch"],
-    [ctoLine({ cwd: pmHome }), "identity_mismatch"],
+    [ctoLine({ cwd: cfg.agyHome }), "identity_mismatch"],
     [ctoLine({ dead: "1" }), "pane_unavailable"],
     ["garbage", "pane_unavailable"],
   ];
@@ -95,7 +95,7 @@ test("verifyPaneIdentity(0): direct lookup and shared-window fallback resolve on
         return { stdout: `${pmPaneId}|${pmHome}\n`, stderr: "" };
       }
       if (command.startsWith("tmux list-panes -t 0:0 ")) {
-        return { stdout: `${pmPaneId}|${pmHome}\n${cfg.paneId}|${cfg.agyHome}\n`, stderr: "" };
+        return { stdout: `0|${pmPaneId}|${pmHome}\n1|${cfg.paneId}|${pmHome}\n`, stderr: "" };
       }
       if (command === `git -C '${pmHome}' rev-parse --show-toplevel`) return { stdout: `${pmHome}\n`, stderr: "" };
       if (command === `git -C '${cfg.agyHome}' rev-parse --show-toplevel`) throw new Error("not a git repository");
@@ -104,6 +104,6 @@ test("verifyPaneIdentity(0): direct lookup and shared-window fallback resolve on
     assert.ok(pm.ok, JSON.stringify(pm));
     assert.equal(pm.snapshot.paneId, pmPaneId);
     assert.equal(pm.snapshot.address, "0:0.0");
-    assert.equal(probes.some((command) => command.startsWith(`git -C '${cfg.agyHome}' `)), useFallback);
+    assert.equal(probes.filter((command) => command.startsWith(`git -C '${pmHome}' `)).length, 1);
   }
 });

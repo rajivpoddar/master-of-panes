@@ -1,8 +1,8 @@
 /**
  * CTO (agy) managed pane. Rajiv D0AMF0XE6TS thread 1796105846.951199, ts 1796142656.217889.
  *
- * The CTO runs agy at 0:0.1, next to PM at 0:0.0. AGY_HOME is outside the PM checkout and is
- * not a git repository, so `verifyPaneIdentity(0)` still finds only the PM's `heydonna-app` pane.
+ * The CTO runs agy at 0:0.1, next to PM at 0:0.0, in the shared app checkout.
+ * AGY_HOME remains outside the checkout for launcher and hook configuration.
  *
  * Identity is the immutable tmux pane id pinned in an env file, plus session, window/pane indexes
  * and cwd. The shared window's name is not an identity check.
@@ -15,7 +15,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
 import type { PaneCommandRunner } from "./paneIdentity.js";
-import { commandTimeout } from "./paneIdentity.js";
+import { commandTimeout, expectedCheckoutPath } from "./paneIdentity.js";
 import { execShell } from "./asyncCommand.js";
 
 export { CTO_SLOT_ID } from "./slotConfig.js";
@@ -26,8 +26,10 @@ export type CtoPaneConfig = {
   /** Immutable tmux pane id, e.g. %12. Empty until the cutover writes the env file. */
   paneId: string;
   session: string;
-  /** Working directory of the agy process (not a git repo). */
+  /** Dedicated launcher and hook configuration directory. */
   agyHome: string;
+  /** Working directory of the agy process. */
+  cwd: string;
   /** Shell command that (re)launches agy in the pane. */
   launchCommand: string;
   /** Exact executable path used for process ownership, never inferred from the command label. */
@@ -88,6 +90,7 @@ export function loadCtoPaneConfig(
     paneId: (env.CTO_TMUX_PANE || file.CTO_TMUX_PANE || "").trim(),
     session: (env.CTO_TMUX_SESSION || file.CTO_TMUX_SESSION || "").trim(),
     agyHome,
+    cwd: expectedCheckoutPath(0)!,
     launchCommand: env.MOP_CTO_LAUNCH_COMMAND || file.MOP_CTO_LAUNCH_COMMAND
       || `env AGY_BIN=${ctoShellQuote(executable)} MOP_PORT=${ctoShellQuote(env.MOP_PORT || file.MOP_PORT || "3100")} /bin/bash ${ctoShellQuote(resolve(agyHome, ".mop/launch-cto-agy.sh"))} --continue`,
   };
@@ -99,7 +102,7 @@ export function ctoShellQuote(value: string): string {
 
 /**
  * Verify the pinned CTO pane. Fail closed: the immutable pane id must still exist and report the
- * configured session, window 0, pane 1 and AGY_HOME as its cwd. Pane 0 is never allowed, even
+ * configured session, window 0, pane 1 and the app checkout as its cwd. Pane 0 is never allowed, even
  * if its ID was pinned by mistake. The probe never falls back to a scan.
  */
 export async function verifyCtoPane(
@@ -150,8 +153,8 @@ export async function verifyCtoPane(
   }
   if (dead === "1" && !includeDead) return { ok: false, reason: "pane_unavailable", detail: `CTO pane ${config.paneId} is dead` };
   const normalized = currentPath.trim() ? resolve(currentPath.trim()) : "";
-  if (normalized !== resolve(config.agyHome)) {
-    return { ok: false, reason: "identity_mismatch", detail: `cwd ${normalized || "empty"} != ${resolve(config.agyHome)}` };
+  if (normalized !== resolve(config.cwd)) {
+    return { ok: false, reason: "identity_mismatch", detail: `cwd ${normalized || "empty"} != ${resolve(config.cwd)}` };
   }
   return { ok: true, snapshot: { paneId, session, currentPath: normalized, currentCommand: command, pid, dead: dead === "1", inMode: inMode === "1" } };
 }

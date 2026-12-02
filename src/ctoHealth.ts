@@ -124,7 +124,7 @@ export class CtoHealthChecker {
       }
       if (now - (this.attempts.at(-1) ?? -Infinity) < CTO_RESTART_COOLDOWN_MS) return;
       const current = d.config();
-      if (current.launchCommand !== cfg.launchCommand || current.agyHome !== cfg.agyHome || current.executable !== cfg.executable) return;
+      if (current.launchCommand !== cfg.launchCommand || current.agyHome !== cfg.agyHome || current.cwd !== cfg.cwd || current.executable !== cfg.executable) return;
       if (sample) {
         if (!(await this.stillFrozen(cfg, pane, sample))) return;
       } else {
@@ -134,7 +134,7 @@ export class CtoHealthChecker {
       this.attempts.push(now); // Count even failed/unknown launches, not just successful ones.
       const expectedState = pane.dead ? "#{==:#{pane_dead},1}" : "#{&&:#{==:#{pane_dead},0},#{==:#{pane_in_mode},0}}";
       const expected = `#{&&:#{==:#{pane_id},${pane.paneId}},#{&&:#{==:#{pane_pid},${pane.pid}},${expectedState}}}`;
-      const launch = `respawn-pane ${pane.dead ? "" : "-k "}-t ${pane.paneId} -c ${ctoShellQuote(cfg.agyHome)} ${ctoShellQuote(`exec ${cfg.launchCommand}`)}`;
+      const launch = `respawn-pane ${pane.dead ? "" : "-k "}-t ${pane.paneId} -c ${ctoShellQuote(cfg.cwd)} ${ctoShellQuote(`exec ${cfg.launchCommand}`)}`;
       try {
         const result = await d.run(`tmux if-shell -F -t ${pane.paneId} ${ctoShellQuote(expected)} ${ctoShellQuote(launch)} ${ctoShellQuote("display-message -p cto_ownership_changed")}`, { timeout: 5_000 });
         if (result.stdout.includes("cto_ownership_changed")) return;

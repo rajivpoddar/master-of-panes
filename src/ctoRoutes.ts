@@ -154,7 +154,7 @@ export function registerCtoRoutes(app: Hono, deps: CtoRouteDeps) {
     const expected = Buffer.from(`Bearer ${token}`);
     const provided = Buffer.from(c.req.header("authorization") ?? "");
     if (!token || expected.length !== provided.length || !timingSafeEqual(expected, provided)
-      || !body || body.cwd !== config.agyHome || body.paneId !== config.paneId
+      || !body || body.cwd !== config.cwd || body.paneId !== config.paneId
       || !["PreInvocation", "PostInvocation", "Stop"].includes(body.hookEventName ?? "")) return c.json({});
     const pane = await deps.verify();
     if (!pane.ok || pane.snapshot.dead || pane.snapshot.currentCommand !== CTO_AGENT_COMMAND
