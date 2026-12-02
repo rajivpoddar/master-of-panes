@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import secrets
 import shlex
+import stat
 import sys
 
 
@@ -18,6 +19,51 @@ def install_file(target, contents):
 
 
 RECALL_BEGIN = "<!-- mop-cto-recall:begin -->"
+
+
+AGENT_NAME = "heydonna-cto"
+SPRINTO_NOTE = """
+## Sprinto
+
+There are no agy MCP servers. MoP stays script-based. Query Sprinto by piping a
+JSON-RPC request body to `{bin}`. It POSTs to https://mcp.sprinto.com/mcp using
+headers from ~/.claude/scripts/sprinto-mcp-headers.py and never prints the token.
+"""
+
+
+def install_persona(workspace, source, persona):
+    """Write the --agent persona outside the app repo. agy discovers it by name."""
+    body_path = persona or (source / "cto-agent-body.md")
+    if not body_path.is_file():
+        raise SystemExit(f"Missing CTO persona: {body_path}")
+    body = body_path.read_text()
+    if body.startswith("+ ") or "\n+ " in body:
+        raise SystemExit(f"Refusing persona with a stray diff marker: {body_path}")
+    agent_dir = workspace / "agents" / AGENT_NAME
+    if agent_dir.is_symlink():
+        raise SystemExit(f"Expected a local agent directory: {agent_dir}")
+    agent_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    script_src = source / "sprinto-query.py"
+    bin_dir = workspace / "bin"
+    bin_dir.mkdir(mode=0o700, exist_ok=True)
+    script = bin_dir / "sprinto-query"
+    install_file(script, script_src.read_text())
+    script.chmod(stat.S_IRWXU)
+    note = SPRINTO_NOTE.format(bin=script)
+    recall = (source / "cto-agy-recall-section.md").read_text().rstrip("\n")
+    agent = "\n".join([
+        "---",
+        f"name: {AGENT_NAME}",
+        "description: HeyDonna CTO (Abhijit) on the agy pane. Architectural review and PM guidance, not the default coder.",
+        "mainAgent: true",
+        "subagent: false",
+        "---",
+        body.rstrip("\n"),
+        "",
+        recall,
+        note,
+    ])
+    install_file(agent_dir / "agent.md", agent)
 
 
 def install_recall(workspace, source, target):
@@ -56,6 +102,8 @@ def install_recall(workspace, source, target):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("workspace", type=Path)
+    parser.add_argument("--persona", type=Path, default=None,
+                        help="persona body; default is cto-agent-body.md beside this installer")
     args = parser.parse_args()
     path = args.workspace.resolve(strict=True)
     if path == Path.home() or (path / ".git").exists():
@@ -67,6 +115,7 @@ def main():
     source = Path(__file__).resolve().parent
     for name in ("launch-cto-agy.sh", "agy-hook-relay.py"):
         install_file(target / name, (source / name).read_text())
+    install_persona(path, source, args.persona)
     token = target / "hook-token"
     try:
         with token.open("x") as stream:
