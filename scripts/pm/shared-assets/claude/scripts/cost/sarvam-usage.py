@@ -160,18 +160,33 @@ def _month_start_epoch(now: datetime) -> float:
     return local.replace(day=1, hour=0, minute=0, second=0, microsecond=0).timestamp()
 
 
+def route_identity(model) -> str:
+    """Lookup key with a trailing router/context suffix removed.
+
+    Same split as proxy_pools.identity(): the first '(' or '[' and everything after it.
+    V2 launches `--model sarvam-glm-5.3(high)` and the result `modelUsage` key keeps that
+    suffix, so an exact ROUTES match misses, the lane stays unverified, and seed_spend()
+    returns None (Sarvam then admits nothing further).
+    """
+    if not isinstance(model, str):
+        return ""
+    return re.split(r"[(\[]", model.strip().lower(), maxsplit=1)[0].strip()
+
+
 def resolve_route(model) -> str | None:
     """REGISTERED gateway alias for an alias OR its upstream id, else None.
 
-    Only ever consulted for a lane that already carries a registered Sarvam route (manifest/init alias), so a bare
-    upstream id from a foreign-provider lane is never attributed on its own. Foreign aliases like `glm-5.3` (OpenCode)
-    do not match `glm5.3` (Sarvam's upstream id) and never resolve.
+    A trailing `(...)` or `[...]` suffix is stripped first (see route_identity). Only ever
+    consulted for a lane that already carries a registered Sarvam route (manifest/init alias),
+    so a bare upstream id from a foreign-provider lane is never attributed on its own. Foreign
+    aliases like `glm-5.3` (OpenCode) do not match `glm5.3` (Sarvam's upstream id) and never resolve.
     """
-    if not isinstance(model, str):
+    key = route_identity(model)
+    if not key:
         return None
-    if model in ROUTES:
-        return model
-    return UPSTREAM_ALIAS.get(model)
+    if key in ROUTES:
+        return key
+    return UPSTREAM_ALIAS.get(key)
 
 
 def _merge(rows: dict, row: dict) -> None:
@@ -307,7 +322,10 @@ def scan_lane(manifest, data: bytes):
     lane (no registered route) whose result named a registered alias anyway: attribution refused there, so that
     traffic is loudly reported, never silently counted.
     """
-    route = manifest if isinstance(manifest, str) and manifest in ROUTES else None  # bare upstream ids never route
+    # Bare upstream ids never route. A router suffix (`sarvam-glm-5.3(high)`) still does:
+    # it is the same registered alias the launcher passed to --model.
+    manifest_key = route_identity(manifest) if isinstance(manifest, str) else ""
+    route = manifest_key if manifest_key in ROUTES else None
     declared = manifest
     verified: dict = {}
     results: list = []
@@ -342,8 +360,9 @@ def scan_lane(manifest, data: bytes):
                 stamps[sid] = moment
         if kind == "system" and event.get("subtype") == "init":
             model = event.get("model")
-            if route is None and isinstance(model, str) and model in ROUTES:
-                route = model  # a registered alias from the lane's own init; upstream ids never reach here
+            model_key = route_identity(model) if isinstance(model, str) else ""
+            if route is None and model_key in ROUTES:
+                route = model_key  # a registered alias from the lane's own init; upstream ids never reach here
             if declared is None and isinstance(model, str):
                 declared = model
         elif kind == "result":
@@ -478,7 +497,8 @@ def scan_transcripts(root: Path, since_epoch: float, deadline: float):
             continue
         info["files"] += 1
         manifest = _launch_alias(entry.path)
-        routed = isinstance(manifest, str) and (manifest in ROUTES or manifest.startswith(ALIAS_PREFIX))
+        manifest_key = route_identity(manifest) if isinstance(manifest, str) else ""
+        routed = manifest_key in ROUTES or (isinstance(manifest, str) and manifest.startswith(ALIAS_PREFIX))
         if not (routed or any(mark in data for mark in MARKS)):
             continue  # neither the manifest nor the transcript names a Sarvam route: skip without parsing
         lane = scan_lane(manifest, data)

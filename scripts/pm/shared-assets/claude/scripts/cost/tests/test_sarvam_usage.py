@@ -218,6 +218,34 @@ class Attribution(Sandbox):
         self.assertIsNone(su.resolve_route("claude-sonnet-5-5"))
         self.assertIsNone(su.resolve_route(None))
 
+    def test_router_suffix_on_model_usage_key_is_priced_and_unknown_key_stays_unverified(self):
+        # V2 --model 'sarvam-glm-5.3(high)' keeps the suffix on the result modelUsage key.
+        # Stripping it (proxy_pools.identity) prices the lane; an unknown key still does not.
+        suffixed = GLM + "(high)"
+        bracketed = GLM + "[1m]"
+        self.assertEqual(su.resolve_route(suffixed), GLM)
+        self.assertEqual(su.resolve_route(bracketed), GLM)
+        self.assertIsNone(su.resolve_route("not-a-model(high)"))
+        upstream = su.ROUTES[GLM]["upstream"]
+        usage = counters((1_000_000, 0, 0))
+        self.lane("priced", init(suffixed), asst("p1", upstream),
+                  raw_result("priced-r0", {suffixed: usage}), launch_alias=suffixed)
+        out = self.run_collect()
+        self.assertEqual(out["unattributed_lanes"], 0)
+        self.assertEqual(out["unverified_lanes"], 0)
+        self.assertEqual(out["summary"]["priced_lanes"], 1)
+        self.assertAlmostEqual(out["summary"]["used_inr"], priced(GLM, 1_000_000), places=9)
+        seed = (NOW - timedelta(hours=2)).timestamp()
+        spent = su.seed_spend(seed, NOW.timestamp(), root=self.root, ledger=self.ledger)
+        self.assertAlmostEqual(spent, priced(GLM, 1_000_000), places=9)
+        # Unknown after the same strip: the lane was requested, usage does not price, spend stays unverified.
+        self.lane("unknown", init(GLM), asst("u1", upstream),
+                  raw_result("unknown-r0", {"not-a-model(high)": usage}), launch_alias=GLM)
+        unknown = self.run_collect()
+        self.assertEqual(unknown["summary"]["priced_lanes"], 1)  # only the suffixed lane
+        self.assertEqual(unknown["unverified_lanes"], 1)
+        self.assertIsNone(su.seed_spend(seed, NOW.timestamp(), root=self.root, ledger=self.ledger))
+
     def test_scan_lane_route_comes_from_registered_aliases_only(self):
         # Structural: upstream ids never make a lane Sarvam; only a registered alias in the manifest or init does.
         # A self-named upstream (sarvam-105b) is the one legal overlap: it is itself a registered alias.
