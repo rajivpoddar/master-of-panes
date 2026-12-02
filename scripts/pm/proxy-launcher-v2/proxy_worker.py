@@ -193,6 +193,8 @@ def worker_cmd(job, env, brief, log):
 
 class Lane:
     KILL_WAIT_S = 8  # SIGTERM grace before a harness stop escalates to SIGKILL
+    POLL_S = 0.1
+    KILL_SETTLE_S = 2  # after SIGKILL, how long a group may take to disappear before a survivor is reported
 
     def __init__(self, job, jobfile):
         self.job, self.jobfile = job, jobfile
@@ -201,20 +203,68 @@ class Lane:
         self.stop_reason = ''
         self.stop_settled = False
         self.children = []
+        self.owned_pgids = set()  # each child is its own session leader, so its pid is its process group id
+        self.drain_lock = threading.Lock()
+        self.survivors = []  # (pid, command) still alive in an owned group after the stop grace
         self.env = {**os.environ, **job['env']}
         self.harness = None
         self.harness_noted = False
 
+    def _owned(self):
+        return self.owned_pgids | {child.pid for child in self.children}
+
+    def _group_members(self, pgids):
+        """(pid, pgid, command) of every live, non-zombie process in the given process groups."""
+        if not pgids:
+            return []
+        try:
+            done = subprocess.run(['ps', '-axo', 'pid=,pgid=,stat=,command='], capture_output=True, text=True, timeout=10,
+                                  stdin=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError):
+            return [(pg, pg, '(process table unreadable)') for pg in sorted(pgids)]  # unproven means not clean
+        found = []
+        for row in done.stdout.splitlines():
+            parts = row.split(None, 3)
+            if len(parts) >= 3 and parts[0].isdigit() and parts[1].isdigit() and int(parts[1]) in pgids and not parts[2].startswith('Z'):
+                found.append((int(parts[0]), int(parts[1]), parts[3] if len(parts) > 3 else ''))
+        return found
+
     def abort(self, why, sig):
         self.stop_reason = why
         self.stopping.set()
-        # Only the child process groups created by this worker belong to it.
-        for child in tuple(self.children):
-            if child.poll() is None:
-                try:
-                    os.killpg(child.pid, sig)
-                except ProcessLookupError:
-                    pass
+        # Only the process groups created by this worker belong to it. A group outlives its leader while
+        # any tool in it runs, so signal every owned group, not just children that are still running.
+        for pgid in tuple(self._owned()):
+            try:
+                os.killpg(pgid, sig)
+            except (ProcessLookupError, PermissionError):
+                pass
+
+    def drain_groups(self):
+        """After abort's SIGTERM, wait for every owned group to empty, SIGKILL what is left, and record any survivor.
+        A launcher that exits first on SIGTERM must not hide a tool in its group that still holds the box or worktree."""
+        with self.drain_lock:
+            owned = self._owned()
+            deadline = time.monotonic() + self.KILL_WAIT_S
+            members = self._group_members(owned)
+            while members and time.monotonic() < deadline:
+                time.sleep(self.POLL_S)
+                members = self._group_members(owned)
+            if members:
+                for pgid in owned:
+                    try:
+                        os.killpg(pgid, signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError):
+                        pass
+                settle = time.monotonic() + self.KILL_SETTLE_S
+                while members and time.monotonic() < settle:
+                    time.sleep(self.POLL_S)
+                    members = self._group_members(owned)
+            self.survivors = [(pid, cmd) for pid, _pgid, cmd in members]
+            # An emptied group's id may be reused by an unrelated process: keep only groups that still have members.
+            self.owned_pgids = {pgid for _pid, pgid, _cmd in members}
+            self.children = [child for child in self.children if child.pid in self.owned_pgids]
+            return self.survivors
 
     def disk_watch(self):
         every = number(self.env, 'PROXY_AGENT_DISK_WATCH_S', 60, lo=1)
@@ -227,11 +277,7 @@ class Lane:
             if free < limit:
                 self.log.with_suffix(self.log.suffix + '.disk_low').write_text(f'disk_low free_kib={free} low_kib={limit:g}\n')
                 self.abort('disk_low', signal.SIGTERM)
-                for child in tuple(self.children):
-                    try:
-                        child.wait(timeout=8)
-                    except subprocess.TimeoutExpired:
-                        self.abort('disk_low', signal.SIGKILL)
+                self.drain_groups()
                 return
 
     def log_line(self, log, text):
@@ -247,12 +293,8 @@ class Lane:
             # finish() still emits the normal PROXY_STOP through proxy-agent-stop.sh.
             if not self.stop_reason:
                 self.abort(self.harness.reason, signal.SIGTERM)
-                # A tool still running at the deadline must not outlive the SIGTERM.
-                for child in tuple(self.children):
-                    try:
-                        child.wait(timeout=self.KILL_WAIT_S)
-                    except subprocess.TimeoutExpired:
-                        self.abort(self.harness.reason, signal.SIGKILL)
+                # A tool in an owned group must not outlive the SIGTERM, even when the launcher exits first.
+                self.drain_groups()
 
         harness_guard.watch(events, self.harness, stop, fire)
 
@@ -262,9 +304,16 @@ class Lane:
             return
         self.harness_noted = True
         line = guard.handoff_line(str(self.job.get('cwd', '')))
+        if self.survivors:
+            # Not a clean handoff: an owned process can still use the box or worktree.
+            line = (f'BLOCKED: harness stop {guard.reason}; UNKNOWN custody, owned process still running: '
+                    + self._survivor_text() + '\n')
         with self.out.open('a', encoding='utf-8') as handle:
             handle.write(line)
         self.log_line(log, 'HARNESS_STOP ' + line.strip())
+
+    def _survivor_text(self):
+        return '; '.join(f'pid={pid} cmd={cmd[:200]}' for pid, cmd in self.survivors)
 
     def lane_head(self):
         """HEAD of the lane worktree, or '' when it cannot be read (no repo, no commits yet)."""
@@ -304,16 +353,22 @@ class Lane:
             with prompt.open('rb') as inputf:
                 first = subprocess.Popen(argv, stdin=inputf, stdout=subprocess.PIPE, stderr=log, env=self.env, start_new_session=True)
                 self.children = [first]
+                self.owned_pgids.add(first.pid)
                 try:
                     snd = subprocess.Popen([*PY, '-u', helper('proxy-agent-stream.py'), str(target), str(events)],
                                            stdin=first.stdout, stderr=log, env=self.env, start_new_session=True)
                     self.children.append(snd)
+                    self.owned_pgids.add(snd.pid)
                     if self.stopping.is_set():
                         self.abort(self.stop_reason, signal.SIGTERM)
                 finally:
                     first.stdout.close()
                 cli_rc, render_rc = first.wait(), snd.wait()
-                self.children.clear()
+                if self.stopping.is_set():
+                    self.drain_groups()  # launcher exit is not group exit; also waits out a watcher drain in progress
+                else:
+                    self.children.clear()
+                    self.owned_pgids = {pgid for _pid, pgid, _cmd in self._group_members(self.owned_pgids)}
             return cli_rc or render_rc, cli_rc
         finally:
             if done is not None:
@@ -412,6 +467,14 @@ class Lane:
         # queued candidate rows carry their own launcher version in their intent.
         env.pop('PROXY_LAUNCHER_V2', None)
         self.jobfile.with_name('runtime-handoff').touch()  # stop custody may also outlive the worker
+        if self.survivors:
+            # Clean custody only when no owned process remains. No stop settlement and no receipt: the launcher keeps
+            # the name occupied as unknown custody and never removes the worktree under a live tool.
+            text = self._survivor_text()
+            print('PROXY_AGENT_UNKNOWN_CUSTODY lane=' + j['name'] + ' survivors=' + text, file=sys.stderr)
+            with self.log.open('a', encoding='utf-8') as log:
+                self.log_line(log, 'PROXY_AGENT_UNKNOWN_CUSTODY survivors=' + text)
+            return 2
         cmd = ['/bin/bash', helper('proxy-agent-stop.sh'), j['name'], str(rc), str(self.out), str(self.out) + '.delivery',
                helper('proxy-run-state.py')]
         try:

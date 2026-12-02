@@ -486,6 +486,55 @@ def test_wall_deadline_kills_a_tool_that_ignores_sigterm_and_writes_the_handoff(
         child.stdout.close()
 
 
+def test_launcher_exiting_first_on_sigterm_does_not_hide_a_tool_in_its_group(tmp_path):
+    """CTO REVISE ts 1796198646.053969: the stop path waited on the launcher pid only. A launcher that exits on
+    SIGTERM left a SIGTERM-ignoring tool in its process group alive, yet the lane recorded clean custody."""
+    guard = hg.Guard(silent_s=10**9, zero_turns=0, started=time.monotonic(), wall_s=0.2, wall_origin=time.monotonic(), scope='watched')
+    pw, lane = _lane(tmp_path, guard)
+    lane.KILL_WAIT_S = 0.5
+    events = tmp_path / 'events.jsonl'
+    events.write_text('')
+    _write_events(events, [assistant(1, 'Bash', 'sleep 9999')[1]])  # in flight, never returns
+    script = ('trap "exit 0" TERM; bash -c \'trap "" TERM; echo tool $$; while :; do sleep 0.1; done\' & echo ready; wait')
+    launcher = subprocess.Popen(['/bin/bash', '-c', script], stdout=subprocess.PIPE, start_new_session=True)
+    lines = [launcher.stdout.readline().split() for _ in range(2)]  # either order; the tool line means its trap is installed
+    assert [b'ready'] in lines
+    tool_pid = int(next(line[1] for line in lines if line[0] == b'tool'))
+    lane.children = [launcher]
+    try:
+        lane._watch_harness(events, threading.Event())
+        assert guard.reason == 'wall-clock' and launcher.wait(timeout=5) == 0  # the launcher did exit on SIGTERM first
+        # Clean custody is only reported after the whole group is gone: the tool was SIGKILLed within the grace.
+        assert lane.survivors == [] and lane._group_members({launcher.pid}) == []
+        try:
+            os.kill(tool_pid, 0)
+            raise AssertionError('tool survived the stop path')
+        except ProcessLookupError:
+            pass
+        with (tmp_path / 'lane.log').open('a') as log:
+            lane._record_harness(log)
+        assert (tmp_path / 'out.md').read_text().startswith('HANDOFF: harness stop wall-clock')
+        # A process that cannot be drained is reported (pid, cmd) as UNKNOWN custody, never as a clean handoff.
+        lane.harness_noted = False
+        lane.survivors = [(4242, 'ssh box tail -f log')]
+        (tmp_path / 'out.md').write_text('')
+        with (tmp_path / 'lane.log').open('a') as log:
+            lane._record_harness(log)
+        text = (tmp_path / 'out.md').read_text()
+        assert text.startswith('BLOCKED: harness stop wall-clock; UNKNOWN custody') and 'pid=4242 cmd=ssh box tail -f log' in text
+        assert pw.terminal_marker(tmp_path / 'out.md') == 'BLOCKED'
+        job = {**lane.job, 'token': 't', 'original_brief': str(tmp_path / 'b.md'), 'model': 'm', 'dir': str(tmp_path)}
+        lane.job = job
+        lane.jobfile = tmp_path / 'job.json'
+        assert lane.finish(143) == 2 and not lane.stop_settled and not (tmp_path / 'receipt.json').exists()
+    finally:
+        try:
+            os.killpg(launcher.pid, 9)
+        except ProcessLookupError:
+            pass
+        launcher.stdout.close()
+
+
 # ---- zero-edit cap by model class + launcher env pass-through (Rajiv ts 1796195464.840379) ----
 
 def test_zero_edit_cap_is_25_for_inkling_and_60_for_claude_codex_grok_builders():
