@@ -51,21 +51,12 @@ PM_TYPES = LOW_TYPES | frozenset({'growth', 'pm-ops-tooling', 'customer-artifact
     'mop-main-repair', 'autoscaler-main-repair', 'explee-outreach', 'superproofer', 'spark-lab', 'main-red-skip',
     'issue-contract-auditor', 'lifecycle-email-agent', 'pm-lock-release'})
 REVIEW_TYPES = frozenset({'pm-admission-reviewer', 'hd-proof-qa'})
-# Urgent roles that may also take the PM in-process offer (rc 73) once every pool is full (Rajiv DM D0AMF0XE6TS
-# ts 1796215772.888419). Builders, planners and QA stay queued. No static cap: the PM burn damping in decide() governs.
-URGENT_TYPES = frozenset({'hd-investigator', 'customer-artifact-investigator', 'e2e-failure-investigator',
-                          'ci-repair-agent', 'pm-admission-reviewer'})
-INK_DEFAULT_TYPES = frozenset({'hd-proof-qa', 'remote-test-runner', 'remote-qa-runner', 'qa-tester',
-                               'ci-repair-agent', 'e2e-failure-investigator', 'ci-status-investigator'})
 MODE = re.compile(r'^\s*MODE\s*[:\-]\s*([\w-]+)(?![\w-])', re.I)
-INK_SHAPES = frozenset({'small-rework', 'test-only', 'spec-only', 'run-commands'})
-# V1 spelled the lockout header WORKSTREAM:, V2's first draft WORK_FLAVOR:; accept both.
-LOCKOUT = re.compile(r'^(?:WORKSTREAM|WORK_FLAVOR):\s*(?:(?:save|sync)-)?lockout\s*$|^(?:WORKSTREAM|WORK_FLAVOR):\s*m88\b',
-                     re.I | re.M)
-PROTECTED_SPECIALIST = re.compile(r'^SPECIALIST:[ \t]*(?:sync-manager|security)(?:-specialist|-reviewer)?\s*$', re.I | re.M)
-REWORK_PR = re.compile(r'^PR:[ \t]*#?\d+\b', re.I | re.M)
-P0 = re.compile(r'^PRIORITY:\s*P0\b', re.I)
-DATED_OVERRIDE = re.compile(r'rajiv:[0-9]+\.[0-9]+')
+# Incoming priority uses the same header the preemption helper reads on a victim's brief (proxy-preempt.py BRIEF_PRIO), so the
+# two sides of "strictly lower" are compared with one rule. An unlabelled brief is P2 (never guessed higher; the queue drain
+# does the same); housekeeping roles are P3 and can never preempt.
+PRIORITY = re.compile(r'^\s*priority\s*:\s*(P[0-3])\b', re.I | re.M)
+P0_OVERRIDE = re.compile(r'P0:[0-9]+')
 DESTRUCTIVE = re.compile(r'^\s*MODE:\s*(?:cleanup|deletion|prune|retention)\b|'
                          r'\b(?:delete|trash|prune|clean up) (?:files|directories|worktrees|scratch|caches|artifacts)', re.I | re.M)
 
@@ -124,19 +115,18 @@ class Request:
         return min(2, level + self.rung - 1)
 
     @property
-    def p0(self):
-        return bool(P0.match(first_line(self.brief)) or re.fullmatch(r'P0:[0-9]+', self.env.get('PROXY_AGENT_CAP_OVERRIDE', '')))
+    def priority(self):
+        """P0..P3 of the incoming launch: the brief's PRIORITY: header, a P0:<issue> cap-override identity, else the default."""
+        if P0_OVERRIDE.fullmatch(self.env.get('PROXY_AGENT_CAP_OVERRIDE', '')):
+            return 'P0'
+        m = PRIORITY.search(self.brief[:4096])
+        if m:
+            return m[1].upper()
+        return 'P3' if self.low else 'P2'
 
     @property
-    def protected_builder(self):
-        if self.role != 'hd-builder':
-            return False
-        if LOCKOUT.search(self.brief):
-            return True
-        rework = self.mode == 'rework' or (not self.mode and REWORK_PR.search(self.brief))
-        shape = re.search(r'^WORK_SHAPE:[ \t]*([a-z-]+)\s*$', self.brief, re.I | re.M)
-        small_rework = rework and shape and shape[1].lower() in INK_SHAPES
-        return not small_rework and bool(PROTECTED_SPECIALIST.search(self.brief))
+    def p0(self):
+        return self.priority == 'P0'
 
     @property
     def pm_role(self):
@@ -145,28 +135,12 @@ class Request:
 
     @property
     def in_process(self):
-        return (self.model == 'auto' and not self.resume and not self.p0 and not DESTRUCTIVE.search(self.brief) and
-                (self.role in LOW_TYPES | URGENT_TYPES | {'growth'} or self.role == 'claude' and self.mode in
-                 {'morning-brief', 'growth', 'heartbeat', 'hourly', 'digest', 'pm-escalation-ladder', 'ladder'}))
+        """PM in-process is the LAST pool for any auto launch, gated only by PM burn headroom in decide().
 
-    @property
-    def inkling(self):
-        """Inkling is free local GPU: saturate it first (Rajiv ts 1796128988.026949).
-
-        Builder rework and CI/test/QA roles use Spark before cloud pools
-        (Rajiv ts 1796141815.294609). Keep explicit judgment and lockout off Spark.
+        Only an exact pin (which includes every resume) and a destructive brief stay out of PM: a pin names its route, and a
+        deletion brief must keep the worker sandbox's runaway-delete protection.
         """
-        if DATED_OVERRIDE.fullmatch(self.env.get('PROXY_AGENT_INKLING_TYPE_OK', '')):
-            return True
-        if self.p0 or self.protected_builder:
-            return False
-        if self.low:
-            return True
-        shape = re.search(r'^WORK_SHAPE:[ \t]*([a-z-]+)\s*$', self.brief, re.I | re.M)
-        small = bool(shape and shape[1].lower() in INK_SHAPES)
-        if self.role in INK_DEFAULT_TYPES or self.role == 'hd-builder':
-            return (shape is None or small) and not LOCKOUT.search(self.brief)
-        return self.role == 'pm-ops-tooling' and small
+        return self.model == 'auto' and not DESTRUCTIVE.search(self.brief)
 
 
 def policy_reason(req, model, no_codex=False):
@@ -186,8 +160,6 @@ def policy_reason(req, model, no_codex=False):
     if pool == 'spark':
         if model != name:
             return 'local_suffix_unsupported'
-        if name in (INK, 'pi/' + INK) and not req.inkling:
-            return 'inkling_ineligible'
         if name in (ORN, QWEN) and (not req.low or req.p0):
             return 'ornith_ineligible'
     if name in (OPUS, ULTRA[2]):
@@ -198,11 +170,11 @@ def policy_reason(req, model, no_codex=False):
 
 
 def candidates(req):
+    """One ordered walk for every auto launch: Spark (Inkling) first, then the tier's cloud order. No role, shape or priority
+    removes Spark or a cloud pool from the walk; only an exact pin replaces it."""
     if req.model != 'auto':
         return (resolve_pin(req.model),)
     models = TIERS[req.tier]
-    if req.protected_builder:
-        return tuple(m for pool in ('codex', 'claude', 'ultra') for m in models if pool_of(m) == pool)
     if req.role in {'hd-builder', 'hd-proof-qa'} and req.env.get('PROXY_AGENT_PI_DEFAULT', '0') != '0':
         models = tuple('pi/' + INK if m == INK else m for m in models)
     return models
@@ -234,14 +206,15 @@ def nested_models(req, model):
 class Decision:
     model: str | None
     reasons: tuple[tuple[str, str], ...]
-    preempt: tuple[str, str] | None = None  # model, pool; intent only
+    preempt: tuple[str, str] | None = None  # first full (model, pool); intent only
     offer: str = ''
     refused: bool = False
+    preempt_pools: tuple[str, ...] = ()  # every full pool the launch could use, in walk order
 
 
 def decide(req, burn, live, spark_health, spark_limit, no_codex=False, *, offer=True, spark_throughput, rotate_team=None):
     pinned = req.model != 'auto'
-    considered, rejections, preempt = [], [], []
+    rejections, preempt = [], []
     for model in candidates(req):
         reason = policy_reason(req, model or req.model, no_codex)
         if reason:
@@ -251,7 +224,6 @@ def decide(req, burn, live, spark_health, spark_limit, no_codex=False, *, offer=
         pool = pool_of(model)
         cooldown = burn.cooldown(identity(model), pool)
         if cooldown:
-            considered.append('cooldown')
             rejections.append((model, cooldown))
             continue
         if pool == 'spark':
@@ -273,17 +245,16 @@ def decide(req, burn, live, spark_health, spark_limit, no_codex=False, *, offer=
                 rotate_team = None  # a rank can contain several Claude models
         if ok:
             return Decision(model, tuple(rejections))
-        reason_code = detail.split(' ', 1)[0]
-        considered.append(reason_code)
         rejections.append((model, detail))
-        if reason_code in {'spark_full', 'over_budget'}:
+        if detail.split(' ', 1)[0] in {'spark_full', 'over_budget'}:
             preempt.append((model, pool))
-    if req.p0 and preempt:
-        spark = next((p for p in preempt if p[1] == 'spark'), None)
-        if spark or all(reason == 'over_budget' for reason in considered):
-            return Decision(None, tuple(rejections), spark or preempt[0])
+    # PM in-process is the last pool: any auto launch may take it while PM burn has headroom (same check as before).
     if offer and req.in_process:
         ok, detail = burn.check('pm', live.get('pm', 0))
         if ok:
             return Decision(None, tuple(rejections), offer=detail)
+    # Every pool is full. Only a FULL pool (capacity, not a missing meter, cooldown or health failure) can be freed, and only
+    # by stopping a lane STRICTLY lower than this launch; the helper enforces that. P3/housekeeping has nothing lower: it queues.
+    if preempt and req.priority != 'P3':
+        return Decision(None, tuple(rejections), preempt[0], preempt_pools=tuple(dict.fromkeys(p for _, p in preempt)))
     return Decision(None, tuple(rejections))

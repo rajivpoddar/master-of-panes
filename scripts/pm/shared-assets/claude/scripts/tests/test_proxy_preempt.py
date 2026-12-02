@@ -274,6 +274,87 @@ def test_tie_goes_to_the_youngest_lane(w):
     assert w.signals == [(young, signal.SIGTERM)]
 
 
+# ---- V2 mode: any launch preempts a STRICTLY lower lane (--for-priority; Rajiv C0ALZJHGE49 ts 1796217634.005349) -----------------
+
+V2 = ('--model', 'claude-opus-5-5', '--pool-full', 'claude')
+
+
+def test_v2_p1_launch_preempts_the_lowest_priority_lane_oldest_first_and_names_its_priority(w, capsys):
+    pa = w.lane('lane-p1', brief='PRIORITY: P1\n')
+    pb = w.lane('lane-p2', brief='PRIORITY: P2\n')
+    old = w.lane('old-p3', brief='PRIORITY: P3\n', started='2026-11-23T00:10:00Z')
+    young = w.lane('young-p3', brief='PRIORITY: P3\n', started='2026-11-23T01:10:00Z')
+    fill_claude_pool(w, 4)
+    assert w.run(*V2, '--for-priority', 'P1') == 0
+    assert w.signals == [(old, signal.SIGTERM)] and {pa, pb, young} <= w.alive  # one lane: the oldest of the lowest priority
+    out = capsys.readouterr().out
+    assert 'victim=old-p3' in out and 'for_priority=P1' in out
+    (args,) = w.obligations()
+    pairs = dict(zip(args[1::2], args[2::2]))
+    assert pairs['--blocker'] == 'CAPACITY_WAIT: preempted for P1 p0-launch; relaunch when its pool has a free slot'
+    assert json.loads(pairs['--evidence-json'])['for_priority'] == 'P1'
+
+
+@pytest.mark.parametrize('incoming, lanes', [
+    ('P2', ['P2', 'P1', 'P0']),  # equal or higher: P2 never stops P2 (no thrash)
+    ('P1', ['P1', 'P0']),
+    ('P3', ['P3', 'P2', 'P1']),  # P3/housekeeping has nothing lower
+    ('P0', ['P0']),
+])
+def test_v2_equal_or_higher_priority_lanes_are_never_preempted_the_launch_queues(w, capsys, incoming, lanes):
+    for i, prio in enumerate(lanes):
+        w.lane(f'lane-{i}', brief=f'PRIORITY: {prio}\n')
+    fill_claude_pool(w, len(lanes))
+    assert w.run(*V2, '--for-priority', incoming) == 3
+    out = capsys.readouterr().out
+    assert 'PREEMPT_REFUSED reason=nothing_preemptible' in out and w.nothing_happened()
+    assert all(f'lane-{i}:{"p0" if p == "P0" else "not_lower"}' in out for i, p in enumerate(lanes))
+
+
+def test_v2_p2_launch_preempts_a_p3_lane_and_nothing_else(w):
+    w.lane('lane-p2', brief='PRIORITY: P2\n')
+    p3 = w.lane('lane-p3', brief='PRIORITY: P3\n')
+    fill_claude_pool(w, 2)
+    assert w.run(*V2, '--for-priority', 'P2') == 0 and w.signals == [(p3, signal.SIGTERM)]
+
+
+def test_v2_p0_launch_takes_the_lowest_priority_lane_like_the_legacy_gate(w):
+    w.lane('lane-p1', brief='PRIORITY: P1\n')
+    p3 = w.lane('lane-p3', brief='PRIORITY: P3\n')
+    fill_claude_pool(w, 2)
+    assert w.run(*V2, '--for-priority', 'P0') == 0 and w.signals == [(p3, signal.SIGTERM)]
+
+
+def test_v2_unlabelled_lanes_stay_protected_except_housekeeping_roles_which_are_p3(w, capsys):
+    w.lane('unlabelled', brief='no priority here\n')
+    hk = w.lane('sweeper', type='cleanup-pr-runner', brief='no priority here\n')
+    fill_claude_pool(w, 2)
+    assert w.run(*V2, '--for-priority', 'P2') == 0
+    assert w.signals == [(hk, signal.SIGTERM)] and 'victim=sweeper' in capsys.readouterr().out and 'source=housekeeping' in w.log_text()
+
+
+def test_v2_housekeeping_exception_does_not_exist_without_the_flag(w, capsys):
+    w.lane('sweeper', type='cleanup-pr-runner', brief='no priority here\n')
+    fill_claude_pool(w, 1)
+    assert w.run(*P0) == 3 and 'sweeper:unknown_priority' in capsys.readouterr().out and w.nothing_happened()
+
+
+def test_v2_pool_scope_may_name_several_pools_and_leaves_other_pools_alone(w, capsys):
+    claude = w.lane('claude-p3', brief='PRIORITY: P3\n', started='2026-11-23T02:00:00Z')
+    codex = w.lane('codex-p3', model='gpt-6.1-terra', brief='PRIORITY: P3\n', started='2026-11-23T01:00:00Z')
+    grok = w.lane('grok-p3', model='grok-4.7', brief='PRIORITY: P3\n', started='2026-11-23T00:00:00Z')
+    assert w.run('--model', 'claude-opus-5-5', '--pool-full', 'claude,codex', '--for-priority', 'P1') == 0
+    assert w.signals == [(codex, signal.SIGTERM)] and {claude, grok} <= w.alive  # oldest in scope; grok is not a full pool
+    assert 'pool=claude,codex' in capsys.readouterr().out
+
+
+def test_v2_dry_run_plans_without_signalling(w, capsys):
+    w.lane('lane-p3', brief='PRIORITY: P3\n')
+    fill_claude_pool(w, 1)
+    assert w.run(*V2, '--for-priority', 'P2', '--dry-run') == 0
+    assert 'PREEMPT_PLAN victim=lane-p3' in capsys.readouterr().out and w.nothing_happened()
+
+
 def test_victim_stop_file_log_and_relaunch_obligation(w):
     w.lane('lane-p2', brief='PRIORITY: P2\n', issue='14567', pr='14570', type='hd-proof-qa')
     w.lane('other', brief='PRIORITY: P1\n')

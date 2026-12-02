@@ -118,8 +118,8 @@ def pick(role, pin='auto', brief='', env=None, *, meter=None, live=None, spark=T
 
 @pytest.mark.parametrize('pin', ['AUTO', 'auto(high)', 'hy4-flash-free(high)', 'opencode-go-muse-spark-1.3-contributor[1m]',
                                  'gemini-4-hydrogen-xhigh', 'claude-opus-5-5-high'])
-def test_deny_router_equivalent_identity_even_with_eligibility_override(pin):
-    req = Request('hd-builder', pin, 1, 'WORK_SHAPE: small-rework', {'PROXY_AGENT_INKLING_TYPE_OK': 'rajiv:1234.5678'})
+def test_deny_router_equivalent_identity(pin):
+    req = Request('hd-builder', pin, 1, 'WORK_SHAPE: small-rework', {})
     d = decide(req, Meter(claude=(True, 'ok'), opencode=(True, 'ok')), {}, lambda m: True, 10, spark_throughput=fast_spark)
     assert d.refused and not d.model and not d.preempt
 
@@ -130,18 +130,30 @@ def test_strict_p0_pin_in_cooldown_neither_falls_through_nor_preempts():
     assert d.reasons == ((SOL, 'cooldown_until=9999'),)
 
 
-def test_local_first_for_small_rework_but_not_unspecified_or_discovery():
-    assert pick('hd-builder', brief='WORK_SHAPE: small-rework').model == INK
-    # Builders and proof-QA are Inkling-eligible by default so Spark is not starved...
-    assert pick('hd-builder').model == INK
-    assert pick('hd-proof-qa').model == INK
-    # ...except P0, judgment work, and the save/sync lockout / M88 stream (both header spellings).
-    assert pick('hd-builder', brief='PRIORITY: P0').model != INK
-    assert pick('hd-builder', brief='WORK_SHAPE: judgment').model != INK
-    for header in ('WORKSTREAM: lockout', 'WORK_FLAVOR: save-lockout', 'WORKSTREAM: m88', 'WORK_FLAVOR: sync-lockout'):
-        assert pick('hd-builder', brief=header).model != INK, header
-    assert pick('hd-investigator', brief='WORK_SHAPE: small-rework').model is None
-    assert pick('hd-investigator', env={'PROXY_AGENT_INKLING_TYPE_OK': 'rajiv:1234.5678'}).model == INK
+ANY_AUTO_BRIEFS = [
+    ('hd-builder', ''), ('hd-builder', 'PRIORITY: P0'), ('hd-builder', 'WORK_SHAPE: judgment'), ('hd-builder', 'WORK_SHAPE: large'),
+    ('hd-builder', 'MODE: REWORK\nPR: #123'), ('hd-investigator', ''), ('hd-planner', 'PRIORITY: P1'), ('hd-proof-qa', ''),
+    ('pm-ops-tooling', ''), ('customer-artifact-investigator', 'PRIORITY: P0'),
+    *[('hd-builder', header) for header in ('WORKSTREAM: lockout', 'WORK_FLAVOR: save-lockout', 'WORKSTREAM: m88')],
+    *[('hd-builder', f'MODE: IMPLEMENT\nSPECIALIST: {s}') for s in ('sync-manager-specialist', 'security-reviewer')],
+    ('hd-builder', 'PRIORITY: P0\nWORKSTREAM: save-lockout\nSPECIALIST: sync-manager-specialist'),
+]
+
+
+@pytest.mark.parametrize('role, brief', ANY_AUTO_BRIEFS)
+def test_inkling_is_the_first_pool_for_every_auto_launch(role, brief):
+    # No workstream, work shape, specialist, priority or dated override removes Spark from the walk (Rajiv ts 1796217634.005349).
+    assert pick(role, brief=brief).model == INK
+
+
+@pytest.mark.parametrize('role, brief', ANY_AUTO_BRIEFS)
+def test_cloud_walk_after_spark_is_the_tier_order_for_every_auto_launch(role, brief):
+    # A full or unavailable Spark falls to the same tier walk whatever the brief says: a protected builder is not steered
+    # to a different pool list. (MID: opencode, claude, ultra, codex, grok, sarvam; TOP: claude, ultra, codex, grok.)
+    ok = dict.fromkeys(('opencode', 'claude', 'ultra', 'codex', 'grok', 'sarvam'), (True, 'ok'))
+    expected = OC[0] if Request(role, 'auto', 1, brief, {}).tier == 1 else SONNET  # TOP skips unauthorized Opus
+    d = pick(role, brief=brief, meter=Meter(**ok), spark=False)
+    assert d.model == expected and not d.offer and not d.preempt
 
 
 @pytest.mark.parametrize('role, brief', [
@@ -155,37 +167,6 @@ def test_eligible_rework_ci_and_qa_route_to_inkling_first(role, brief):
     assert pick(role, brief=brief, meter=meter).model == INK
 
 
-@pytest.mark.parametrize('brief', [
-    'MODE: IMPLEMENT\nSPECIALIST: sync-manager-specialist',
-    'MODE: IMPLEMENT\nSPECIALIST: security-reviewer',
-    'MODE: REWORK\nPRIORITY: P0\nWORKSTREAM: save-lockout',
-])
-def test_protected_builder_routes_to_codex_then_claude(brief):
-    assert pick('hd-builder', brief=brief, meter=Meter(codex=(True, 'ok'), opencode=(True, 'ok'),
-                                                      claude=(True, 'ok'))).model == TERRA
-    assert pick('hd-builder', brief=brief, meter=Meter(opencode=(True, 'ok'), claude=(True, 'ok'))).model == SONNET
-
-
-@pytest.mark.parametrize('specialist', ['sync-manager-specialist', 'security-reviewer'])
-@pytest.mark.parametrize('first', ['MODE: REWORK', 'PR: #123'])
-@pytest.mark.parametrize('shape', ['', '\nWORK_SHAPE: large'])
-def test_specialist_rework_untyped_or_large_stays_protected(specialist, first, shape):
-    brief = f'{first}\nSPECIALIST: {specialist}{shape}'
-    assert pick('hd-builder', brief=brief, meter=Meter(codex=(True, 'ok'), claude=(True, 'ok'))).model == TERRA
-    assert pick('hd-builder', brief=brief, meter=Meter(claude=(True, 'ok'))).model == SONNET
-
-
-@pytest.mark.parametrize('specialist', ['sync-manager-specialist', 'security-reviewer'])
-@pytest.mark.parametrize('shape', ['small-rework', 'test-only', 'spec-only', 'run-commands'])
-def test_specialist_rework_explicit_small_can_use_inkling(specialist, shape):
-    brief = f'MODE: REWORK\nSPECIALIST: {specialist}\nWORK_SHAPE: {shape}'
-    assert pick('hd-builder', brief=brief, meter=Meter(codex=(True, 'ok'), claude=(True, 'ok'))).model == INK
-
-
-def test_p0_lockout_stays_protected_even_if_small():
-    brief = 'PRIORITY: P0\nWORKSTREAM: save-lockout\nSPECIALIST: sync-manager-specialist\nWORK_SHAPE: small-rework'
-    assert pick('hd-builder', brief=brief, meter=Meter(codex=(True, 'ok'), claude=(True, 'ok'))).model == TERRA
-    assert pick('hd-builder', brief=brief, meter=Meter(claude=(True, 'ok'))).model == SONNET
 
 
 @pytest.mark.parametrize('spark, live, reason', [(True, 10, 'spark_full'), (False, 0, 'spark_unavailable')])
@@ -225,55 +206,113 @@ def test_unknown_is_not_pressure_that_authorizes_preemption():
     assert pick('hd-builder', 'sol', 'PRIORITY: P0', meter=Meter(codex=(False, 'over_budget burn=3 ceiling=2'))).preempt == (SOL, 'codex')
 
 
-def test_pm_offer_never_for_proof_qa_queue_replay_pins_or_p0():
-    m = Meter(pm=(True, 'burn=0.5 ceiling=1'))
-    assert pick('claude', brief='MODE: hourly', meter=m).offer
-    assert not pick('hd-proof-qa', meter=m).offer
-    assert not pick('claude', 'terra', 'MODE: hourly', meter=m).offer
-    assert not pick('claude', brief='PRIORITY: P0\nMODE: heartbeat', meter=m).offer
-    request = Request('claude', 'auto', 1, 'MODE: hourly', {})
-    assert not decide(request, m, {}, lambda _: False, 10, offer=False, spark_throughput=fast_spark).offer
-
-
 URGENT_OFFER_ROLES = ('hd-investigator', 'customer-artifact-investigator', 'e2e-failure-investigator',
                       'ci-repair-agent', 'pm-admission-reviewer')
+# PM in-process is the last pool for EVERY auto launch (Rajiv ts 1796217634.005349), not a role allow-list.
+OFFER_ROLES = (*URGENT_OFFER_ROLES, 'hd-builder', 'hd-planner', 'hd-proof-qa', 'remote-qa-runner', 'remote-test-runner',
+               'qa-tester', 'cleanup-pr-runner', 'claude')
 PM_HEADROOM = Meter(pm=(True, 'burn=0.5 ceiling=1'))
 
 
-@pytest.mark.parametrize('role', URGENT_OFFER_ROLES)
-def test_urgent_roles_get_pm_offer_when_pools_full_and_pm_has_headroom(role):
-    d = pick(role, meter=PM_HEADROOM, spark=False)
+@pytest.mark.parametrize('role', OFFER_ROLES)
+@pytest.mark.parametrize('brief', ['', 'PRIORITY: P0', 'PRIORITY: P1\nWORKSTREAM: save-lockout'])
+def test_pm_in_process_is_the_last_pool_for_every_auto_role_when_pm_has_headroom(role, brief):
+    d = pick(role, brief=brief, meter=PM_HEADROOM, spark=False)
     assert (d.model, d.offer, d.refused, d.preempt) == (None, 'burn=0.5 ceiling=1', False, None)
 
 
-@pytest.mark.parametrize('role', URGENT_OFFER_ROLES)
-def test_urgent_roles_stay_queued_when_pm_burn_is_over(role):
+@pytest.mark.parametrize('role', OFFER_ROLES)
+def test_roles_queue_when_pm_burn_is_over(role):
     over = Meter(pm=(False, 'over_budget burn=3 ceiling=2'))
     for meter in (over, Meter()):  # over budget, or no PM meter reading at all
         d = pick(role, meter=meter, spark=False)
         assert (d.model, d.offer, d.refused) == (None, '', False)
 
 
-@pytest.mark.parametrize('role', URGENT_OFFER_ROLES)
-def test_urgent_roles_launch_normally_when_a_pool_has_headroom(role):
+@pytest.mark.parametrize('role', OFFER_ROLES)
+def test_roles_launch_normally_when_a_pool_has_headroom(role):
     usable = dict.fromkeys(('claude', 'ultra', 'codex', 'grok', 'opencode', 'sarvam'), (True, 'burn=1 ceiling=2'))
     d = pick(role, meter=Meter(pm=(True, 'burn=0.5 ceiling=1'), **usable))
     assert d.model and not d.offer
 
 
-@pytest.mark.parametrize('role', URGENT_OFFER_ROLES)
-def test_urgent_role_offer_is_still_denied_for_pins_p0_destructive_and_queue_replay(role):
+@pytest.mark.parametrize('role', OFFER_ROLES)
+def test_pm_offer_is_denied_only_for_pins_destructive_briefs_and_queue_replay(role):
     assert not pick(role, 'terra', meter=PM_HEADROOM, spark=False).offer
-    assert not pick(role, brief='PRIORITY: P0', meter=PM_HEADROOM, spark=False).offer
     assert not pick(role, brief='MODE: cleanup', meter=PM_HEADROOM, spark=False).offer
     assert not decide(Request(role, 'auto', 1, '', {}), PM_HEADROOM, {}, lambda _: False, 10, offer=False,
                       spark_throughput=fast_spark).offer
 
 
-@pytest.mark.parametrize('role', ['hd-builder', 'hd-planner', 'hd-proof-qa', 'remote-qa-runner', 'remote-test-runner', 'qa-tester'])
-def test_builders_planners_and_qa_never_get_pm_offer(role):
-    d = pick(role, meter=PM_HEADROOM, spark=False)
-    assert (d.model, d.offer, d.refused) == (None, '', False)
+def test_priority_comes_from_the_header_then_the_p0_identity_then_the_default():
+    prio = lambda brief, role='hd-builder', env=None: Request(role, 'auto', 1, brief, env or {}).priority
+    assert prio('PRIORITY: P1') == 'P1' and prio('MODE: REWORK\nPR: #1\npriority: p0\n') == 'P0'
+    assert prio('') == 'P2' and prio('PRIORITY: P9') == 'P2'  # unknown is P2, never guessed higher
+    assert prio('PRIORITY: P3', env={'PROXY_AGENT_CAP_OVERRIDE': 'P0:14600'}) == 'P0'
+    assert prio('', 'cleanup-pr-runner') == 'P3' and prio('MODE: heartbeat', 'claude') == 'P3'  # housekeeping
+
+
+def test_all_pools_full_a_p0_p1_or_p2_launch_asks_to_preempt_a_strictly_lower_lane_p3_never():
+    full = Meter(pm=(False, 'over_budget burn=3 ceiling=2'))  # every pool, PM included, is at capacity
+    for brief in ('PRIORITY: P0', 'PRIORITY: P1', 'PRIORITY: P2', ''):
+        d = pick('hd-builder', brief=brief, meter=full, live={'spark': 10})
+        assert (d.model, d.offer, d.preempt) == (None, '', (INK, 'spark')), brief
+        assert d.preempt_pools[0] == 'spark' and set(d.preempt_pools) >= {'claude', 'codex'}
+    # P3/housekeeping has nothing strictly lower, so it queues instead of asking.
+    assert pick('hd-builder', brief='PRIORITY: P3', meter=full, live={'spark': 10}).preempt is None
+    assert pick('cleanup-pr-runner', brief='MODE: sweep', meter=full, live={'spark': 10}).preempt is None
+
+
+def test_only_a_full_pool_can_be_freed_unknown_cooldown_and_health_failures_do_not_authorize_it():
+    unknown = Meter(**dict.fromkeys(('claude', 'ultra', 'codex', 'grok', 'opencode', 'sarvam', 'pm'), (False, 'cache_missing_or_stale')))
+    assert not pick('hd-builder', brief='PRIORITY: P1', meter=unknown, spark=False).preempt
+    d = pick('hd-builder', brief='PRIORITY: P1', meter=unknown, live={'spark': 10})  # Spark itself is full: free that pool only
+    assert (d.preempt, d.preempt_pools) == ((INK, 'spark'), ('spark',))
+
+
+def test_pm_in_process_is_offered_before_any_lane_is_preempted():
+    d = pick('hd-builder', brief='PRIORITY: P1', meter=PM_HEADROOM, live={'spark': 10})
+    assert d.offer and not d.preempt
+    replay = decide(Request('hd-builder', 'auto', 1, 'PRIORITY: P1', {}), PM_HEADROOM, {'spark': 10}, lambda _: True, 10, offer=False,
+                    spark_throughput=fast_spark)
+    assert replay.preempt == (INK, 'spark') and not replay.offer  # a queue replay cannot take an offer, so it may preempt
+
+
+def test_launcher_asks_the_helper_to_stop_a_strictly_lower_lane_in_every_full_pool(tmp_path, monkeypatch):
+    seen = []
+    monkeypatch.setattr(launcher.subprocess, 'run', lambda command, **kw: seen.append((command, kw)) or SimpleNamespace(returncode=3))
+    args = parse(['hd-builder', str(tmp_path / 'brief.md')], {'PROXY_AGENT_NAME': 'incoming'})
+    args.original = tmp_path / 'brief.md'
+    req = Request('hd-builder', 'auto', 1, 'PRIORITY: P1', {})
+    decision = SimpleNamespace(preempt=(INK, 'spark'), preempt_pools=('spark', 'claude'))
+    assert launcher.preempt(args, req, {'PROXY_PREEMPT_WAIT_S': '7'}, decision) is False  # rc 3: nothing lower, the launch queues
+    command, kw = seen[0]
+    assert command[command.index('--for-priority') + 1] == 'P1' and command[command.index('--pool-full') + 1] == 'spark,claude'
+    assert command[command.index('--wait') + 1] == '7' and '--override' not in command and kw['env']['PROXY_AGENT_PREEMPT'] == '1'
+    req = Request('hd-builder', 'auto', 1, 'PRIORITY: P1', {'PROXY_AGENT_CAP_OVERRIDE': 'P0:14600'})
+    seen.clear()
+    launcher.preempt(args, req, {'PROXY_AGENT_CAP_OVERRIDE': 'P0:14600'}, decision)
+    command = seen[0][0]
+    assert command[command.index('--for-priority') + 1] == 'P0' and command[command.index('--override') + 1] == 'P0:14600'
+
+
+def test_choose_preempts_once_then_readmits(tmp_path, monkeypatch):
+    args = parse(['hd-builder', str(tmp_path / 'brief.md')], {'PROXY_AGENT_NAME': 'incoming'})
+    args.original = tmp_path / 'brief.md'
+    req = Request('hd-builder', 'auto', 1, 'PRIORITY: P1', {})
+    full = SimpleNamespace(model=None, offer='', refused=False, preempt=(INK, 'spark'), preempt_pools=('spark',), reasons=())
+    free = SimpleNamespace(model=INK, offer='', refused=False, preempt=None, preempt_pools=(), reasons=())
+    decisions, asked = [full, full, free], []
+    monkeypatch.setattr(launcher, 'evaluate', lambda *_a, **_k: decisions.pop(0))
+    monkeypatch.setattr(launcher, 'spark_health', lambda _e: lambda _m: True)
+    monkeypatch.setattr(launcher, 'preempt', lambda *a: asked.append(a[3]) or True)
+    d = launcher.choose(args, req, {}, tmp_path / 'runs/.v2-admission/incoming.json')
+    assert d.model == INK and asked == [full]
+    decisions[:] = [full, full, full]
+    asked.clear()
+    monkeypatch.setattr(launcher, 'preempt', lambda *a: asked.append(a[3]) or False)  # nothing strictly lower: stays queued
+    d = launcher.choose(args, req, {}, tmp_path / 'runs/.v2-admission/incoming.json')
+    assert d.model is None and d.preempt and len(asked) == 1
 
 
 def test_pm_offer_damping_counts_live_pm_offers_not_a_static_cap(tmp_path):
@@ -492,11 +531,10 @@ def test_return_codes_keep_offer_queue_and_refusal_distinct(tmp_path, monkeypatc
 
 
 @pytest.mark.parametrize('role, pm_ok, expected_rc, label', [
-    *[(role, True, 73, 'IN_PROCESS_AVAILABLE') for role in URGENT_OFFER_ROLES],
-    *[(role, False, 74, 'NO_CAPACITY') for role in (*URGENT_OFFER_ROLES, 'hd-builder', 'hd-planner')],
-    *[(role, True, 74, 'NO_CAPACITY') for role in ('hd-builder', 'hd-planner', 'hd-proof-qa')],
+    *[(role, True, 73, 'IN_PROCESS_AVAILABLE') for role in OFFER_ROLES],
+    *[(role, False, 74, 'NO_CAPACITY') for role in OFFER_ROLES],
 ])
-def test_launcher_rc_73_for_urgent_roles_only_while_pm_burn_has_headroom(tmp_path, monkeypatch, capsys, role, pm_ok,
+def test_launcher_rc_73_for_every_auto_role_while_pm_burn_has_headroom_else_74(tmp_path, monkeypatch, capsys, role, pm_ok,
                                                                         expected_rc, label):
     brief = tmp_path / 'brief.md'
     brief.write_text('MODE: investigate\n')
@@ -741,6 +779,123 @@ def test_recorded_launch_shapes_with_controlled_availability(record, replay, tmp
             assert pool_of(v2_model) in {'codex', 'ultra', 'opencode', 'sarvam'}
     else:
         assert v2_rc in {73, 74, 75, 76}
+
+
+def lane_fixture(tmp_path, monkeypatch):
+    """A real PM checkout (with an origin) and a lane worktree root; returns (repo, root, git)."""
+    repo, remote, root = (tmp_path / p for p in ('pm-checkout', 'origin.git', 'lanes'))
+    repo.mkdir()
+    git = launcher.git
+    git(tmp_path, 'init', '--bare', str(remote))
+    git(repo, 'init', '-b', 'main')
+    git(repo, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@invalid', 'commit', '--allow-empty', '-m', 'fixture')
+    git(repo, 'remote', 'add', 'origin', str(remote))
+    git(repo, 'push', 'origin', 'HEAD:refs/heads/main')
+    for key, value in {'PM_REPO': repo, 'WORKTREES': root, 'MIRROR': root / '.source.git'}.items():
+        monkeypatch.setattr(launcher, key, value)
+    return repo, root, git
+
+
+PM_LANE_ROLES = ('customer-artifact-investigator', 'mop-main-repair', 'pm-ops-tooling', 'pm-admission-reviewer', 'growth')
+DEV_LANE_ROLES = ('hd-builder', 'hd-planner', 'hd-proof-qa', 'hd-investigator', 'remote-qa-runner')
+
+
+@pytest.mark.parametrize('role', (*PM_LANE_ROLES, *DEV_LANE_ROLES))
+def test_every_lane_type_gets_its_own_worktree_and_the_pm_checkout_is_never_touched(tmp_path, monkeypatch, role):
+    repo, root, git = lane_fixture(tmp_path, monkeypatch)
+    brief = 'PR: #5\nBRANCH: docs/13979-lcs-receipt\n'  # a PM role must not resolve or check out a branch in the PM checkout
+    args = parse([role, str(tmp_path / 'brief.md'), '--cwd', str(repo)], {'PROXY_AGENT_NAME': 'lane-' + role[:12]})
+    req = Request(role, 'auto', 1, brief, {})
+    assert req.pm_role == (role in PM_LANE_ROLES)
+    if not req.pm_role:
+        monkeypatch.setattr(launcher, 'requested_branch', lambda _b: None)  # the dev branch lookup needs GitHub; not under test
+    lane = launcher.cwd_for(args, req)
+    launcher.refuse_pm_checkout(lane)
+    assert lane == root / args.name and lane != repo.resolve() and repo.resolve() not in lane.resolve().parents
+    assert git(lane, 'rev-parse', '--show-toplevel') == str(lane.resolve()) != str(repo.resolve())
+    assert git(repo, 'branch', '--show-current') == 'main'
+
+
+def test_refuse_pm_checkout_covers_the_checkout_its_subdirectories_and_symlinks(tmp_path, monkeypatch):
+    repo, root, _git = lane_fixture(tmp_path, monkeypatch)
+    (repo / 'sub').mkdir()
+    (tmp_path / 'alias').symlink_to(repo)
+    for cwd in (repo, repo / 'sub', tmp_path / 'alias', tmp_path / 'alias/sub', repo / '..' / repo.name):
+        with pytest.raises(launcher.Refusal, match='LANE_CWD_IS_PM_CHECKOUT') as exc:
+            launcher.refuse_pm_checkout(cwd)
+        assert exc.value.rc == 2
+    launcher.refuse_pm_checkout(root / 'proxy-lane')  # a lane worktree is fine
+
+
+@pytest.mark.parametrize('dry_run', [False, True])
+def test_start_refuses_to_run_a_lane_in_the_pm_checkout(tmp_path, monkeypatch, capsys, dry_run):
+    repo, root, _git = lane_fixture(tmp_path, monkeypatch)
+    brief = tmp_path / 'brief.md'
+    brief.write_text('ISSUE: none\n')
+    env = {'PROXY_AGENT_RUN_STATE_DIR': str(tmp_path / 'runs')}
+    args = parse(['customer-artifact-investigator', str(brief), '--out', str(tmp_path / 'result.md'), *(['--dry-run'] if dry_run else [])],
+                 {'PROXY_AGENT_NAME': 'proxy-lane-a'})
+    req = Request('customer-artifact-investigator', 'auto', 1, brief.read_text(), env)
+    reserved = []
+    for name, value in {'host_gate': lambda _e: None, 'state': lambda *_a, **_k: SimpleNamespace(returncode=0),
+                        'choose': lambda *_a, **_k: SimpleNamespace(refused=False, offer='', model=TERRA, preempt=None, reasons=()),
+                        'cwd_for': lambda *_a: repo, 'agent_doc': lambda *_a: brief,
+                        'review': lambda _a, action: reserved.append(action) or ''}.items():
+        monkeypatch.setattr(launcher, name, value)
+    if dry_run:  # a dry run reports the lane's own worktree, never the PM checkout
+        assert launcher.start(args, req, [], []) == 0
+        assert f'"cwd": "{root / args.name}"' in capsys.readouterr().err
+        return
+    with pytest.raises(launcher.Refusal, match='LANE_CWD_IS_PM_CHECKOUT') as exc:
+        launcher.start(args, req, [], [])
+    assert exc.value.rc == 2 and 'reserve' not in reserved  # nothing was reserved or staged for it
+
+
+def test_resuming_a_lane_whose_stored_cwd_is_the_pm_checkout_is_refused(tmp_path, monkeypatch):
+    import proxy_dispatch
+    repo, root, _git = lane_fixture(tmp_path, monkeypatch)
+    brief = tmp_path / 'brief.md'
+    brief.write_text('ISSUE: none\n')
+    monkeypatch.setattr(proxy_dispatch, 'route', lambda argv, _env: ('v2', argv))
+    stored = {'cwd': str(repo)}
+    monkeypatch.setattr(launcher, 'state', lambda *_a, **_k: SimpleNamespace(stdout=launcher.shlex.join([
+        'TYPE=customer-artifact-investigator', f"CWD={stored['cwd']}", f'PROMPT_FILE={brief}', f'PROXY_RESUME_ORIGINAL={brief}', 'PM_ROLE=1'])))
+    args = parse(['--resume', 'proxy-old-pm-lane', '--model', TERRA], {})
+    with pytest.raises(launcher.Refusal, match='LANE_CWD_IS_PM_CHECKOUT'):
+        launcher.hydrate(args, {})
+    stored['cwd'] = str(root / 'proxy-old-pm-lane')  # a lane that already lives in its own worktree resumes as before
+    assert launcher.hydrate(parse(['--resume', 'proxy-old-pm-lane', '--model', TERRA], {}), {}).role == 'customer-artifact-investigator'
+
+
+@pytest.mark.parametrize('check_rc', [0, 76])
+def test_review_cap_check_still_runs_before_an_offer_and_an_offer_reserves_nothing(tmp_path, monkeypatch, capsys, check_rc):
+    brief = tmp_path / 'brief.md'
+    brief.write_text('PR: #101\n')
+    meter, now = tmp_path / 'burn.json', time.time()
+    meter.write_text(json.dumps({'version': 1, 'generated_at': now, 'max_age_seconds': 600, 'pools': {
+        'pm': {'observed_at': now, 'burn': 1, 'budget': 10, 'per_lane_rate': 0.1}}}))
+    for key, value in {'PROXY_AGENT_RUN_STATE_DIR': str(tmp_path / 'runs'), 'PROXY_AGENT_STATE_DIR': str(tmp_path),
+                       'PROXY_BURN_V2_CACHE': str(meter), 'SPARK_PROXY_CAP': '0', 'PROXY_AGENT_DRY_RUN': '0',
+                       'PROXY_LAUNCHER_QUEUE_REPLAY': '0', 'PROXY_AGENT_PREEMPT': '0'}.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(launcher, 'HOME', tmp_path)
+    monkeypatch.setattr(launcher, 'host_gate', lambda _: None)
+    monkeypatch.setattr(launcher, 'live_pools', lambda *_a, **_kw: {})
+    monkeypatch.delenv('PROXY_AGENT_NAME', raising=False)
+    monkeypatch.setattr(launcher, 'lane_running', lambda *_a: '')
+    monkeypatch.setattr(launcher, 'state', lambda *_a, **_kw: SimpleNamespace(returncode=0))
+    actions = []
+
+    def cap(_args, action):
+        actions.append(action)
+        if check_rc:
+            raise launcher.Refusal(76, 'REVIEW_CAP_REFUSED_OR_UNAVAILABLE')
+        return ''
+
+    monkeypatch.setattr(launcher, 'review', cap)
+    rc = launcher.main(['pm-admission-reviewer', str(brief), '--model', 'auto'])
+    out, err = capsys.readouterr()
+    assert actions == ['check'] and (rc, 'IN_PROCESS_AVAILABLE' in out + err) == ((76, False) if check_rc else (73, True))
 
 
 def test_tmux_session_target_never_names_window_index():

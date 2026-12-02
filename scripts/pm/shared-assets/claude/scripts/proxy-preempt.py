@@ -37,6 +37,12 @@ agent"). Behaviour:
     anything else (dirty, nothing unpushed, protected/detached branch, no worktree found) is left exactly as it is. The relaunch row is
     CAPACITY_WAIT with the victim's brief, type, env and model args (its launch spec), and a PREEMPTED line goes to proxy-cap-overrides.log.
 
+V2 mode (`--for-priority P0..P3`, passed only by proxy-launcher-v2 through proxy_preempt_adapter.py; Rajiv C0ALZJHGE49 thread 1795941578.477919,
+ts 1796217634.005349, launcher simplification): the P0-only gate above is replaced by "any launch may preempt a STRICTLY lower one". A victim must rank
+below the incoming priority (P1 stops P2/P3, P2 stops P3, P3 stops nothing; an equal or higher lane is never touched, so lanes cannot thrash),
+unknown-priority lanes stay protected except housekeeping roles (P3), ties among victims go to the OLDEST lane, and `--pool-full` may name several
+comma-separated pools. Custody, fence, relaunch obligation, WIP push and SIGTERM are the same steps as for a P0. Without the flag nothing changes.
+
 Never signals anything but the one chosen `claude -p --name <victim>` process. --dry-run selects and prints: it sends no signal and
 writes no stop file, log line or obligation (its lease-CLI reads are the tool's own list/queue/pending reads). The pm-ops CLI is
 PROXY_AGENT_PM_OPS_CLI (same contract as proxy-run-state.py) and the lease CLI is PROXY_PREEMPT_LEASE_CLI, so tests stub both.
@@ -88,6 +94,7 @@ OVERRIDE_P0 = re.compile(r'^P0:[0-9]+$')
 BRIEF_P0 = re.compile(r'^\s*(?:PRIORITY|priority)\s*:\s*P0(?:$|\s)')
 BRIEF_PRIO = re.compile(r'^\s*priority\s*:\s*(P[0-3])\b', re.I | re.M)
 ADMISSION = re.compile(r'12b|admission', re.I)
+HOUSEKEEPING = frozenset({'cleanup-pr-runner', 'pm-triage-agent', 'pm-backlog-promoter'})  # no header/label: P3 under --for-priority
 # A LIVE descendant process of the target that is a remote-box tool or a push means the lane is inside that effect right now.
 # These are matched against process command lines (the process table), never against a lane's log or transcript.
 PROC_BOX = re.compile(r'remote-(?:test|browser|qa)-box|remote-qa-runner|remote-test-runner|rtb-pool-lease|hcloud\s+server', re.I)
@@ -381,10 +388,11 @@ def near_completion(manifest, now):
     return 0 <= started + expected - now <= NEAR_END_S
 
 
-def candidates(lanes, launch_name, scope_pool, labels_cmd, now, capped_only=False):
+def candidates(lanes, launch_name, scope_pool, labels_cmd, now, capped_only=False, below=None):
     """(ordered victim candidates, skipped). skipped = [(name, reason)]. Candidates are registered, live, in scope, de-duplicated
     by name, ordered worst priority first then youngest first. capped_only: only the total cap is full, so a victim must be a
-    capped role (stopping any other lane frees no total slot). Custody is NOT decided here: see holds_for."""
+    capped role (stopping any other lane frees no total slot). below: V2 mode, the incoming launch's rank; only a STRICTLY lower lane is a
+    candidate, scope_pool may list several pools, and ties go to the oldest lane. Custody is NOT decided here: see holds_for."""
     skipped, cands, seen = [], [], set()
     for lane in lanes:
         name = lane['name']
@@ -394,7 +402,7 @@ def candidates(lanes, launch_name, scope_pool, labels_cmd, now, capped_only=Fals
         if name == launch_name:
             skipped.append((name, 'launcher'))
             continue
-        if scope_pool and lane['pool'] != scope_pool:
+        if scope_pool and lane['pool'] not in scope_pool.split(','):
             continue
         manifest = manifest_of(name)
         if manifest is None:
@@ -409,11 +417,16 @@ def candidates(lanes, launch_name, scope_pool, labels_cmd, now, capped_only=Fals
             skipped.append((name, 'admission_review'))
             continue
         prio, source = lane_priority(manifest, labels_cmd)
+        if prio is None and below is not None and rtype in HOUSEKEEPING:
+            prio, source = 'P3', 'housekeeping'
         if prio is None:
             skipped.append((name, 'unknown_priority'))
             continue
         if prio == 'P0':
             skipped.append((name, 'p0'))
+            continue
+        if below is not None and RANK[prio] <= below:
+            skipped.append((name, 'not_lower'))
             continue
         if lane['pid'] is None:
             skipped.append((name, 'no_pid'))
@@ -438,7 +451,10 @@ def candidates(lanes, launch_name, scope_pool, labels_cmd, now, capped_only=Fals
             continue
         cands.append({**lane, 'type': rtype, 'priority': prio, 'source': source, 'manifest': manifest,
                       'started': str(manifest.get('started_at') or '')})
-    cands.sort(key=lambda c: (RANK[c['priority']], c['started'], c['name']), reverse=True)
+    if below is None:
+        cands.sort(key=lambda c: (RANK[c['priority']], c['started'], c['name']), reverse=True)
+    else:  # lowest priority first, oldest first among equals (a lane with no start time is not treated as old)
+        cands.sort(key=lambda c: (-RANK[c['priority']], c['started'] == '', c['started'], c['name']))
     return cands, skipped
 
 
@@ -491,7 +507,7 @@ def relaunch_spec(victim):
     return spec
 
 
-def record_obligation(victim, launcher, p0, now):
+def record_obligation(victim, launcher, p0, now, prio='P0'):
     """Persist the pm-ops `proxy_relaunch` CAPACITY_WAIT obligation BEFORE any signal. Returns its integer id, or None when it was not persisted."""
     mf = victim['manifest']
     extra = []
@@ -502,12 +518,14 @@ def record_obligation(victim, launcher, p0, now):
     evidence = {'preempted': victim['name'], 'type': victim['type'], 'model': victim['model'], 'priority': victim['priority'],
                 'brief': mf.get('brief') or mf.get('original_brief'), 'out': mf.get('out'), 'cwd': mf.get('cwd'),
                 'for_launch': launcher, 'p0': p0, 'at': iso(now), 'relaunch': relaunch_spec(victim)}
+    if prio != 'P0':
+        evidence['for_priority'] = prio
     args = ['obligation-upsert', '--kind', 'proxy_relaunch', '--severity', 'high', '--target-type', 'proxy',
             '--target-id', victim['name'], '--owner', 'pm', '--horizon', 'hourly',
             '--title', 'Relaunch preempted proxy ' + victim['name'],
-            '--blocker', f'CAPACITY_WAIT: preempted for P0 {p0}; relaunch when its pool has a free slot',
-            '--action', f"Relaunch {victim['name']} ({victim['type']}, {victim['priority']}) from its brief after P0 {p0} "
-                        'is running: it was stopped for P0 preemption', *extra, '--evidence-json', json.dumps(evidence), '--print-id']
+            '--blocker', f'CAPACITY_WAIT: preempted for {prio} {p0}; relaunch when its pool has a free slot',
+            '--action', f"Relaunch {victim['name']} ({victim['type']}, {victim['priority']}) from its brief after {prio} {p0} "
+                        f'is running: it was stopped for {prio} preemption', *extra, '--evidence-json', json.dumps(evidence), '--print-id']
     try:
         done = subprocess.run([sys.executable, PM_OPS_CLI, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=20)
     except (OSError, subprocess.SubprocessError):
@@ -650,6 +668,8 @@ def main(argv=None, env=None, ps_text=None, killer=os.kill, alive=_alive, sleep=
     ap.add_argument('--brief', default='', help='ROLE_BRIEF of the launch (a first line `PRIORITY: P0` also marks a P0)')
     ap.add_argument('--total-cap', default='', help='PROXY_AGENT_TOTAL_CAP in force for the launch')
     ap.add_argument('--pool-full', default='', help='launcher authority: this pool is at its cap (skips the own cap check; rc 0 = a slot is free, 3/4 = none)')
+    ap.add_argument('--for-priority', default='', choices=['', 'P0', 'P1', 'P2', 'P3'],
+                    help='launcher authority (V2): priority of the launch; replaces the P0-only gate, victims must rank STRICTLY lower, oldest first')
     ap.add_argument('--wait', type=int, default=int(env.get('PROXY_PREEMPT_WAIT_S', '120') or 120))
     ap.add_argument('--dry-run', '--dry', action='store_true')
     args = ap.parse_args(argv)
@@ -670,11 +690,18 @@ def main(argv=None, env=None, ps_text=None, killer=os.kill, alive=_alive, sleep=
         except OSError:
             first = ''
     p0_issue = args.override.split(':', 1)[1] if OVERRIDE_P0.match(args.override) else ''
-    if not (p0_issue or BRIEF_P0.match(first)):
-        print('PREEMPT not_p0')
-        return no_slot
-    p0 = p0_issue or 'brief'
-    p0_label = args.override if p0_issue else f'launch:{args.launch_name or "?"}'
+    incoming = args.for_priority
+    if incoming:
+        below = RANK[incoming]
+        p0 = p0_issue or args.launch_name or incoming  # the launch's identity in logs and the relaunch row
+        p0_label = args.override if p0_issue else f'{incoming}:{args.launch_name or "?"}'
+    else:
+        below = None
+        if not (p0_issue or BRIEF_P0.match(first)):
+            print('PREEMPT not_p0')
+            return no_slot
+        p0 = p0_issue or 'brief'
+        p0_label = args.override if p0_issue else f'launch:{args.launch_name or "?"}'
 
     def get_ps():  # ps_text: a fixed string, or a callable re-read before each custody check (tests); None = the real ps
         if callable(ps_text):
@@ -715,7 +742,7 @@ def main(argv=None, env=None, ps_text=None, killer=os.kill, alive=_alive, sleep=
         print(line.split(' ', 1)[1])
         return 3
 
-    cands, skipped = candidates(lanes, args.launch_name, pool if pool_full else '', labels_cmd, now, capped_only=not pool_full)
+    cands, skipped = candidates(lanes, args.launch_name, pool if pool_full else '', labels_cmd, now, capped_only=not pool_full, below=below)
     if not cands:
         return refuse('nothing_preemptible', skipped)
     try:
@@ -726,13 +753,13 @@ def main(argv=None, env=None, ps_text=None, killer=os.kill, alive=_alive, sleep=
     if victim is None:
         return refuse('nothing_preemptible', skipped)
     desc = (f"victim={victim['name']} type={victim['type']} model={victim['model']} priority={victim['priority']} "
-            f"source={victim['source']} for={launcher} p0={p0} {why}")
+            f"source={victim['source']} for={launcher} p0={p0} {why}" + (f' for_priority={incoming}' if incoming else ''))
     if args.dry_run:
         print(f'PREEMPT_PLAN {desc}')
         return 0
 
     # (1) custody first: nothing is signalled unless the relaunch obligation is persisted and has an id.
-    oid = record_obligation(victim, launcher, p0, now)
+    oid = record_obligation(victim, launcher, p0, now, incoming or 'P0')
     if oid is None:
         return refuse(f"custody_not_persisted victim={victim['name']}", skipped)
     # (2) FENCE the lane (name + run id), CTO ts 1795441848.817099: from here it cannot START a box lease, a box action or a push (proxy-fence.py is

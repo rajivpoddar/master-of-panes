@@ -3,6 +3,9 @@
 
 This is a fresh subprocess. Suppress its fallback consultation of V1 static
 caps, not its priority, live-incumbent, preemption-fence or lease checks.
+
+The launcher passes `--pool-full a,b,..` (every full pool the launch can use) and `--for-priority Pn`; the helper then stops the
+lowest-priority live lane STRICTLY lower than Pn (oldest first among equals) after pushing its WIP, or exits 3 and the launch queues.
 """
 import importlib.util
 from pathlib import Path

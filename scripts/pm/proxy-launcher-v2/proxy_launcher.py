@@ -318,15 +318,19 @@ def team_rotation_preview(env, *, name='', ps_text=None):
     return Burn(env).team_rotation_preview(live.get('claude', 0))
 
 
-def preempt(args, req, env, plan):
-    model, pool = plan
+def preempt(args, req, env, decision):
+    """Free one slot for this launch by stopping the lowest-priority live lane STRICTLY lower than it (any priority may ask).
+
+    The helper owns the choice and every safety step (custody, fence, relaunch obligation, WIP push, then SIGTERM). rc 0 = a
+    slot is free; anything else (nothing strictly lower, custody held) leaves the launch queued, so equal priorities never thrash.
+    """
+    model, pool = decision.preempt
     command = [*PY, helper('proxy_preempt_adapter.py'), '--launch-name', args.name, '--model', model,
-               '--pool-full', pool, '--brief', str(args.original), '--wait', env.get('PROXY_PREEMPT_WAIT_S', '120')]
+               '--pool-full', ','.join(decision.preempt_pools or (pool,)), '--for-priority', req.priority,
+               '--wait', env.get('PROXY_PREEMPT_WAIT_S', '120')]
     override = env.get('PROXY_AGENT_CAP_OVERRIDE', '')
     if re.fullmatch(r'P0:\d+', override):
         command += ['--override', override]
-    elif not re.match(r'^PRIORITY:\s*P0\b', req.brief):
-        return False  # do not let the legacy helper mistake an identity it cannot prove for preemption authority
     return subprocess.run(command, env={**env, 'PROXY_AGENT_PREEMPT': '1'}, timeout=200).returncode == 0
 
 
@@ -416,15 +420,24 @@ def release_dead_holder(holder, branch):
         raise Refusal(2, 'BRANCH_LOCKED ' + str(holder))
 
 
+def refuse_pm_checkout(cwd):
+    """No lane of any type runs inside the PM checkout: a lane there can switch the PM's branch under it (Rajiv D0AMF0XE6TS ts 1796218017.064269)."""
+    try:
+        path, pm = Path(cwd).resolve(), PM_REPO.resolve()
+    except (OSError, RuntimeError):
+        raise Refusal(2, 'LANE_CWD_UNVERIFIED ' + str(cwd))
+    if path == pm or pm in path.parents:
+        raise Refusal(2, f'LANE_CWD_IS_PM_CHECKOUT cwd={cwd}')
+
+
 def cwd_for(args, req):
     if args.resume:
         return args.cwd
-    if req.pm_role:
-        return PM_REPO.resolve(strict=True)
-    src = (args.cwd or PM_REPO).resolve(strict=True)
+    # Every lane, PM roles included, gets its own worktree; none is ever handed the PM checkout. A PM role keeps ignoring --cwd.
+    src = (PM_REPO if req.pm_role else args.cwd or PM_REPO).resolve(strict=True)
     # An explicit cwd can refer to a registered worktree in the app repo, not
     # another checkout whose origin/main and settings we haven't vouched for.
-    if git(src, 'rev-parse', '--path-format=absolute', '--git-common-dir') != git(PM_REPO, 'rev-parse', '--path-format=absolute', '--git-common-dir'):
+    if not req.pm_role and git(src, 'rev-parse', '--path-format=absolute', '--git-common-dir') != git(PM_REPO, 'rev-parse', '--path-format=absolute', '--git-common-dir'):
         # V1 callers also pass the dedicated clone; use the canonical repo only
         # for that exact legacy path, never execute inside the mutable clone.
         legacy = {str((PM_REPO.parent / name).resolve()) for name in ('heydonna-app-proxy', 'heydonna-app-proxy2')}
@@ -437,7 +450,7 @@ def cwd_for(args, req):
     path = WORKTREES / args.name
     if path.exists() or path.is_symlink():
         raise Refusal(2, 'worktree_exists_use_resume')
-    branch = requested_branch(req.brief)
+    branch = None if req.pm_role else requested_branch(req.brief)  # a PM role starts detached at origin/main and fetches what it needs
     # Keep both the checkout and linked Git administrative state inside the
     # existing /tmp write fence. Never write branch custody to the PM checkout.
     with lock(WORKTREES / '.source.lock'):
@@ -545,7 +558,8 @@ def hydrate(args, env):
         data = dict(word.split('=', 1) for word in shlex.split(state(args, 'resume', capture_out=True).stdout))
         args.role, args.cwd, args.brief, args.original = data['TYPE'], Path(data['CWD']), Path(data['PROMPT_FILE']), Path(data['PROXY_RESUME_ORIGINAL'])
         args.pm_role = data['PM_ROLE'] == '1'
-        if not args.pm_role and args.cwd != WORKTREES / args.name:
+        refuse_pm_checkout(args.cwd)
+        if args.cwd != WORKTREES / args.name:
             raise Refusal(2, 'legacy_resume_requires_v1')
     args.brief = args.brief.resolve(strict=True)
     args.original = args.original.resolve(strict=True)
@@ -580,7 +594,7 @@ def choose(args, req, env, reservation, *, allow_preempt=True):
     if allow_preempt and d.preempt and not args.dry_run and env.get('PROXY_AGENT_PREEMPT', '1') != '0':
         with lock(reservation.parent / 'preempt.lock'):
             d = admit(False)
-            if d.preempt and preempt(args, req, env, d.preempt):
+            if d.preempt and preempt(args, req, env, d):
                 d = admit(False)
     return d
 
@@ -590,7 +604,7 @@ def stage_job(args, req, model, cwd, out, receipt):
                'PROXY_AGENT_RUN_STATE_DIR', 'PROXY_AGENT_STATE_DIR', 'PROXY_AGENT_DISK_WATCH', 'PROXY_AGENT_DISK_LOW_KIB',
                'PROXY_AGENT_DISK_WATCH_S', 'PROXY_AGENT_INKLING_FENCE', 'PROXY_AGENT_NO_CONTINUE', 'PROXY_AGENT_MAX_CONTINUE',
                'PROXY_AGENT_MAX_WALL_S', 'PROXY_ZERO_EDIT_TURNS', 'PROXY_SILENT_TIMEOUT_S', 'PROXY_GUARD_WALL_MIN',
-               'PROXY_AGENT_RUNNING_WAIT_S', 'PROXY_AGENT_INKLING_TYPE_OK', 'INKLING_BASE_URL',
+               'PROXY_AGENT_RUNNING_WAIT_S', 'INKLING_BASE_URL',
                'INKLING_HEALTH_URL', 'SPARK_MODELS_URL', 'SPARK_PROXY_CAP', 'PROXY_PI_BIN', 'PROXY_PI_SERVED_MODEL',
                'PROXY_SPARK_THROUGHPUT_CACHE', 'PROXY_SPARK_MIN_TPS', 'PROXY_BURN_V2_CACHE', 'PROXY_BURN_V2_COOLDOWNS',
                'PROXY_LANE_STARTED_AT', 'PROXY_PREDECESSOR', 'PROXY_PREDECESSOR_OUT', 'PROXY_INHERITED_HEAD', 'PROXY_ESCALATIONS'}}
@@ -777,7 +791,7 @@ def start(args, req, argv, handoff):
     if not d.model:
         note('NO_CAPACITY ' + ' '.join(f'{m}:{r}' for m, r in d.reasons))
         if d.preempt:
-            note('PREEMPT_ELIGIBLE pool=' + d.preempt[1])
+            note(f'PREEMPT_ELIGIBLE priority={req.priority} pools={",".join(d.preempt_pools)} (queued: no live lane strictly lower, or its custody is held)')
         if args.dry_run:
             print(f'QUEUED_AWAITING_OVERRIDE lane={args.name} obligation=preview')
             return 74
@@ -793,11 +807,12 @@ def start(args, req, argv, handoff):
         raise Refusal(75, 'sarvam_output_outside_metered_transcripts')
     if args.dry_run:
         note('DRY_RUN ' + json.dumps({'out': str(out), 'type': req.role, 'tier': tier, 'model': model,
-             'nested': nested_models(req, model), 'pm_role': req.pm_role, 'cwd': str(PM_REPO if req.pm_role else WORKTREES / args.name)}))
+             'nested': nested_models(req, model), 'pm_role': req.pm_role, 'cwd': str(WORKTREES / args.name)}))
         print(f'PROXY_AGENT_PATHS out={out} delivery={out}.delivery jsonl={out.with_suffix(".jsonl")}')
         return 0
     out.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     cwd = cwd_for(args, req)
+    refuse_pm_checkout(cwd)
     # Reserve a real review round only after worktree/settings prerequisites can be found.
     agent_doc(args.role, cwd)
     host_gate(env)
@@ -858,7 +873,7 @@ def start(args, req, argv, handoff):
              'occupied until the receipt lands or the run is abandoned; do not relaunch)')
         return UNKNOWN_CUSTODY_RC
     rc = terminal['rc']
-    if rc == 0 and terminal.get('marker') in {'DONE', 'HANDOFF'} and not req.pm_role:
+    if rc == 0 and terminal.get('marker') in {'DONE', 'HANDOFF'}:
         cleanup(cwd, args.name)
     print(f'PROXY_AGENT_DONE rc={rc} type={req.role} model={identity(model)} window={sizing(model)[0]} out={out} log={job["log"]}', flush=True)
     return rc
