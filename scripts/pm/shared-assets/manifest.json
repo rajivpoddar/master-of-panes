@@ -1766,7 +1766,7 @@
       "dependency_status": "closed",
       "mode": 493,
       "ownership_class": "shared-claude-codex-review-companion",
-      "sha256": "0b7e22e868c3e929f4bae36c30d9abe76bddd4b1fe9f529b68e58e03072cc630",
+      "sha256": "47018e84c9ba0550d7e73f3795eb36e282b046340764a01bb6dddb463371bc5a",
       "source_path": "claude/skills/codex-review-companion/codex-review-companion.mjs"
     },
     {

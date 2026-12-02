@@ -58,7 +58,7 @@ import process from "node:process";
 
 const HOME = os.homedir();
 const REVIEW_TYPES = new Set(["arch", "plan", "code", "qa"]);
-export const DEFAULT_MODEL = "gpt-6.2-sol";
+export const DEFAULT_MODEL = "gpt-6.1-terra"; // 3 Dec 2026: gpt-6.2-sol returns 400 model_not_in_accessible_catalog on the logged-in ChatGPT Codex account; every review failed in ~5s. Revert when sol is back in the catalog.
 export const DEFAULT_REVIEW_EFFORT = "low"; // Rajiv D0AMF0XE6TS ts 1795846073.384179: "gpt 6.2 sol at low effort"
 const DIFF_TRUNCATE_AT = 800_000; // chars
 const DEFAULT_CODEX_BIN = "/opt/homebrew/bin/codex";
