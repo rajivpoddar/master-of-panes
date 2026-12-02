@@ -387,7 +387,8 @@ def close_dead_window_on_exit(env):
             return
         # tmux evaluates this on its command queue after the pane has died. A
         # split, linked window, or index-zero window is deliberately left alone.
-        condition = '#{&&:#{pane_dead},#{&&:#{==:#{window_panes},1},#{&&:#{==:#{window_linked},0},#{!=:#{window_index},0}}}}'
+        condition = ('#{&&:#{==:#{window_id},' + window + '},'
+                     '#{&&:#{pane_dead},#{&&:#{==:#{window_panes},1},#{&&:#{==:#{window_linked},0},#{!=:#{window_index},0}}}}}')
         command = f'if-shell -F -t {pane} {shlex.quote(condition)} {shlex.quote("kill-window -t " + window)}'
         subprocess.run(['tmux', 'set-hook', '-a', '-w', '-t', pane, 'pane-died', command],
                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
