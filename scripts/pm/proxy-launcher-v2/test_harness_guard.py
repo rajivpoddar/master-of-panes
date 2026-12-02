@@ -64,6 +64,15 @@ def test_defaults_and_lane_scope():
         assert hg.make_guard('proxy-plan-1', kind, {}, started=0).wall_s == 3600
 
 
+def test_builder_wall_default_and_override_preserve_lane_age():
+    for env, seconds in (({}, 7200), ({'PROXY_GUARD_WALL_MIN': '5'}, 300)):
+        guard = hg.make_guard('proxy-build-1', 'hd-builder', env, started=1000, lane_age=100)
+        assert guard.wall_s == seconds
+        assert guard.zero_turns == 25
+        assert not guard.wall_expired(1000 + seconds - 101)
+        assert guard.wall_expired(1000 + seconds - 100)
+
+
 def test_split_turn_lines_count_as_one_turn():
     # thinking, text and tool_use for one message id are one turn, not three.
     events = assistant(1, 'Read')
@@ -367,9 +376,9 @@ def test_qa_lane_past_the_wall_cap_hands_off_even_with_a_tool_in_flight(tmp_path
     assert expired.check_wall(0) == 'wall-clock'
 
 
-def test_builder_keeps_the_zero_edit_cap_and_has_no_wall_cap(tmp_path):
+def test_builder_keeps_the_zero_edit_cap_and_named_rework_has_no_wall_cap(tmp_path):
     builder = hg.make_guard('proxy-build-15572e', 'hd-builder', {}, started=0, head_fn=lambda: '')
-    assert builder.scope == 'builder' and builder.wall_s == 0 and builder.zero_turns == 25
+    assert builder.scope == 'builder' and builder.wall_s == 7200 and builder.zero_turns == 25
     guard, reason = play(_reads(1, 26), head_fn=lambda: '')
     assert reason == 'zero-edit' and guard.turns == 25
     # Same stream through a make_guard builder fires the same way.

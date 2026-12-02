@@ -15,8 +15,8 @@ the lane worktree HEAD. A failed Edit, a commit command whose result is an error
 or a commit that did not move HEAD (for example --dry-run) does not count. One
 turn is one assistant message id: the CLI splits thinking, text and tool_use for
 the same turn across lines.
-PROXY_GUARD_WALL_MIN    default 60 minutes (120 for remote browser QA lanes: agent types remote-qa-runner and
-hd-proof-qa), WATCHED lanes only. An explicit value always wins. Wall clock for the
+PROXY_GUARD_WALL_MIN    default 60 minutes (120 for hd-builder and remote browser QA lane types
+remote-qa-runner and hd-proof-qa). An explicit value always wins. Wall clock for the
 whole lane, counted from the manifest lane_started_at, so continuations and
 resumes share one clock. It fires even while a tool is still running.
 """
@@ -45,7 +45,7 @@ def builder_lane(name):
 
 
 def lane_scope(name, lane_type=None):
-    """'builder' (silent + zero-edit), 'watched' (silent + wall clock) or None (unguarded)."""
+    """'builder' (silent + zero-edit + wall), 'watched' (silent + wall) or None (unguarded)."""
     if lane_type == 'hd-builder' or builder_lane(name):
         return 'builder'
     if lane_type in UNGUARDED_TYPES:
@@ -77,13 +77,12 @@ def limits(env, model=None):
     return _num(env, 'PROXY_SILENT_TIMEOUT_S', 720), int(_num(env, 'PROXY_ZERO_EDIT_TURNS', zero_edit_default(model)))
 
 
-QA_WALL_TYPES = frozenset({'remote-qa-runner', 'hd-proof-qa'})
+LONG_WALL_TYPES = frozenset({'remote-qa-runner', 'hd-proof-qa', 'hd-builder'})
 
 
 def wall_limit(env, lane_type=None):
-    """Watched-lane wall clock in seconds (PROXY_GUARD_WALL_MIN minutes; default 120 for remote
-    browser QA lane types, 60 for light/planner/admission/triage lanes)."""
-    return _num(env, 'PROXY_GUARD_WALL_MIN', 120 if lane_type in QA_WALL_TYPES else 60) * 60
+    """Lane wall clock in seconds; 120 minutes for builders and remote browser QA, 60 otherwise."""
+    return _num(env, 'PROXY_GUARD_WALL_MIN', 120 if lane_type in LONG_WALL_TYPES else 60) * 60
 
 
 def lane_age_s(name, env, now_epoch=None):
@@ -124,7 +123,9 @@ def make_guard(name, lane_type, env, started=None, lane_age=0.0, head_fn=None, m
     started = time.monotonic() if started is None else float(started)
     silent_s, zero_turns = limits(env, model)
     if scope == 'builder':
-        return Guard(silent_s=silent_s, zero_turns=zero_turns, started=started, head_fn=head_fn, scope=scope)
+        return Guard(silent_s=silent_s, zero_turns=zero_turns, started=started, head_fn=head_fn, scope=scope,
+                     wall_s=wall_limit(env, lane_type) if lane_type == 'hd-builder' else None,
+                     wall_origin=started - max(0.0, float(lane_age)))
     return Guard(silent_s=silent_s, zero_turns=0, started=started, scope=scope,
                  wall_s=wall_limit(env, lane_type), wall_origin=started - max(0.0, float(lane_age)))
 
