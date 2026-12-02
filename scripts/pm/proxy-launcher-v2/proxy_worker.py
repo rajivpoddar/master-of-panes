@@ -274,7 +274,7 @@ class Lane:
         if not pgids:
             return []
         try:
-            done = subprocess.run(['ps', '-axo', 'pid=,pgid=,stat=,command='], capture_output=True, text=True, timeout=10,
+            done = subprocess.run(['ps', '-axo', 'pid=,pgid=,stat=,command='], capture_output=True, text=True, errors='replace', timeout=10,
                                   stdin=subprocess.DEVNULL)
         except (OSError, subprocess.SubprocessError):
             return [(pg, pg, '(process table unreadable)') for pg in sorted(pgids)]  # unproven means not clean

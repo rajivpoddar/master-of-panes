@@ -75,8 +75,10 @@ def atomic(path, value):
     os.replace(f.name, path)
 
 
-def capture(args, *, timeout=5, env=None, check=False):
-    return subprocess.run(args, capture_output=True, text=True, timeout=timeout, env=env, check=check)
+def capture(args, *, timeout=5, env=None, check=False, errors=None):
+    # errors=None keeps strict decoding (JSON/git/gh output). Process-table reads pass errors='replace': one host process with a
+    # non-UTF-8 command line must not fail every launch with UnicodeDecodeError (3 Dec 2026).
+    return subprocess.run(args, capture_output=True, text=True, errors=errors, timeout=timeout, env=env, check=check)
 
 
 def host_memory(env):
@@ -279,7 +281,7 @@ def pid_live(pid):
 def live_pools(env, *, exclude='', ps_text=None, grok_pending=None):
     """Use the same ownership view for drain previews, launch and continuation."""
     if ps_text is None:
-        ps_text = capture(['ps', '-axww', '-o', 'pid=,command='], check=True).stdout
+        ps_text = capture(['ps', '-axww', '-o', 'pid=,command='], check=True, errors='replace').stdout
         if not ps_text.strip():
             raise OSError('empty process snapshot')
     lanes = {}
@@ -436,7 +438,7 @@ def release_dead_holder(holder, branch):
     if holder.parent != WORKTREES or not NAME.fullmatch(holder.name) or holder.is_symlink():
         raise Refusal(2, 'BRANCH_LOCKED ' + str(holder))
     try:
-        processes = capture(['ps', '-axo', 'pid=,command='], timeout=10, check=True).stdout
+        processes = capture(['ps', '-axo', 'pid=,command='], timeout=10, check=True, errors='replace').stdout
         rows = processes.splitlines()
         if len(rows) < 80 or not any(line.split(None, 1)[0] == str(os.getpid()) for line in rows if line.strip()):
             raise Refusal(2, 'BRANCH_LOCKED ' + str(holder))
@@ -882,7 +884,7 @@ def lane_running(name, env):
     pid = manifest.get('pid')
     if manifest.get('token') == token and not manifest.get('finished_at') and pid_live(pid):
         try:
-            if name in capture(['ps', '-p', str(pid), '-o', 'command='], timeout=5, env=env).stdout:
+            if name in capture(['ps', '-p', str(pid), '-o', 'command='], timeout=5, env=env, errors='replace').stdout:
                 return f'pid={pid}'
         except (OSError, subprocess.SubprocessError):
             pass
