@@ -146,3 +146,74 @@ def test_watch_silent_on_an_idle_jsonl(tmp_path):
     reason = hg.watch(path, guard, lambda: bool(found), found.append, now=now, sleep=sleep, interval=1)
     assert reason == 'silent' and found == ['silent']
     assert 'after 0 turns' in guard.handoff_line('/tmp/proxy-build-x')
+
+
+def _edit_stream(turn, tool_id, result):
+    """One assistant turn: an Edit tool_use and the tool_result that answers it."""
+    return [
+        {'type': 'assistant', 'message': {'id': f'm{turn}', 'content': [{'type': 'thinking'}]}},
+        {'type': 'assistant', 'message': {'id': f'm{turn}', 'content': [{
+            'type': 'tool_use', 'id': tool_id, 'name': 'Edit',
+            'input': {'file_path': 'a.py', 'old_string': 'a', 'new_string': 'b'},
+        }]}},
+        {'type': 'user', 'message': {'content': [result]}},
+    ]
+
+
+def _reads(start, stop):
+    events = []
+    for n in range(start, stop):
+        events += assistant(n, 'Read')
+    return events
+
+
+def test_failed_edit_still_hands_off_at_25_and_a_success_prevents_it(tmp_path):
+    """A failed Edit must not disarm the cap. A successful Edit result does.
+
+    The failed call is a real stream (jsonl tail): is_error plus error text, then
+    Reads, and the guard emits HANDOFF on turn 25. Error text alone does the same.
+    A successful Edit result keeps the lane going past 25.
+    """
+    failed = {
+        'type': 'tool_result', 'tool_use_id': 'toolu_fail', 'is_error': True,
+        'content': 'Error: The string to replace was not found in the file.',
+    }
+    events = _edit_stream(1, 'toolu_fail', failed) + _reads(2, 26)
+    path = tmp_path / 'failed.jsonl'
+    path.write_text('')
+    guard = hg.Guard(silent_s=10**9, zero_turns=25, started=0)
+    found = []
+    deadline = time.monotonic() + 3
+
+    def stop():
+        return bool(found) or time.monotonic() > deadline
+
+    thread = threading.Thread(
+        target=hg.watch, args=(path, guard, stop, found.append),
+        kwargs={'now': lambda: 0.0, 'sleep': time.sleep, 'interval': 0.01}, daemon=True)
+    thread.start()
+    with path.open('a') as handle:
+        for event in events:
+            handle.write(json.dumps(event) + '\n')
+        handle.flush()
+    thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert found == ['zero-edit']
+    assert guard.turns == 25 and guard.closed == 25 and guard.edited is False
+    assert guard.handoff_line('/tmp/wt') == 'HANDOFF: harness stop zero-edit after 25 turns, WIP at /tmp/wt\n'
+
+    # Error text with no is_error flag is still a failed edit.
+    text_only = {
+        'type': 'tool_result', 'tool_use_id': 'toolu_text',
+        'content': [{'type': 'text', 'text': 'Error: old_string not found'}],
+    }
+    guard, reason = play(_edit_stream(1, 'toolu_text', text_only) + _reads(2, 26))
+    assert reason == 'zero-edit' and guard.turns == 25 and guard.edited is False
+    assert guard.handoff_line('/tmp/wt').startswith('HANDOFF: harness stop zero-edit after 25 turns')
+
+    saved = {
+        'type': 'tool_result', 'tool_use_id': 'toolu_ok',
+        'content': 'The file a.py has been updated.',
+    }
+    guard, reason = play(_edit_stream(1, 'toolu_ok', saved) + _reads(2, 31))
+    assert reason == '' and guard.edited is True and guard.closed >= 25
