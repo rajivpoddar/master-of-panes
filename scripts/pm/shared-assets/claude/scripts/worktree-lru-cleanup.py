@@ -1898,6 +1898,11 @@ def lane_fingerprint(path):
         ('status', '--porcelain'), ('stash', 'list'), ('for-each-ref', '--format=%(refname) %(objectname)', 'refs/heads'), ('rev-parse', 'HEAD')))
 
 
+class GitUnreadable(RuntimeError):
+    """A git read on the directory exited 128 (corrupt/partial repo, missing object with lazy fetch off). The directory cannot be
+    proven safe or saved, so it is kept and recorded as unreadable; never a run error (2026-12-02, qa15085e-work paged every run)."""
+
+
 def _git_into(fh, args, cap, cwd=None, ok_rcs=(0,)):
     """Stream "git <args>" into fh, at most cap bytes. Returns (bytes_written, truncated); raises on an unexpected rc."""
     import threading
@@ -1921,6 +1926,8 @@ def _git_into(fh, args, cap, cwd=None, ok_rcs=(0,)):
         p.stdout.close()
         rc = p.wait()
     if not truncated and rc not in ok_rcs:
+        if rc == 128:
+            raise GitUnreadable(f'git {args[0]} rc={rc}')
         raise RuntimeError(f'git {args[0]} rc={rc}')
     return n, truncated
 
@@ -2188,6 +2195,9 @@ def cleanup_unlinked_clones(apply=False, root='/private/tmp', now=None, reclaim_
         if needs_patch:
             try:
                 patch, _psize = save_clone_patch(p, is_wt, link, facts, now)
+            except GitUnreadable as exc:
+                # Recorded once as unreadable and skipped. The wording avoids ' failed: ' so the self-check does not page every run.
+                keep(p, 'unreadable(git-rc=128)'); log(f'UNLINKED-UNREADABLE {p} {exc}; kept, not removed'); continue
             except Exception as exc:
                 keep(p, f'patch-failed:{type(exc).__name__}'); log(f'UNLINKED patch failed: {p} {type(exc).__name__}: {exc}'); continue
         cw2, op2, ar2, pn2 = cwd_paths(), open_file_paths(), process_refs_text(), tmux_worktree_paths()

@@ -2574,7 +2574,7 @@
       "dependency_status": "closed",
       "mode": 493,
       "ownership_class": "shared-claude-worktree-lru-cleanup",
-      "sha256": "071c4cb06f4faa87d6ed3f457f153cac54bdc4db7ac619f796ba22e57f52f801",
+      "sha256": "f6c07ece8b50324f9643effa1b2286e60d856f8e98445b174bb063d6f0d9be99",
       "source_path": "claude/scripts/worktree-lru-cleanup.py"
     }
   ],
