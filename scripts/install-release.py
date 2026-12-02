@@ -2163,10 +2163,155 @@ def _check_launchd(*, current: Path, service: str) -> dict[str, Any]:
     return {"service": service, "pid": pid, "working_directory": str(current), "state": "running"}
 
 
+RELEASE_DIR_NAME = re.compile(r"^[0-9a-f]{40}$")
+RELEASE_PRUNE_GRACE_S = 30 * 60
+
+
+def prune_inactive_releases(
+    *,
+    releases_root: Path,
+    current: Path,
+    now: float | None = None,
+    grace_s: int = RELEASE_PRUNE_GRACE_S,
+    hold_file: Path | None = None,
+    apply: bool = False,
+) -> dict[str, Any]:
+    """Keep only the active release directory.
+
+    Rajiv ts 1796198355.584199: old MoP releases are not retained; forward-fix
+    instead. Never deletes the releases parent, a symlink, or the directory
+    `current` points at. Re-resolves `current` before each delete. Skips a
+    directory whose own mtime is inside the grace window, and any sha named in
+    a hold file inside that window (the release we might still roll back to).
+    """
+    if releases_root.is_symlink() or not releases_root.is_dir():
+        raise InstallerError("REFUSE: releases root is not a real directory")
+    root = Path(os.path.realpath(releases_root))
+    if root.is_symlink() or not root.is_dir():
+        raise InstallerError("REFUSE: releases root path escapes")
+    if root.name != "releases" or root.parent.name != "master-of-panes":
+        raise InstallerError("REFUSE: releases root is not master-of-panes/releases")
+    if str(root) in {"/", str(Path.home())} or root.parent == Path.home():
+        raise InstallerError("REFUSE: releases root is too broad")
+    if not current.is_symlink():
+        raise InstallerError("REFUSE: current is not a symlink; deleting nothing")
+
+    def active_path() -> Path | None:
+        try:
+            target = current.resolve(strict=True)
+        except FileNotFoundError:
+            return None
+        if target.is_symlink() or not target.is_dir():
+            return None
+        try:
+            if target.parent.resolve() != root.resolve():
+                return None
+        except OSError:
+            return None
+        if not RELEASE_DIR_NAME.fullmatch(target.name):
+            return None
+        return target
+
+    if active_path() is None:
+        raise InstallerError("REFUSE: active release is unresolved; deleting nothing")
+
+    hold: dict[str, float] = {}
+    if hold_file is not None and hold_file.exists():
+        if hold_file.is_symlink() or not hold_file.is_file():
+            raise InstallerError("REFUSE: hold file is not a regular file; deleting nothing")
+        try:
+            payload = json.loads(hold_file.read_text())
+        except (OSError, ValueError) as exc:
+            raise InstallerError(f"REFUSE: hold file unreadable; deleting nothing: {exc}") from exc
+        paths = payload.get("paths") if isinstance(payload, dict) else None
+        if not isinstance(paths, dict):
+            raise InstallerError("REFUSE: hold file has no paths object; deleting nothing")
+        for name, ts in paths.items():
+            if not isinstance(name, str) or not RELEASE_DIR_NAME.fullmatch(name) or not isinstance(ts, (int, float)):
+                raise InstallerError("REFUSE: hold file entry is invalid; deleting nothing")
+            hold[name] = float(ts)
+
+    now_s = time.time() if now is None else now
+    removed: list[dict[str, Any]] = []
+    kept: list[dict[str, Any]] = []
+    error = None
+
+    def keep(path: Path, reason: str) -> None:
+        kept.append({"path": str(path), "reason": reason})
+
+    for child in sorted(root.iterdir(), key=lambda item: item.name):
+        name = child.name
+        if child.is_symlink() or not RELEASE_DIR_NAME.fullmatch(name) or not child.is_dir():
+            keep(child, "not-a-release-directory")
+            continue
+        try:
+            if child.resolve() != child:
+                keep(child, "path-escapes")
+                continue
+            modified = child.lstat().st_mtime
+        except OSError as exc:
+            keep(child, f"unreadable:{type(exc).__name__}")
+            continue
+        active = active_path()
+        if active is None:
+            error = "active-disappeared"
+            break
+        try:
+            if child.samefile(active):
+                keep(child, "active")
+                continue
+        except OSError:
+            keep(child, "samefile-failed")
+            continue
+        if now_s - modified < grace_s:
+            keep(child, "activated-within-30m")
+            continue
+        held_at = hold.get(name)
+        if held_at is not None and now_s - held_at < grace_s:
+            keep(child, "rollback-hold")
+            continue
+        nbytes = 0
+        try:
+            du = subprocess.run(["/usr/bin/du", "-sk", str(child)], capture_output=True, text=True, timeout=600)
+            if du.returncode == 0 and du.stdout.split():
+                nbytes = int(du.stdout.split()[0]) * 1024
+        except (OSError, subprocess.TimeoutExpired, ValueError):
+            nbytes = 0
+        if not apply:
+            removed.append({"path": str(child), "bytes": nbytes, "reason": "inactive"})
+            continue
+        active = active_path()
+        if active is None:
+            error = "active-disappeared"
+            keep(child, "active-disappeared")
+            break
+        try:
+            same = child.samefile(active)
+        except OSError:
+            keep(child, "samefile-failed")
+            continue
+        if same or child.parent.resolve() != root.resolve() or child.name != name:
+            keep(child, "active-reresolve" if same else "path-changed")
+            continue
+        proc = subprocess.run(["/bin/rm", "-rf", "--", str(child)], capture_output=True, text=True, timeout=900)
+        if child.exists() or proc.returncode != 0:
+            keep(child, "rm-failed")
+            continue
+        removed.append({"path": str(child), "bytes": nbytes, "reason": "inactive"})
+    return {
+        "status": "APPLY" if apply else "DRY",
+        "root": str(root),
+        "active": str(active_path() or ""),
+        "removed": removed,
+        "kept": kept,
+        "error": error,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "mode", choices=("stage", "activate", "check", "shared-install", "shared-install-one", "shared-check", "shared-retire", "drift-check")
+        "mode", choices=("stage", "activate", "check", "shared-install", "shared-install-one", "shared-check", "shared-retire", "drift-check", "prune-releases")
     )
     parser.add_argument("--repo", type=Path)
     parser.add_argument("--candidate")
@@ -2189,12 +2334,22 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--runtime-only", action="store_true", help="exit repair only: active baseline, pinned shared preimages, no shared writes")
     parser.add_argument("--health-url", default="http://127.0.0.1:3100/health")
     parser.add_argument("--canary-url", default="http://127.0.0.1:3100")
+    parser.add_argument("--prune-apply", action="store_true", help="prune-releases: delete inactive releases")
+    parser.add_argument("--hold-file", type=Path, help="prune-releases: sha → epoch hold, kept for the grace window")
     args = parser.parse_args(argv)
     try:
         if args.runtime_only and (args.mode not in {"stage", "activate", "check"} or args.accept_overwrite or args.sync_drift):
             raise InstallerError("runtime-only cannot install/sync/overwrite shared assets")
         refuse_claude_plugin_cache(args.release_root, label="--release-root")
         refuse_claude_plugin_cache(args.current, label="--current")
+        if args.mode == "prune-releases":
+            if args.current is None:
+                raise InstallerError("prune-releases requires --current")
+            result = prune_inactive_releases(
+                releases_root=args.release_root, current=args.current, hold_file=args.hold_file, apply=args.prune_apply,
+            )
+            print(json.dumps(result, indent=2, sort_keys=True))
+            return 0
         if args.mode != "drift-check" and args.rollback_bundle is None:
             raise InstallerError("--rollback-bundle is required")
         current_pointer = args.current if args.current is not None else args.release_root.parent / "current"

@@ -2558,6 +2558,24 @@
       "ownership_class": "shared-codex-skill-test",
       "sha256": "3b20dfdfa3357e0bd0d0252392d0fb7354df63006330f709fd8b912177427710",
       "source_path": "codex/skills/heydonna-slack-postback/scripts/test_cto_slack_rest.py"
+    },
+    {
+      "canonical_target": "/Users/rajiv/.claude/scripts/proxy-worktree-cleanup.py",
+      "dependencies": [],
+      "dependency_status": "closed",
+      "mode": 420,
+      "ownership_class": "shared-claude-proxy-worktree-cleanup",
+      "sha256": "812c5e6f9f860dca4fb742cd766b52732bb586d36f77ac8ba9f45bbb885d3fe1",
+      "source_path": "claude/scripts/proxy-worktree-cleanup.py"
+    },
+    {
+      "canonical_target": "/Users/rajiv/.claude/scripts/worktree-lru-cleanup.py",
+      "dependencies": [],
+      "dependency_status": "closed",
+      "mode": 493,
+      "ownership_class": "shared-claude-worktree-lru-cleanup",
+      "sha256": "071c4cb06f4faa87d6ed3f457f153cac54bdc4db7ac619f796ba22e57f52f801",
+      "source_path": "claude/scripts/worktree-lru-cleanup.py"
     }
   ],
   "inventory": {
