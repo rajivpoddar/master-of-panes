@@ -432,6 +432,9 @@ def refuse_pm_checkout(cwd):
 
 
 SHADOW_TOKEN_KEYS = ('GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN')
+# An unset pushurl falls back to remote.origin.url. For a shadow clone that URL is the
+# PM checkout, so a push would mutate it. This sentinel cannot resolve as a repository.
+SHADOW_PUSHURL = 'no_push'
 
 
 def write_gh_shim(directory):
@@ -445,8 +448,45 @@ def write_gh_shim(directory):
     return directory
 
 
+def shadow_disable_push(path):
+    """Pin push at an unresolvable sentinel. Unset would fall back to the PM checkout URL."""
+    set_url = capture(['git', '-C', str(path), 'config', '--local', '--replace-all', 'remote.origin.pushurl', SHADOW_PUSHURL], timeout=20)
+    if set_url.returncode != 0:
+        raise Refusal(2, 'shadow_push_url')
+    got = capture(['git', '-C', str(path), 'config', '--local', '--get-all', 'remote.origin.pushurl'], timeout=20)
+    values = [line.strip() for line in got.stdout.splitlines() if line.strip()]
+    if got.returncode != 0 or values != [SHADOW_PUSHURL]:
+        raise Refusal(2, 'shadow_push_url_remains')
+
+
+def shadow_checkout_branch(src, path, branch):
+    """Check the branch out while origin still fetches from src.
+
+    git clone copies src's refs/heads only. A PR branch that exists in the PM checkout
+    only as refs/remotes/origin/<branch> is fetched from that ref before push is disabled.
+    """
+    if capture(['git', 'check-ref-format', '--branch', branch], timeout=20).returncode != 0:
+        raise Refusal(2, 'BRANCH_MISSING ' + branch)
+    origin = capture(['git', '-C', str(path), 'remote', 'get-url', 'origin'], timeout=20)
+    try:
+        still_src = origin.returncode == 0 and Path(origin.stdout.strip()).resolve() == Path(src).resolve()
+    except (OSError, RuntimeError):
+        still_src = False
+    if not still_src:
+        raise Refusal(2, 'BRANCH_MISSING ' + branch)
+    remote_ref = 'refs/remotes/origin/' + branch
+    have = capture(['git', '-C', str(path), 'rev-parse', '--verify', '--quiet', remote_ref], timeout=20)
+    if have.returncode != 0:
+        fetched = capture(['git', '-C', str(path), 'fetch', '--no-tags', 'origin', remote_ref + ':' + remote_ref], timeout=120)
+        if fetched.returncode != 0:
+            raise Refusal(2, 'BRANCH_MISSING ' + branch)
+    checked = capture(['git', '-C', str(path), 'checkout', '-B', branch, 'origin/' + branch], timeout=60)
+    if checked.returncode != 0:
+        raise Refusal(2, 'BRANCH_MISSING ' + branch)
+
+
 def shadow_checkout(src, path, branch):
-    """Standalone clone: not a linked worktree, no alternates, no push URL, no credential helper.
+    """Standalone clone: not a linked worktree, no alternates, push pinned to a dead URL, no credential helper.
 
     Rajiv ts 1796226949.863809, CTO ts 1796225897.699429. PROXY_AGENT_SHADOW=1 must not be able to push.
     """
@@ -457,16 +497,14 @@ def shadow_checkout(src, path, branch):
     gitdir = git(path, 'rev-parse', '--path-format=absolute', '--git-dir')
     if common != gitdir or (path / '.git' / 'objects' / 'info' / 'alternates').exists():
         raise Refusal(2, 'shadow_not_standalone')
-    capture(['git', '-C', str(path), 'config', '--local', '--unset-all', 'remote.origin.pushurl'], timeout=20)
-    if capture(['git', '-C', str(path), 'config', '--local', '--get', 'remote.origin.pushurl'], timeout=20).returncode == 0:
-        raise Refusal(2, 'shadow_push_url_remains')
+    # Resolve the branch first. Disabling push does not change the fetch URL, but the
+    # remote-tracking ref has to be taken from src before anything else rewrites origin.
+    if branch:
+        shadow_checkout_branch(src, path, branch)
+    shadow_disable_push(path)
     # An empty local helper disables inherited helpers. Unset would let the global helper run.
     if capture(['git', '-C', str(path), 'config', '--local', 'credential.helper', ''], timeout=20).returncode != 0:
         raise Refusal(2, 'shadow_credential_helper')
-    if branch:
-        checked = capture(['git', '-C', str(path), 'checkout', '-B', branch, 'origin/' + branch], timeout=60)
-        if checked.returncode != 0:
-            raise Refusal(2, 'BRANCH_MISSING ' + branch)
     shim = write_gh_shim(path.parent / ('.shadow-bin-' + path.name))
     (path.parent / (path.name + '.shadow-shim')).write_text(str(shim) + '\n')
     return path

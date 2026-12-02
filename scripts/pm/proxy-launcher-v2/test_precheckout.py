@@ -98,7 +98,7 @@ class Precheckout(unittest.TestCase):
         self.assertTrue(old.exists())
 
     def test_shadow_isolation_is_a_standalone_clone_without_push_credentials(self):
-        # (c) PROXY_AGENT_SHADOW=1: standalone clone, tokens unset, gh shim, no push URL, no credential helper.
+        # (c) PROXY_AGENT_SHADOW=1: standalone clone, tokens unset, gh shim, push pinned to a dead URL, no credential helper.
         saved = {key: os.environ.get(key) for key in ('PROXY_AGENT_SHADOW', 'GH_TOKEN', 'GITHUB_TOKEN')}
         os.environ['PROXY_AGENT_SHADOW'] = '1'
         os.environ['GH_TOKEN'] = 'ghp_shadow_parent'
@@ -110,9 +110,10 @@ class Precheckout(unittest.TestCase):
             gitdir = git(path, 'rev-parse', '--path-format=absolute', '--git-dir')
             self.assertEqual(common, gitdir)
             self.assertFalse((path / '.git' / 'objects' / 'info' / 'alternates').exists())
-            push = subprocess.run(['git', '-C', str(path), 'config', '--local', '--get', 'remote.origin.pushurl'],
+            push = subprocess.run(['git', '-C', str(path), 'config', '--local', '--get-all', 'remote.origin.pushurl'],
                                   capture_output=True, text=True)
-            self.assertNotEqual(push.returncode, 0)
+            self.assertEqual(push.returncode, 0)
+            self.assertEqual(push.stdout.splitlines(), ['no_push'])
             helper = subprocess.run(['git', '-C', str(path), 'config', '--local', '--get', 'credential.helper'],
                                     capture_output=True, text=True)
             self.assertEqual(helper.returncode, 0)
@@ -145,6 +146,54 @@ class Precheckout(unittest.TestCase):
                     os.environ.pop(key, None)
                 else:
                     os.environ[key] = value
+
+    def _shadow_env(self):
+        saved = os.environ.get('PROXY_AGENT_SHADOW')
+        os.environ['PROXY_AGENT_SHADOW'] = '1'
+        return saved
+
+    def _restore_shadow(self, saved):
+        if saved is None:
+            os.environ.pop('PROXY_AGENT_SHADOW', None)
+        else:
+            os.environ['PROXY_AGENT_SHADOW'] = saved
+
+    def test_shadow_push_cannot_mutate_the_source(self):
+        # A real `git push origin` used to fall back to remote.origin.url (the PM checkout) once pushurl was unset.
+        saved = self._shadow_env()
+        try:
+            path = self.checkout('No branch line\n', 'lane-shadow-push')
+            before = git(self.source, 'for-each-ref')
+            (path / 'file').write_text('mutated-by-shadow\n')
+            subprocess.run(['git', '-C', str(path), '-c', 'user.email=test@example.invalid', '-c', 'user.name=Test',
+                            'commit', '-am', 'must-not-land'], check=True, capture_output=True)
+            push = subprocess.run(['git', '-C', str(path), 'push', 'origin', 'HEAD:refs/heads/shadow-must-not-land'],
+                                  capture_output=True, text=True)
+            self.assertNotEqual(push.returncode, 0)
+            self.assertIn('no_push', push.stderr)
+            self.assertEqual(git(self.source, 'for-each-ref'), before)
+            self.assertNotIn('shadow-must-not-land', before)
+        finally:
+            self._restore_shadow(saved)
+
+    def test_shadow_checkout_of_a_remote_only_branch(self):
+        # PR branches often exist in the PM checkout only as refs/remotes/origin/<branch>, not refs/heads.
+        git(self.source, 'checkout', 'main')
+        git(self.source, 'branch', '-D', 'feature/example')
+        missing = subprocess.run(['git', '-C', str(self.source), 'show-ref', '--verify', '--quiet', 'refs/heads/feature/example'])
+        present = subprocess.run(['git', '-C', str(self.source), 'show-ref', '--verify', '--quiet', 'refs/remotes/origin/feature/example'])
+        self.assertEqual(missing.returncode, 1)
+        self.assertEqual(present.returncode, 0)
+        saved = self._shadow_env()
+        try:
+            path = self.checkout('BRANCH: feature/example\n', 'lane-shadow-remote')
+            self.assertEqual(git(path, 'branch', '--show-current'), 'feature/example')
+            self.assertEqual((path / 'file').read_text(), 'feature\n')
+            push = subprocess.run(['git', '-C', str(path), 'config', '--local', '--get-all', 'remote.origin.pushurl'],
+                                  capture_output=True, text=True)
+            self.assertEqual(push.stdout.splitlines(), ['no_push'])
+        finally:
+            self._restore_shadow(saved)
 
     def test_locked_dead_clean(self):
         old = self.checkout('BRANCH: feature/example\n', 'lane-old')

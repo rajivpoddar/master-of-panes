@@ -37,7 +37,8 @@ PY
 if [[ -f "$HOME/.claude/scripts/proxy-agent-notify.py" && "$result" != 'RESULT UNAVAILABLE reason=output_missing' ]]; then
   structured="$(python3 -I "$HOME/.claude/scripts/proxy-agent-notify.py" result --name "${PROXY_AGENT_RUN_NAME:-$name}" --type "${PROXY_AGENT_STOP_TYPE:-}" \
     --brief "${PROXY_AGENT_STOP_BRIEF:-}" --out "$out" --jsonl "${PROXY_AGENT_STOP_JSONL:-}" \
-    --cwd "${PROXY_AGENT_STOP_CWD:-$PWD}" --rc "$rc" --launch-head "${PROXY_AGENT_LAUNCH_HEAD:-}" --format shell 2>/dev/null)" || structured=''
+    --cwd "${PROXY_AGENT_STOP_CWD:-$PWD}" --rc "$rc" --launch-head "${PROXY_AGENT_LAUNCH_HEAD:-}" \
+    --lane-started-at "${PROXY_LANE_STARTED_AT:-}" --format shell 2>/dev/null)" || structured=''
   # The helper prints only shlex-quoted RESULT_* assignments.
   if [[ -n "$structured" && "$(printf '%s\n' "$structured" | grep -cvE '^RESULT_[A-Z]+=')" == 0 ]]; then eval "$structured"; fi
 fi

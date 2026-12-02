@@ -23,6 +23,7 @@ stored thread (a DM thread is used only when the issue's stored thread is that D
 from __future__ import annotations
 
 import argparse
+import datetime
 import json
 import os
 import re
@@ -519,8 +520,31 @@ def _proof_status(text: str) -> str:
     return found
 
 
-def proof_log_rc0(cwd: str) -> str:
-    """A proof log under the lane worktree whose last status line is rc=0, else ''."""
+def _lane_started_epoch(raw: str) -> float | None:
+    """Parse PROXY_LANE_STARTED_AT. None fails closed: unset or unparseable matches nothing."""
+    text = (raw or "").strip()
+    if not text:
+        return None
+    try:
+        stamp = datetime.datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=datetime.timezone.utc)
+    return stamp.timestamp()
+
+
+def proof_log_rc0(cwd: str, started_at: str | None = None) -> str:
+    """A proof log written at or after lane launch whose last status line is rc=0, else ''.
+
+    Same binding as verified_push_since_launch's launch head: a *.receipt, remote-box*.log
+    or *proof*.{log,txt,out} from before this lane started is not proof. Fail closed when
+    PROXY_LANE_STARTED_AT is unset or unparseable.
+    """
+    raw = os.environ.get("PROXY_LANE_STARTED_AT", "") if started_at is None else started_at
+    started = _lane_started_epoch(raw)
+    if started is None:
+        return ""
     root = Path(cwd)
     if not root.is_dir():
         return ""
@@ -542,7 +566,8 @@ def proof_log_rc0(cwd: str) -> str:
                 if path.is_symlink():
                     continue
                 try:
-                    if not path.is_file() or path.stat().st_size > 1_000_000:
+                    info = path.stat()
+                    if not path.is_file() or info.st_size > 1_000_000 or info.st_mtime < started:
                         continue
                     if _proof_status(path.read_text(errors="replace")) == "0":
                         return str(path)
@@ -594,12 +619,13 @@ def verified_push_since_launch(cwd: str, launch_head: str) -> str:
     return sha
 
 
-def recover_result(text: str, name: str, brief: str, cwd: str, role: str, rc: str, launch_head: str) -> dict | None:
-    """DONE/recovered=true only for rc=0 with no RESULT block and a verified push or a proof log rc=0."""
+def recover_result(text: str, name: str, brief: str, cwd: str, role: str, rc: str, launch_head: str,
+                   lane_started_at: str = "") -> dict | None:
+    """DONE/recovered=true only for rc=0 with no RESULT block and a verified push or a post-launch proof log rc=0."""
     if str(rc) != "0" or extract_block(text) is not None:
         return None
     pushed = verified_push_since_launch(cwd, launch_head)
-    proof = proof_log_rc0(cwd)
+    proof = proof_log_rc0(cwd, lane_started_at)
     if not pushed and not proof:
         return None
     head = pushed or local_head(cwd)
@@ -620,13 +646,13 @@ def recover_result(text: str, name: str, brief: str, cwd: str, role: str, rc: st
 
 
 def structured_result(text: str, name: str, brief: str, cwd: str, jsonl: str, role: str = "",
-                      rc: str = "", launch_head: str = "") -> dict:
+                      rc: str = "", launch_head: str = "", lane_started_at: str = "") -> dict:
     clean = pi_loop_result(text, name, role, brief, cwd, jsonl)
     reason = ""
     if not clean:
         body = extract_block(text)
         if body is None:
-            clean = recover_result(text, name, brief, cwd, role, rc, launch_head)
+            clean = recover_result(text, name, brief, cwd, role, rc, launch_head, lane_started_at)
             reason = "" if clean else "no_result_block"
         else:
             clean, reason = validate_block(body, name)
@@ -648,8 +674,10 @@ def message_json(block: dict) -> str:
 
 def result_command(args: argparse.Namespace) -> None:
     text = result_text(args.jsonl, args.out)
+    started = args.lane_started_at or os.environ.get("PROXY_LANE_STARTED_AT", "")
     found = structured_result(text, args.name, args.brief, args.cwd or os.getcwd(), args.jsonl, role=args.type,
-                              rc=args.rc, launch_head=args.launch_head or os.environ.get("PROXY_AGENT_LAUNCH_HEAD", ""))
+                              rc=args.rc, launch_head=args.launch_head or os.environ.get("PROXY_AGENT_LAUNCH_HEAD", ""),
+                              lane_started_at=started)
     block = found["block"]
     values = {"RESULT_STATUS": found["status"], "RESULT_HEAD": found["head"], "RESULT_VERDICT": found["verdict"],
               "RESULT_REASON": found["reason"], "RESULT_JSON": json.dumps(block, separators=(",", ":")) if block else "",
@@ -674,6 +702,7 @@ def main() -> int:
     parser.add_argument("--jsonl", default="")
     parser.add_argument("--rc", default="")
     parser.add_argument("--launch-head", default="")
+    parser.add_argument("--lane-started-at", default="")
     try:
         parsed = parser.parse_args()
         if parsed.cmd == "result":

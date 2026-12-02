@@ -3722,14 +3722,16 @@ PA_WATCH_BODY
     "${PROXY_AGENT_DISK_WATCH:-1}" "$LOG"
   # GH_TOKEN is resolved by the runner, outside the sandbox, at run time (keyring access is blocked inside it).
   # The token is never written to this file or logged; an explicit GH_TOKEN already in the environment wins.
-  # PROXY_AGENT_SHADOW=1 (Rajiv ts 1796226949.863809): no token, a gh that refuses, no push URL, no credential helper.
+  # PROXY_AGENT_SHADOW=1 (Rajiv ts 1796226949.863809): no token, a gh that refuses, push pinned to an
+  # unresolvable sentinel, no credential helper. Unsetting pushurl falls back to remote.origin.url
+  # (the PM checkout), so a later push would mutate it.
   if [[ "${PROXY_AGENT_SHADOW:-}" == 1 ]]; then
     shadow_bin="$JOB_DIR/shadow-bin"
     mkdir -p "$shadow_bin"
     printf '#!/bin/sh\necho "gh blocked by PROXY_AGENT_SHADOW" >&2\nexit 99\n' > "$shadow_bin/gh"
     chmod 700 "$shadow_bin/gh"
     if [[ -d "$CWD/.git" || -f "$CWD/.git" ]]; then
-      git -C "$CWD" config --local --unset-all remote.origin.pushurl >/dev/null 2>&1 || true
+      git -C "$CWD" config --local --replace-all remote.origin.pushurl no_push >/dev/null 2>&1 || true
       git -C "$CWD" config --local credential.helper '' >/dev/null 2>&1 || true
     fi
     printf 'unset GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN\nexport PATH=%q:"$PATH"\n' "$shadow_bin"

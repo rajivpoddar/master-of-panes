@@ -4,12 +4,14 @@ Missing or invalid -> UNSTRUCTURED, head derived from git ls-remote (instead of 
 Hermetic: temp HOME with copies of the scripts, recording pm-ops stub, local bare git remotes; nothing is posted anywhere.
 Run: /opt/homebrew/bin/pytest -q -p no:cacheprovider tests/test_proxy_result_block.py
 """
+import datetime
 import importlib.util
 import json
 import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -156,13 +158,50 @@ def test_rc0_with_a_verified_push_since_launch_recovers_done(tmp_path):
     assert got['block']['recovered'] is True and f'head={pushed}' in got['block']['notes'] and 'recovered=true' in got['block']['notes']
 
 
+def _lane_started_at(seconds_ago=30):
+    stamp = datetime.datetime.fromtimestamp(time.time() - seconds_ago, datetime.timezone.utc)
+    return stamp.isoformat()
+
+
 def test_rc0_with_a_proof_log_rc0_recovers_done_and_names_the_log(tmp_path):
     clone, _launch = _lane_repo(tmp_path)
     head = git('rev-parse', 'HEAD', cwd=clone)
+    started = _lane_started_at()
     (clone / 'qa-proof.log').write_text('setup\nrc=0\n')
-    got = run_result(tmp_path, 'no block here\n', cwd=clone, rc='0')
+    got = run_result(tmp_path, 'no block here\n', cwd=clone, rc='0', env={'PROXY_LANE_STARTED_AT': started})
     assert got['status'] == 'STRUCTURED' and got['block']['recovered'] is True and got['head'] == head
     assert 'qa-proof.log' in got['block']['notes'] and 'recovered=true' in got['block']['notes']
+
+
+def test_a_prelaunch_proof_log_or_receipt_stays_unstructured(tmp_path):
+    clone, _launch = _lane_repo(tmp_path)
+    head = git('rev-parse', 'HEAD', cwd=clone)
+    launch = datetime.datetime.now(datetime.timezone.utc)
+    old = (launch - datetime.timedelta(hours=1)).timestamp()
+    for name, body in (
+        ('run.receipt', 'TERMINAL run_id=old rc=0\n'),
+        ('remote-box-old.log', 'rc=0\n'),
+        ('old-proof.log', 'rc=0\n'),
+    ):
+        path = clone / name
+        path.write_text(body)
+        os.utime(path, (old, old))
+    (tmp_path / 'stale').mkdir()
+    stale = run_result(tmp_path / 'stale', 'no block\n', cwd=clone, rc='0', env={'PROXY_LANE_STARTED_AT': launch.isoformat()})
+    assert stale['status'] == 'UNSTRUCTURED' and stale['block'] is None and stale['reason'] == 'no_result_block'
+    # Fail closed: a fresh rc=0 log is still not proof when the launch timestamp is missing or garbage.
+    (clone / 'fresh-proof.log').write_text('rc=0\n')
+    (tmp_path / 'closed').mkdir()
+    closed = run_result(tmp_path / 'closed', 'no block\n', cwd=clone, rc='0')
+    assert closed['status'] == 'UNSTRUCTURED' and closed['block'] is None
+    (tmp_path / 'garbage').mkdir()
+    garbage = run_result(tmp_path / 'garbage', 'no block\n', cwd=clone, rc='0', env={'PROXY_LANE_STARTED_AT': 'not-a-timestamp'})
+    assert garbage['status'] == 'UNSTRUCTURED' and garbage['block'] is None
+    (tmp_path / 'fresh').mkdir()
+    got = run_result(tmp_path / 'fresh', 'no block\n', cwd=clone, rc='0', env={'PROXY_LANE_STARTED_AT': launch.isoformat()})
+    assert got['status'] == 'STRUCTURED' and got['verdict'] == 'DONE' and got['block']['recovered'] is True and got['head'] == head
+    assert 'fresh-proof.log' in got['block']['notes'] and 'recovered=true' in got['block']['notes']
+    assert 'old-proof.log' not in got['block']['notes'] and 'run.receipt' not in got['block']['notes']
 
 
 def test_recovery_does_not_fire_on_nonzero_rc_or_without_a_signal_or_on_a_bad_block(tmp_path):
@@ -170,12 +209,13 @@ def test_recovery_does_not_fire_on_nonzero_rc_or_without_a_signal_or_on_a_bad_bl
     (clone / 'f').write_text('two\n')
     git('commit', '-q', '-am', 'two', cwd=clone)
     git('push', '-q', 'origin', 'HEAD:refs/heads/feature', cwd=clone)
+    started = _lane_started_at()
     (clone / 'qa-proof.log').write_text('rc=0\n')
     (tmp_path / 'sig').mkdir()
-    failed = run_result(tmp_path / 'sig', 'no block\n', cwd=clone, rc='1', launch_head=launch)
+    failed = run_result(tmp_path / 'sig', 'no block\n', cwd=clone, rc='1', launch_head=launch, env={'PROXY_LANE_STARTED_AT': started})
     assert failed['status'] == 'UNSTRUCTURED' and failed['block'] is None
     (tmp_path / 'plain').mkdir()
-    neither = run_result(tmp_path / 'plain', 'no block\n', cwd=clone, rc='0')
+    neither = run_result(tmp_path / 'plain', 'no block\n', cwd=clone, rc='0', env={'PROXY_LANE_STARTED_AT': started})
     # A worktree with neither signal stays unstructured:
     empty = tmp_path / 'empty'
     empty.mkdir()
