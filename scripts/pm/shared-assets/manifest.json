@@ -33,7 +33,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-builder-agents",
-      "sha256": "5c822731261db391ba5931eaade84ac1a708fc07300241ef4dee5ef067bd5d63",
+      "sha256": "051120560780cc8dc1bc1bf019e873ba893280a711fe548748c7718b1c6b93df",
       "source_path": "claude/agents/hd-builder.md"
     },
     {
@@ -420,7 +420,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-pm-buddhi",
-      "sha256": "41a90e67fbbefe8b5f67189dd4ec078e5c37643e3727841b55e2d06540d0dc73",
+      "sha256": "209c10c755626b589294c3ef636dee39510ea0ff1a6cba3dfd46be2e2fd63eab",
       "source_path": "claude/rules/20-buddhi-pm.md"
     },
     {
@@ -1251,7 +1251,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-proxy-launcher",
-      "sha256": "4369ae2b7e64ab6e82b50c47dce463dea0bb6157bcb4e850db3c84c93b22308e",
+      "sha256": "0948213ddeefcde32b771caaf3c4a92d0e809727990e1e4be4c042ac227d3a4a",
       "source_path": "claude/scripts/proxy-review-cap.py"
     },
     {
@@ -1766,7 +1766,7 @@
       "dependency_status": "closed",
       "mode": 493,
       "ownership_class": "shared-claude-codex-review-companion",
-      "sha256": "1b92e05de3bb2b31c9ab629c42ccfdd83dfac521521f8bc1ed3afede6903d832",
+      "sha256": "0b7e22e868c3e929f4bae36c30d9abe76bddd4b1fe9f529b68e58e03072cc630",
       "source_path": "claude/skills/codex-review-companion/codex-review-companion.mjs"
     },
     {
