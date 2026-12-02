@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import shlex
 import shutil
 import signal
@@ -55,6 +56,41 @@ def terminal_marker(out):
     lines = [line for line in tail(out).splitlines() if line.strip()]
     marker = TERMINAL.match(lines[-1]) if lines else None
     return marker[1].upper() if marker else ''
+
+
+def builder_handoff(out, job, brief):
+    """Only continue an explicit, unblocked builder handoff with no branch PR."""
+    if job['type'] != 'hd-builder' or terminal_marker(out) != 'HANDOFF':
+        return False
+    text = tail(out)
+    blocks = re.findall(r'(?ms)^RESULT_BEGIN\s*\n(.*?)\nRESULT_END\s*$', text)
+    if len(blocks) != 1:
+        return False
+    try:
+        result = json.loads(blocks[0])
+    except (TypeError, ValueError):
+        return False
+    if not isinstance(result, dict) or result.get('verdict') != 'HANDOFF' or result.get('next_stage') not in {
+            'implementation', 'rework', 'remote-proof', 'pm-code-review-not-yet-PR'}:
+        return False
+    if result.get('pr') not in (None, '', 0) or result.get('blocker'):
+        return False
+    # Be conservative: prose naming a blocker or PR is not an automatic retry.
+    prose = text.replace(blocks[0], '') + ' ' + str(result.get('notes', ''))
+    if re.search(r'(?i)\b(block(?:ed|er)|pull request|PR\s*#?\s*\d+)\b|/pull/\d+', prose):
+        return False
+    if not re.search(r'(?im)^\s*ISSUE\s*:\s*#?\d+\b', brief):
+        return False
+    try:
+        branch = subprocess.run(['git', '-C', str(job['cwd']), 'branch', '--show-current'], capture_output=True,
+                                text=True, timeout=10, check=True).stdout.strip()
+        if not branch:
+            return False
+        prs = subprocess.run(['gh', 'pr', 'list', '--head', branch, '--state', 'all', '--json', 'number', '--limit', '100'],
+                             cwd=job['cwd'], capture_output=True, text=True, timeout=30, check=True)
+        return json.loads(prs.stdout) == []
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return False
 
 
 def quota_status(events, log, offset, cli_rc):
@@ -412,7 +448,7 @@ class Lane:
             # Builders: silent + zero-edit. Every other lane: silent + whole-lane wall clock (lane_started_at spans resumes).
             self.harness = harness_guard.make_guard(j['name'], j['type'], self.env, lane_age=harness_guard.lane_age_s(j['name'], self.env),
                                                     head_fn=self.lane_head, model=j['model'])
-            for idx in range(limit + 1):
+            for idx in range(min(limit + 1, 6) if j['type'] == 'hd-builder' else limit + 1):
                 segment_dir = Path(j['dir'])
                 out, events = (self.out, self.jsonl) if not idx else (segment_dir / f'result-{idx}.md', segment_dir / f'events-{idx}.jsonl')
                 extra = ['--resume', sid] if idx else []
@@ -448,13 +484,28 @@ class Lane:
                 else:
                     self.log_line(log, f'PROXY_AGENT_USAGE model={j["model"]} segment={idx + 1} unavailable')
                 if ((rc and result.get('subtype') != 'error_max_turns') or j['type'].startswith(NO_CONTINUE) or
-                        self.env.get('PROXY_AGENT_NO_CONTINUE') == '1' or time.monotonic() - started >= wall or terminal_marker(out)):
+                        self.env.get('PROXY_AGENT_NO_CONTINUE') == '1' or time.monotonic() - started >= wall):
                     return rc
+                handoff = False
+                if terminal_marker(out):
+                    if idx >= 5 or not builder_handoff(out, j, original.read_text()):
+                        return rc
+                    # Preserve the existing helper's deliberate safety stops even for structured handoffs.
+                    try:
+                        safety = runpy.run_path(helper('proxy-agent-result.py'))['SAFETY']
+                        if safety.search(str(result.get('result', ''))):
+                            return rc
+                    except (OSError, KeyError):
+                        return rc
+                    handoff = True
                 reply = subprocess.run([*PY, helper('proxy-agent-result.py'), str(events)], capture_output=True, text=True,
                                        env=self.env, timeout=10)
                 sid, _, terminal = reply.stdout.strip().partition('\t')
-                if terminal != '0' or not sid:
+                if (terminal != '0' and not handoff) or not sid:
                     return rc
+                if handoff:
+                    continuation.write_text('Continue to the PR; you are not done until a PR exists or you hit a named blocker. '
+                                            'End with the required RESULT block and final marker.\n')
                 self.log_line(log, f'PROXY_AGENT_CONTINUE n={idx + 1}')
             return rc
 
