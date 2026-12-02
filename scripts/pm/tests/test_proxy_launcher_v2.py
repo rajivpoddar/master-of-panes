@@ -225,15 +225,66 @@ def test_unknown_is_not_pressure_that_authorizes_preemption():
     assert pick('hd-builder', 'sol', 'PRIORITY: P0', meter=Meter(codex=(False, 'over_budget burn=3 ceiling=2'))).preempt == (SOL, 'codex')
 
 
-def test_pm_offer_never_for_reviews_queue_replay_pins_or_p0():
+def test_pm_offer_never_for_proof_qa_queue_replay_pins_or_p0():
     m = Meter(pm=(True, 'burn=0.5 ceiling=1'))
     assert pick('claude', brief='MODE: hourly', meter=m).offer
-    for role in ('pm-admission-reviewer', 'hd-proof-qa'):
-        assert not pick(role, meter=m).offer
+    assert not pick('hd-proof-qa', meter=m).offer
     assert not pick('claude', 'terra', 'MODE: hourly', meter=m).offer
     assert not pick('claude', brief='PRIORITY: P0\nMODE: heartbeat', meter=m).offer
     request = Request('claude', 'auto', 1, 'MODE: hourly', {})
     assert not decide(request, m, {}, lambda _: False, 10, offer=False, spark_throughput=fast_spark).offer
+
+
+URGENT_OFFER_ROLES = ('hd-investigator', 'customer-artifact-investigator', 'e2e-failure-investigator',
+                      'ci-repair-agent', 'pm-admission-reviewer')
+PM_HEADROOM = Meter(pm=(True, 'burn=0.5 ceiling=1'))
+
+
+@pytest.mark.parametrize('role', URGENT_OFFER_ROLES)
+def test_urgent_roles_get_pm_offer_when_pools_full_and_pm_has_headroom(role):
+    d = pick(role, meter=PM_HEADROOM, spark=False)
+    assert (d.model, d.offer, d.refused, d.preempt) == (None, 'burn=0.5 ceiling=1', False, None)
+
+
+@pytest.mark.parametrize('role', URGENT_OFFER_ROLES)
+def test_urgent_roles_stay_queued_when_pm_burn_is_over(role):
+    over = Meter(pm=(False, 'over_budget burn=3 ceiling=2'))
+    for meter in (over, Meter()):  # over budget, or no PM meter reading at all
+        d = pick(role, meter=meter, spark=False)
+        assert (d.model, d.offer, d.refused) == (None, '', False)
+
+
+@pytest.mark.parametrize('role', URGENT_OFFER_ROLES)
+def test_urgent_roles_launch_normally_when_a_pool_has_headroom(role):
+    usable = dict.fromkeys(('claude', 'ultra', 'codex', 'grok', 'opencode', 'sarvam'), (True, 'burn=1 ceiling=2'))
+    d = pick(role, meter=Meter(pm=(True, 'burn=0.5 ceiling=1'), **usable))
+    assert d.model and not d.offer
+
+
+@pytest.mark.parametrize('role', URGENT_OFFER_ROLES)
+def test_urgent_role_offer_is_still_denied_for_pins_p0_destructive_and_queue_replay(role):
+    assert not pick(role, 'terra', meter=PM_HEADROOM, spark=False).offer
+    assert not pick(role, brief='PRIORITY: P0', meter=PM_HEADROOM, spark=False).offer
+    assert not pick(role, brief='MODE: cleanup', meter=PM_HEADROOM, spark=False).offer
+    assert not decide(Request(role, 'auto', 1, '', {}), PM_HEADROOM, {}, lambda _: False, 10, offer=False,
+                      spark_throughput=fast_spark).offer
+
+
+@pytest.mark.parametrize('role', ['hd-builder', 'hd-planner', 'hd-proof-qa', 'remote-qa-runner', 'remote-test-runner', 'qa-tester'])
+def test_builders_planners_and_qa_never_get_pm_offer(role):
+    d = pick(role, meter=PM_HEADROOM, spark=False)
+    assert (d.model, d.offer, d.refused) == (None, '', False)
+
+
+def test_pm_offer_damping_counts_live_pm_offers_not_a_static_cap(tmp_path):
+    cache = tmp_path / 'meters.json'
+    cache.write_text(json.dumps({'version': 1, 'generated_at': 1000, 'max_age_seconds': 600, 'pools': {
+        'pm': {'observed_at': 1000, 'pct': 50, 'burn': 1.0, 'budget': 1.3, 'per_lane_rate': 0.1, 'valid_until': 3000}}}))
+    burn = Burn({'PROXY_BURN_V2_CACHE': str(cache), 'PROXY_AGENT_STATE_DIR': str(tmp_path)}, now=1000)
+    for role in URGENT_OFFER_ROLES:
+        offered = [bool(decide(Request(role, 'auto', 1, '', {}), burn, {'pm': live}, lambda _: False, 10,
+                               spark_throughput=fast_spark).offer) for live in range(5)]
+        assert offered == [True, True, True, False, False], role  # burn + (live + 1) * 0.1 <= budget; no fixed lane count
 
 
 def test_damping_includes_pending_candidate_and_rejects_stale(tmp_path):
@@ -438,6 +489,37 @@ def test_return_codes_keep_offer_queue_and_refusal_distinct(tmp_path, monkeypatc
         ['capacity-wait'] if label == 'NO_CAPACITY' else []), 'abandon']
     if label == 'NO_CAPACITY':
         assert f'--orig-arg={model}' in actions[-2][1]
+
+
+@pytest.mark.parametrize('role, pm_ok, expected_rc, label', [
+    *[(role, True, 73, 'IN_PROCESS_AVAILABLE') for role in URGENT_OFFER_ROLES],
+    *[(role, False, 74, 'NO_CAPACITY') for role in (*URGENT_OFFER_ROLES, 'hd-builder', 'hd-planner')],
+    *[(role, True, 74, 'NO_CAPACITY') for role in ('hd-builder', 'hd-planner', 'hd-proof-qa')],
+])
+def test_launcher_rc_73_for_urgent_roles_only_while_pm_burn_has_headroom(tmp_path, monkeypatch, capsys, role, pm_ok,
+                                                                        expected_rc, label):
+    brief = tmp_path / 'brief.md'
+    brief.write_text('MODE: investigate\n')
+    meter = tmp_path / 'burn.json'
+    now = time.time()
+    meter.write_text(json.dumps({'version': 1, 'generated_at': now, 'max_age_seconds': 600, 'pools': {
+        'pm': {'observed_at': now, 'burn': 1 if pm_ok else 12, 'budget': 10, 'per_lane_rate': 0.1},
+    }}))
+    for key, value in {'PROXY_AGENT_RUN_STATE_DIR': str(tmp_path / 'runs'), 'PROXY_AGENT_STATE_DIR': str(tmp_path),
+                       'PROXY_BURN_V2_CACHE': str(meter), 'SPARK_PROXY_CAP': '0', 'PROXY_AGENT_DRY_RUN': '0',
+                       'PROXY_LAUNCHER_QUEUE_REPLAY': '0', 'PROXY_AGENT_PREEMPT': '0'}.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(launcher, 'HOME', tmp_path)
+    monkeypatch.setattr(launcher, 'host_gate', lambda _: None)
+    monkeypatch.setattr(launcher, 'live_pools', lambda *_a, **_kw: {})
+    monkeypatch.setattr(launcher, 'review', lambda *_a: '')  # round-cap helper is its own contract; keep this hermetic
+    monkeypatch.delenv('PROXY_AGENT_NAME', raising=False)
+    monkeypatch.setattr(launcher, 'lane_running', lambda *_a: '')
+    monkeypatch.setattr(launcher, 'state', lambda *_a, **_kw: SimpleNamespace(returncode=0))
+    assert launcher.main([role, str(brief), '--model', 'auto']) == expected_rc
+    out, err = capsys.readouterr()
+    assert label in out + err
+    assert ('IN_PROCESS_AVAILABLE' in out + err) == (expected_rc == 73)
 
 
 @pytest.mark.parametrize('missing_monthly', [False, True])

@@ -51,6 +51,10 @@ PM_TYPES = LOW_TYPES | frozenset({'growth', 'pm-ops-tooling', 'customer-artifact
     'mop-main-repair', 'autoscaler-main-repair', 'explee-outreach', 'superproofer', 'spark-lab', 'main-red-skip',
     'issue-contract-auditor', 'lifecycle-email-agent', 'pm-lock-release'})
 REVIEW_TYPES = frozenset({'pm-admission-reviewer', 'hd-proof-qa'})
+# Urgent roles that may also take the PM in-process offer (rc 73) once every pool is full (Rajiv DM D0AMF0XE6TS
+# ts 1796215772.888419). Builders, planners and QA stay queued. No static cap: the PM burn damping in decide() governs.
+URGENT_TYPES = frozenset({'hd-investigator', 'customer-artifact-investigator', 'e2e-failure-investigator',
+                          'ci-repair-agent', 'pm-admission-reviewer'})
 INK_DEFAULT_TYPES = frozenset({'hd-proof-qa', 'remote-test-runner', 'remote-qa-runner', 'qa-tester',
                                'ci-repair-agent', 'e2e-failure-investigator', 'ci-status-investigator'})
 MODE = re.compile(r'^\s*MODE\s*[:\-]\s*([\w-]+)(?![\w-])', re.I)
@@ -142,7 +146,7 @@ class Request:
     @property
     def in_process(self):
         return (self.model == 'auto' and not self.resume and not self.p0 and not DESTRUCTIVE.search(self.brief) and
-                (self.role in LOW_TYPES | {'growth'} or self.role == 'claude' and self.mode in
+                (self.role in LOW_TYPES | URGENT_TYPES | {'growth'} or self.role == 'claude' and self.mode in
                  {'morning-brief', 'growth', 'heartbeat', 'hourly', 'digest', 'pm-escalation-ladder', 'ladder'}))
 
     @property
