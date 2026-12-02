@@ -283,11 +283,14 @@ def _subscription(pool, config, mod, dial, rows, now, age):
         if not details or any(d['decision'] == 'unknown' for _, d in details):
             raise MeterUnavailable('weekly_pace_unavailable')
         ts = min(d['ts'] for _, d in details)
-        valid_until = min(d['reset'] for _, d in details)
+        weekly_reset = min(d['reset'] for _, d in details)
         # Budget hours run to the earlier of the weekly reset and a still-future
-        # horizon. valid_until stays the weekly reset: it is the sample window,
-        # not the pace target. No horizon means today's weekly-reset budget.
+        # horizon. When that horizon shortens the window, expire the cache entry
+        # there too, so Burn.check's existing budget_period_expired check refuses
+        # after it and the next refresh publishes the ordinary weekly budget.
+        # No horizon means today's weekly-reset budget and valid_until.
         horizon = _codex_horizon(mod, now)
+        valid_until = weekly_reset if horizon is None else min(weekly_reset, horizon)
         open_windows = [_pace(d['ts'], d['pct'],
                               d['reset'] if horizon is None else min(d['reset'], horizon),
                               d['burn'], now, age)
