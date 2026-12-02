@@ -77,6 +77,8 @@ def builder_handoff(out, job, brief):
         return False
     # Be conservative: prose naming a blocker or PR is not an automatic retry.
     prose = text.replace(blocks[0], '') + ' ' + str(result.get('notes', ''))
+    # Only exempt this exact negative phrase; affirmative blocker mentions still stop.
+    prose = re.sub(r'(?i)\bno external blocker (?:was )?identified\b', '', prose)
     if re.search(r'(?i)\b(block(?:ed|er)|pull request|PR\s*#?\s*\d+)\b|/pull/\d+', prose):
         return False
     if not re.search(r'(?im)^\s*ISSUE\s*:\s*#?\d+\b', brief):

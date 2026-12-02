@@ -24,6 +24,20 @@ def test_valid_handoff_checks_branch_pr(tmp_path, monkeypatch, stage):
     assert calls[1][:4] == ['gh', 'pr', 'list', '--head']
 
 
+def test_real_13219_handoff_without_external_blocker(tmp_path, monkeypatch):
+    out = tmp_path / 'out'
+    out.write_text('''Implementation remains incomplete: neither recovery path is wired, and no integration tests, typecheck, Codex review, or PR were completed. No external blocker was identified. The checkout is clean at the existing pushed head; the temporary test-box lease was released, and the handoff was updated.
+
+RESULT_BEGIN
+{"lane":"proxy-build-13219c","type":"hd-builder","issue":13219,"pr":null,"head":"f1b96467af1a9933b98b4822173dd646efab7819","verdict":"HANDOFF","proof_links":[],"next_stage":"implementation","notes":"Recovery paths and required proof remain incomplete; no external blocker was identified.","handoff":"/Users/rajiv/.claude/state/handoffs/issue-13219.md"}
+RESULT_END
+RESULT: HANDOFF implementation incomplete; no PR opened
+HANDOFF: next_stage=implementation
+''')
+    monkeypatch.setattr(worker.subprocess, 'run', lambda args, **kw: SimpleNamespace(stdout='feature' if args[0] == 'git' else '[]'))
+    assert worker.builder_handoff(out, {'type': 'hd-builder', 'cwd': str(tmp_path)}, 'ISSUE:13219')
+
+
 @pytest.mark.parametrize('text,role,brief,prs', [
     (result(verdict='DONE'), 'hd-builder', 'ISSUE: 123', '[]'),
     (result(next_stage='pm-review'), 'hd-builder', 'ISSUE: 123', '[]'),
