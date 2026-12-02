@@ -27,6 +27,16 @@ test("agyComposer on real frames: placeholder is empty, typed, multi-line paste,
   assert.equal(agyComposer(IDLE.replace("Auto mode: edits & safe commands auto-approved", "Draft: check CLI options")).kind, "text");
 });
 
+test("agyComposer reads the composer above a running task strip and fails closed without one", () => {
+  const rule = "─".repeat(40);
+  const strip = "  ● [22:11:48] checking status running";
+  const screen = (body: string) => [rule, body, rule, strip, rule, "? for shortcuts"].join("\n");
+  assert.deepEqual(agyComposer(screen("> ")), { kind: "empty", text: "" });
+  assert.deepEqual(agyComposer(screen("> typed draft")), { kind: "text", text: "typed draft" });
+  assert.equal(agyComposer(screen("not a composer")).kind, "unknown");
+  assert.equal(agyComposer([rule, "> stale output", rule, "not a task strip", rule].join("\n")).kind, "unknown");
+});
+
 test("agyComposerHolds requires the whole payload and accepts only an exact counted placeholder", () => {
   assert.equal(agyComposerHolds(agyComposer(PASTED), "line one line two line three"), true);
   assert.equal(agyComposerHolds(agyComposer(TYPED), "hello cto and more"), false);

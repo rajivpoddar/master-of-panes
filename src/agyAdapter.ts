@@ -56,8 +56,8 @@ export type AgyComposer =
   | { kind: "unknown"; reason: string };
 
 /**
- * The text in agy's input box: the lines between the LAST TWO horizontal rules of the capture
- * (the footer status line sits below the second). No box (trust dialog, boot, a shell) is
+ * The text in agy's input box is between the last two rules, or the preceding pair when an
+ * active-task strip occupies the last pair (the footer status line sits below). No box is
  * `unknown`, never `empty`, so MoP never pastes into a screen it cannot read. An empty box shows a
  * placeholder hint, which counts as empty. Continuation lines of a multi-line paste are indented
  * to the marker width.
@@ -67,7 +67,11 @@ export function agyComposer(pane: string, profile: AgyProfile = DEFAULT_AGY_PROF
   const rules: number[] = [];
   lines.forEach((line, i) => { if (RULE.test(line)) rules.push(i); });
   if (rules.length < 2) return { kind: "unknown", reason: "no_input_box" };
-  const body = lines.slice(rules[rules.length - 2] + 1, rules[rules.length - 1]).map((l) => l.replace(/\s+$/, ""));
+  let end = rules.length - 1;
+  const lastBody = lines.slice(rules[end - 1] + 1, rules[end]);
+  // Agy renders running background tasks in a separate strip below the composer.
+  if (end >= 2 && /^\s*●\s+\[\d{2}:\d{2}:\d{2}\].*\brunning\b/i.test(lastBody[0] ?? "")) end--;
+  const body = lines.slice(rules[end - 1] + 1, rules[end]).map((l) => l.replace(/\s+$/, ""));
   if (body.length === 0) return { kind: "unknown", reason: "empty_box_body" };
   if (!profile.promptMarker.test(body[0])) return { kind: "unknown", reason: "no_prompt_marker" };
   const first = body[0].replace(profile.promptMarker, "");

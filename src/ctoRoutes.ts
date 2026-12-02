@@ -78,7 +78,7 @@ export class CtoTurnTracker {
       if (this.openSinceMs === null) this.openSinceMs = at;
       if (this.prompts.length > 64) this.prompts.splice(0, this.prompts.length - 64);
     } else if (event === "Stop") {
-      if (p.fullyIdle === true) this.openSinceMs = null;
+      if (p.fullyIdle === true || (p.fullyIdle === false && p.terminationReason === "NO_TOOL_CALL")) this.openSinceMs = null;
       this.lastStop = { atMs: at, fullyIdle: p.fullyIdle === true, reason: String(p.terminationReason ?? "") };
     }
   }

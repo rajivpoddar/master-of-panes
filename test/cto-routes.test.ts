@@ -93,6 +93,27 @@ test("send: pastes, submits, accepted only on agy's own turn-start hook; replay 
   assert.equal(conflict.status, 409);
 });
 
+test("send: foreground Stop delivers immediately while a background task runs", async () => {
+  const taskScreen = [RULE, "> ", RULE, "  ● [22:11:48] checking status running", RULE, "? for shortcuts"].join("\n");
+  let sleepsBeforePaste = 0;
+  let h: ReturnType<typeof harness>;
+  h = harness({ sleep: async () => { if (h.fake.pastes.length === 0) sleepsBeforePaste++; } }, { screen: taskScreen });
+  h.tracker.record({ hookEventName: "PreInvocation", lastUserInput: "previous" });
+  h.tracker.record({ hookEventName: "Stop", fullyIdle: false, terminationReason: "NO_TOOL_CALL" });
+  assert.equal(h.tracker.openAgeMs(), null);
+  const res = await h.send("k-background", "wake");
+  assert.equal(res.status, 200);
+  assert.deepEqual(h.fake.pastes, ["wake"]);
+  assert.equal(h.fake.submits, 1);
+  assert.equal(sleepsBeforePaste, 0, "no idle wait before paste");
+
+  const busy = harness({}, { screen: BUSY });
+  busy.tracker.record({ hookEventName: "PreInvocation" });
+  busy.tracker.record({ hookEventName: "Stop", fullyIdle: false, terminationReason: "NO_TOOL_CALL" });
+  assert.equal((await busy.send("k-still-busy", "wake")).status, 503);
+  assert.equal(busy.fake.pastes.length, 0);
+});
+
 test("send: submits only a single matching counted agy paste placeholder", async () => {
   const payload = "long message ".repeat(100).trim();
   for (const [label, visible, expected] of [
