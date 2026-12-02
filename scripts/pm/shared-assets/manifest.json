@@ -1282,6 +1282,15 @@
       "source_path": "claude/scripts/proxy-window-label.py"
     },
     {
+      "canonical_target": "/Users/rajiv/.claude/scripts/proxy-worktree-cleanup.py",
+      "dependencies": [],
+      "dependency_status": "closed",
+      "mode": 420,
+      "ownership_class": "shared-claude-proxy-worktree-cleanup",
+      "sha256": "812c5e6f9f860dca4fb742cd766b52732bb586d36f77ac8ba9f45bbb885d3fe1",
+      "source_path": "claude/scripts/proxy-worktree-cleanup.py"
+    },
+    {
       "additional_targets": [
         "/Users/rajiv/.claude/scripts/qa-visual-proof-gate.py"
       ],
@@ -1606,6 +1615,15 @@
       "ownership_class": "shared-claude-proxy-launcher",
       "sha256": "e43f3e51f9cbb1e559a9e2ec9d2af998fb5356ff19b55692358a75d1b96338bb",
       "source_path": "claude/scripts/wait-terminal.py"
+    },
+    {
+      "canonical_target": "/Users/rajiv/.claude/scripts/worktree-lru-cleanup.py",
+      "dependencies": [],
+      "dependency_status": "closed",
+      "mode": 493,
+      "ownership_class": "shared-claude-worktree-lru-cleanup",
+      "sha256": "f6c07ece8b50324f9643effa1b2286e60d856f8e98445b174bb063d6f0d9be99",
+      "source_path": "claude/scripts/worktree-lru-cleanup.py"
     },
     {
       "canonical_target": "/Users/rajiv/.claude/skills/anthropic-529-overload-inline-fallback/SKILL.md",
@@ -2558,24 +2576,6 @@
       "ownership_class": "shared-codex-skill-test",
       "sha256": "3b20dfdfa3357e0bd0d0252392d0fb7354df63006330f709fd8b912177427710",
       "source_path": "codex/skills/heydonna-slack-postback/scripts/test_cto_slack_rest.py"
-    },
-    {
-      "canonical_target": "/Users/rajiv/.claude/scripts/proxy-worktree-cleanup.py",
-      "dependencies": [],
-      "dependency_status": "closed",
-      "mode": 420,
-      "ownership_class": "shared-claude-proxy-worktree-cleanup",
-      "sha256": "812c5e6f9f860dca4fb742cd766b52732bb586d36f77ac8ba9f45bbb885d3fe1",
-      "source_path": "claude/scripts/proxy-worktree-cleanup.py"
-    },
-    {
-      "canonical_target": "/Users/rajiv/.claude/scripts/worktree-lru-cleanup.py",
-      "dependencies": [],
-      "dependency_status": "closed",
-      "mode": 493,
-      "ownership_class": "shared-claude-worktree-lru-cleanup",
-      "sha256": "f6c07ece8b50324f9643effa1b2286e60d856f8e98445b174bb063d6f0d9be99",
-      "source_path": "claude/scripts/worktree-lru-cleanup.py"
     }
   ],
   "inventory": {
