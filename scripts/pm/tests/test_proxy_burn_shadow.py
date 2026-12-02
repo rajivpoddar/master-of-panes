@@ -80,6 +80,45 @@ def test_codex_zero_sample_at_weekly_rollover(tmp_path, monkeypatch, history, sa
     assert burn.account_decision(key, {key: row}, 'codex', now, {})[0] == 'unknown'
 
 
+def test_codex_moved_window_zero_then_first_nonzero(tmp_path, monkeypatch):
+    """Early/global reset: the previous reset is still in the future, but the new one jumped.
+
+    A fresh 0% sample is 0 burn. The first nonzero sample is pct / hours since the window
+    start (reset - 7d), not the step from the previous sample. Under 15 min that rate is
+    unknown. CTO C0ALZJHGE49 thread 1796188545.219009, ts 1796188632.668999.
+    """
+    week = 7 * 24 * 3600
+    now = 1_800_000_000
+    prev_reset = now + 3 * 24 * 3600  # has not passed; the old "reset <= now" path does not apply
+    new_reset = now + 6 * 24 * 3600
+    key = 'codex:account:weekly'
+    log = tmp_path / 'snapshots'
+    # More than an hour old, so prev() sees it, and its 40% must not become the rate base.
+    log.write_text(json.dumps({'key': key, 'ts': now - 4000, 'pct': 40, 'reset': prev_reset}) + '\n')
+    monkeypatch.setattr(burn, 'LOG', str(log))
+    assert abs(new_reset - prev_reset) >= 60 and prev_reset > now
+
+    zero = {'key': key, 'ts': now, 'pct': 0, 'reset': new_reset}
+    decision, rate, _budget = burn.account_decision(key, {key: zero}, 'codex', now, {})
+    assert decision == 'allow' and rate == 0.0
+
+    start = new_reset - week
+    assert now - start >= 900
+    one = {'key': key, 'ts': now, 'pct': 1, 'reset': new_reset}
+    decision, rate, _budget = burn.account_decision(key, {key: one}, 'codex', now, {})
+    hours = (now - start) / 3600
+    assert decision == 'allow' and rate == pytest.approx(1 / hours)
+    assert rate == pytest.approx(1 / 24)
+    assert rate != pytest.approx((1 - 40) / (4000 / 3600))
+
+    young_reset = now + week - 600  # window began 10 min ago
+    assert 0 < now - (young_reset - week) < 900 and abs(young_reset - prev_reset) >= 60
+    young_zero = {'key': key, 'ts': now, 'pct': 0, 'reset': young_reset}
+    assert burn.account_decision(key, {key: young_zero}, 'codex', now, {})[:2] == ('allow', 0.0)
+    young_one = {'key': key, 'ts': now, 'pct': 1, 'reset': young_reset}
+    assert burn.account_decision(key, {key: young_one}, 'codex', now, {})[0] == 'unknown'
+
+
 def test_fresh_codex_rollover_contributes_to_non_p0_sol_gate(tmp_path, monkeypatch, capsys):
     start, now = 1_800_000_000, 1_800_000_120
     log = tmp_path / 'snapshots'
