@@ -4,14 +4,82 @@
 # from ~/.gemini/config/agents/<name>/, not from the process cwd. Publish
 # symlinks from this AGY_HOME into that config (never replacing a different
 # file) so the pane cwd can be the shared app checkout.
+#
+# Bind the pinned pane id and launcher context before exec, including when
+# recovery respawns this same script. --rollback-links removes only the two
+# config symlinks this cutover created.
 set -euo pipefail
 AGY_HOME=$(cd -P -- "$(dirname -- "$0")/.." && pwd -P)
 export AGY_HOME MOP_CTO_AGY_PID="$$"
+TRASH="/Users/rajiv/.local/bin/trash"
+
+remove_if_ours() {
+  local dst="$1" src="$2"
+  if [ -L "$dst" ] && [ "$(readlink "$dst")" = "$src" ]; then
+    "$TRASH" "$dst"
+  fi
+}
+
+rollback_links() {
+  local gemini="${CTO_GEMINI_CONFIG:-$HOME/.gemini/config}"
+  local agent="${CTO_AGENT:-heydonna-cto}"
+  remove_if_ours "$gemini/hooks.json" "$AGY_HOME/.agents/hooks.json"
+  remove_if_ours "$gemini/agents/$agent" "$AGY_HOME/agents/$agent"
+}
+
+if [ "${1:-}" = "--rollback-links" ]; then
+  if [ "$#" -ne 1 ]; then
+    echo "rollback-links takes no other arguments" >&2
+    exit 1
+  fi
+  rollback_links
+  exit 0
+fi
+
 : "${TMUX_PANE:?CTO agy requires its dedicated tmux pane}"
 AGY_BIN=${AGY_BIN:-"$HOME/.local/bin/agy"}
 APP_CWD=${CTO_APP_CWD:-"$HOME/Downloads/projects/heydonna-app"}
 CTO_AGENT=${CTO_AGENT:-heydonna-cto}
 GEMINI_CONFIG=${CTO_GEMINI_CONFIG:-"$HOME/.gemini/config"}
+
+bind_identity() {
+  local pane_env="$HOME/.config/heydonna/cto-tmux-pane.env"
+  local pinned="" line old_umask tmp
+  if [ ! -f "$pane_env" ]; then
+    echo "Refusing to start: pinned CTO pane id is not bound" >&2
+    exit 1
+  fi
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+      CTO_TMUX_PANE=*) pinned="${line#CTO_TMUX_PANE=}" ;;
+      export\ CTO_TMUX_PANE=*) pinned="${line#export CTO_TMUX_PANE=}" ;;
+    esac
+  done < "$pane_env"
+  pinned="${pinned#"${pinned%%[![:space:]]*}"}"
+  pinned="${pinned%"${pinned##*[![:space:]]}"}"
+  case "$pinned" in
+    \'*\') pinned="${pinned#\'}"; pinned="${pinned%\'}" ;;
+    \"*\") pinned="${pinned#\"}"; pinned="${pinned%\"}" ;;
+  esac
+  if ! [[ "$pinned" =~ ^%[0-9]+$ ]]; then
+    echo "Refusing to start: pinned CTO pane id is invalid" >&2
+    exit 1
+  fi
+  if [ "$TMUX_PANE" != "$pinned" ]; then
+    echo "Refusing to start: this pane is not the pinned CTO pane" >&2
+    exit 1
+  fi
+  old_umask=$(umask)
+  umask 077
+  tmp="$AGY_HOME/.mop/launcher-context.tmp.$$"
+  {
+    printf 'CTO_TMUX_PANE=%s\n' "$TMUX_PANE"
+    printf 'MOP_CTO_AGY_PID=%s\n' "$$"
+    printf 'AGY_HOME=%s\n' "$AGY_HOME"
+  } > "$tmp"
+  mv -f "$tmp" "$AGY_HOME/.mop/launcher-context"
+  umask "$old_umask"
+}
 
 publish_link() {
   local src="$1" dst="$2"
@@ -34,6 +102,7 @@ test -x "$AGY_BIN"
 test -d "$APP_CWD"
 test -f "$AGY_HOME/.agents/hooks.json"
 test -f "$AGY_HOME/agents/$CTO_AGENT/agent.md"
+bind_identity
 publish_link "$AGY_HOME/.agents/hooks.json" "$GEMINI_CONFIG/hooks.json"
 publish_link "$AGY_HOME/agents/$CTO_AGENT" "$GEMINI_CONFIG/agents/$CTO_AGENT"
 cd "$APP_CWD"

@@ -30,7 +30,7 @@ python3 -I scripts/slack-cutover/install-cto-agy.py "$CTO_WORKSPACE"
 
 ## 2. Switch only after PM confirmation
 
-1. Use the existing pane `0:0.1` for CTO, with cwd `/Users/rajiv/Downloads/projects/heydonna-app` (the same checkout as PM `0:0.0`). The persona is `agy --agent heydonna-cto`. The launcher publishes symlinks from the dedicated workspace into `~/.gemini/config` (hooks.json and agents/heydonna-cto) because that is where native agy loads them; it refuses to replace a different file. Hooks and the hook token stay under `~/.local/share/heydonna-cto-agy`, outside the app repo. PM stays at `0:0.0`; the tail pane has moved to window 4. Confirm pane 1 is available for CTO before respawning it. Set `remain-on-exit` only on the CTO pane; record tmux's `%…` pane ID, `$…` session ID, `AGY_HOME` and `AGY_BIN` in `~/.config/heydonna/cto-tmux-pane.env` (0600). Keep `AGY_HOME` outside the PM checkout. Set `MOP_PORT` in the launcher environment only if it is not 3100. Do not install a second Mac CTO listener.
+1. Use the existing pane `0:0.1` for CTO, with cwd `/Users/rajiv/Downloads/projects/heydonna-app` (the same checkout as PM `0:0.0`). The persona is `agy --agent heydonna-cto`. The launcher publishes symlinks from the dedicated workspace into `~/.gemini/config` (hooks.json and agents/heydonna-cto) because that is where native agy loads them; it refuses to replace a different file. Hooks and the hook token stay under `~/.local/share/heydonna-cto-agy`, outside the app repo. PM stays at `0:0.0`; the tail pane has moved to window 4. Confirm pane 1 is available for CTO before respawning it. Set `remain-on-exit` only on the CTO pane. Write tmux's `%…` pane ID, `$…` session ID, `AGY_HOME` and `AGY_BIN` to `~/.config/heydonna/cto-tmux-pane.env` (0600) **before** the respawn, so the launcher can refuse any other pane. The launcher then writes `.mop/launcher-context` (pane id, its pid, `AGY_HOME`) and only then execs agy. Recovery respawns the same launcher, which rebinds that context before agy starts. The global hook returns before reading a prompt or the hook token unless `TMUX_PANE` is that pinned id and the context matches. Keep `AGY_HOME` outside the PM checkout. Set `MOP_PORT` in the launcher environment only if it is not 3100. Do not install a second Mac CTO listener.
 
 ```bash
 # Mac; CTO_WORKSPACE from preparation, after confirming 0:0.1 is the CTO pane.
@@ -42,13 +42,15 @@ PANE_ENV="$HOME/.config/heydonna/cto-tmux-pane.env"
 test -x "$AGY_BIN"
 test -d "$APP_CWD"
 test ! -e "$PANE_ENV"
+install -d -m 700 "$(dirname "$PANE_ENV")"
 CTO_PANE=$(tmux display-message -t '0:0.1' -p '#{pane_id}')
 [[ "$CTO_PANE" =~ ^%[0-9]+$ ]]
 [[ $(tmux display-message -t "$CTO_PANE" -p '#{session_name}:#{window_index}.#{pane_index}') == '0:0.1' ]]
 CTO_SESSION=$(tmux display-message -t "$CTO_PANE" -p '#{session_id}')
+printf "CTO_TMUX_PANE='%s'\nCTO_TMUX_SESSION='%s'\nAGY_HOME='%s'\nAGY_BIN='%s'\nMOP_PORT='%s'\n" "$CTO_PANE" "$CTO_SESSION" "$CTO_WORKSPACE" "$AGY_BIN" "${MOP_PORT:-3100}" > "$PANE_ENV"
+chmod 600 "$PANE_ENV"
 tmux set-option -p -t "$CTO_PANE" remain-on-exit on
 tmux respawn-pane -k -t "$CTO_PANE" -c "$APP_CWD" /usr/bin/env "AGY_BIN=$AGY_BIN" "MOP_PORT=${MOP_PORT:-3100}" /bin/bash "$CTO_WORKSPACE/.mop/launch-cto-agy.sh"
-printf "CTO_TMUX_PANE='%s'\nCTO_TMUX_SESSION='%s'\nAGY_HOME='%s'\nAGY_BIN='%s'\nMOP_PORT='%s'\n" "$CTO_PANE" "$CTO_SESSION" "$CTO_WORKSPACE" "$AGY_BIN" "${MOP_PORT:-3100}" > "$PANE_ENV"
 ```
 
 2. Trust the app checkout if agy asks. Confirm authentication, `agy agents` lists `heydonna-cto`, and `/hooks` shows `mop-cto-lifecycle` (`PreInvocation`, `PostInvocation`, `Stop`) from the published `~/.gemini/config/hooks.json` symlink. Sprinto is not an MCP server: the persona calls `bin/sprinto-query`. Activate the approved MoP artifacts via the existing operator release flow; verify served revision, preserved DB pin, and `/cto/health` reporting the expected immutable pane, cwd of the app checkout, and `command: agy`. If the pane is removed rather than dead, MoP does not guess a replacement. A retained dead pane recovers in place with `--continue` under the CTO-only budget. The launcher adds `--agent heydonna-cto` itself.
@@ -59,5 +61,10 @@ printf "CTO_TMUX_PANE='%s'\nCTO_TMUX_SESSION='%s'\nAGY_HOME='%s'\nAGY_BIN='%s'\n
 ## 3. Rollback
 
 - Disable the new CTO socket and Pushya listener before returning the old CTO app consumer to Superproofer. Restore the old Mac bridge runtime/config and PM settings without replaying mailbox events. Keep MoP/bridge DBs (`cto_deliveries` and MoP custody), the dedicated pane, and Pushya’s spool and browser state. The bridge startup attestation must match the rollback version.
+- Remove only the config links this cutover created. From the CTO workspace, `launch-cto-agy.sh --rollback-links` trashes `~/.gemini/config/hooks.json` and `~/.gemini/config/agents/heydonna-cto` only when those paths are symlinks to this workspace. A regular file, a different symlink, any other agent, and the workspace itself stay in place.
+
+```bash
+/bin/bash "$CTO_WORKSPACE/.mop/launch-cto-agy.sh" --rollback-links
+```
 - Restore the prior role and Desktop automation configuration, preserving state and schedules. Only then start the old named Superproofer CTO listener. A removed pane may need an operator to provision a new immutable ID at `0:0.1`; never retarget to a login shell or the PM pane `0:0.0`.
 - Reconcile the exact source tuple before any manual recovery. Retry only proven zero-effect rows using the same key. `started`, `ambiguous`, digest mismatch and missing custody are not delivery and are not authority to replay. Read the original event in Slack if a row cannot be proven delivered.
