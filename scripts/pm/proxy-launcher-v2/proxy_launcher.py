@@ -23,6 +23,7 @@ import uuid
 SCRIPTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS))  # -I excludes the script directory; add this trusted directory only.
 from proxy_burn import Burn, sarvam_transcripts
+from proxy_bans import restrictions
 from proxy_pools import INK, QWEN, REVIEW_TYPES, Request, decide, identity, model_arg, nested_models, pool_of, resolved_type, sizing
 
 HOME = Path.home()
@@ -567,7 +568,13 @@ def hydrate(args, env):
     args.role = resolved_type(args.role, brief)
     if args.pm_role:
         env['PROXY_AGENT_PM_ROLE'] = '1'
-    return Request(args.role, args.model, args.rung, brief, env, bool(args.resume))
+    try:
+        issue, source = restrictions(brief, env) if args.model == 'auto' else (None, '')
+    except ValueError as exc:
+        raise Refusal(75, str(exc)) from exc
+    if source:
+        note(f'BAN_SKIP_SPARK issue={issue if issue is not None else "unknown"} source={source}')
+    return Request(args.role, args.model, args.rung, brief, env, bool(args.resume), issue, source)
 
 
 def agent_doc(role, cwd):

@@ -132,7 +132,10 @@ def v2_request(entry, env, argv):
     rung = option(argv, '--rung') or '1'
     if rung not in ('1', '2', '3'):
         raise ValueError('invalid_rung')
-    return Request(role, option(argv, '--model') or 'auto', int(rung), brief, env, bool(option(argv, '--resume')))
+    model = option(argv, '--model') or 'auto'
+    from proxy_bans import restrictions
+    issue, source = restrictions(brief, env) if model == 'auto' else (None, '')
+    return Request(role, model, int(rung), brief, env, bool(option(argv, '--resume')), issue, source)
 
 
 def now_iso():

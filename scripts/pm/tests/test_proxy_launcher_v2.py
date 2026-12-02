@@ -703,12 +703,12 @@ def replay(tmp_path):
             d.mkdir()
         for name, text in {'memory_pressure': 'printf "System-wide memory free percentage: 70%%\\n"',
                            'sysctl': 'printf "used = 0M\\n"', 'ps': 'exit 0',
-                           'git': 'exit 91', 'tmux': 'exit 91', 'claude': 'exit 91', 'gh': 'exit 91'}.items():
+                           'git': 'exit 91', 'tmux': 'exit 91', 'claude': 'exit 91', 'gh': '''printf '%s\\n' '{"closingIssuesReferences":[]}' '''}.items():
             p = stubs / name
             p.write_text('#!/bin/bash\n' + text + '\n')
             p.chmod(0o700)
         for name in ('proxy-agent.sh', 'proxy-agent-v2.sh', 'proxy_dispatch.py', 'proxy_launcher.py', 'proxy_pools.py', 'proxy_burn.py',
-                     'proxy-run-state.py', 'proxy-burn-shadow.py'):
+                     'proxy-run-state.py', 'proxy-burn-shadow.py', 'proxy_bans.py'):
             source = SCRIPT_DIR / name if (SCRIPT_DIR / name).is_file() else LEGACY / name
             shutil.copy2(source, scripts / name)
         (scripts / 'proxy-review-cap.py').write_text('import sys\nassert sys.argv[1] in {"preview", "check"}\n')
@@ -869,6 +869,7 @@ def test_resuming_a_lane_whose_stored_cwd_is_the_pm_checkout_is_refused(tmp_path
 
 @pytest.mark.parametrize('check_rc', [0, 76])
 def test_review_cap_check_still_runs_before_an_offer_and_an_offer_reserves_nothing(tmp_path, monkeypatch, capsys, check_rc):
+    monkeypatch.setattr(launcher, 'restrictions', lambda *_: (None, ''))
     brief = tmp_path / 'brief.md'
     brief.write_text('PR: #101\n')
     meter, now = tmp_path / 'burn.json', time.time()

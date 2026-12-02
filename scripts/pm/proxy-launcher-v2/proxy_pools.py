@@ -99,6 +99,8 @@ class Request:
     brief: str
     env: dict
     resume: bool = False
+    ban_issue: int | None = None
+    ban_source: str = ''
 
     @property
     def mode(self):
@@ -170,13 +172,16 @@ def policy_reason(req, model, no_codex=False):
 
 
 def candidates(req):
-    """One ordered walk for every auto launch: Spark (Inkling) first, then the tier's cloud order. No role, shape or priority
-    removes Spark or a cloud pool from the walk; only an exact pin replaces it."""
+    """Walk eligible auto pools in order; exact pins bypass issue bans."""
     if req.model != 'auto':
         return (resolve_pin(req.model),)
     models = TIERS[req.tier]
     if req.role in {'hd-builder', 'hd-proof-qa'} and req.env.get('PROXY_AGENT_PI_DEFAULT', '0') != '0':
         models = tuple('pi/' + INK if m == INK else m for m in models)
+    if req.ban_source == 'handoff':
+        models = tuple(m for m in models if pool_of(m) != 'spark')
+    elif req.ban_source == 'save-v2':
+        models = tuple(m for m in models if pool_of(m) in {'claude', 'ultra'} or identity(m) == TERRA)
     return models
 
 
