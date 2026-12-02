@@ -140,6 +140,13 @@ def _pace(ts, pct, reset, burn, now, age):
             'budget': (100 - pct) / ((reset - now) / 3600)}
 
 
+def _codex_horizon(mod, now):
+    """Future Codex pacing horizon, or None. Same file and parser as the dial
+    (proxy-burn-shadow load_horizons / active_horizon): a missing, malformed or
+    past burn-horizons.json entry paces to the weekly reset."""
+    return mod.active_horizon('codex', mod.load_horizons(), now)
+
+
 def _history(path, keys):
     rows = {key: [] for key in keys}
     with open(path, encoding='utf-8') as handle:
@@ -277,7 +284,13 @@ def _subscription(pool, config, mod, dial, rows, now, age):
             raise MeterUnavailable('weekly_pace_unavailable')
         ts = min(d['ts'] for _, d in details)
         valid_until = min(d['reset'] for _, d in details)
-        open_windows = [_pace(d['ts'], d['pct'], d['reset'], d['burn'], now, age)
+        # Budget hours run to the earlier of the weekly reset and a still-future
+        # horizon. valid_until stays the weekly reset: it is the sample window,
+        # not the pace target. No horizon means today's weekly-reset budget.
+        horizon = _codex_horizon(mod, now)
+        open_windows = [_pace(d['ts'], d['pct'],
+                              d['reset'] if horizon is None else min(d['reset'], horizon),
+                              d['burn'], now, age)
                         for _, d in details if d['decision'] in ('allow', 'over_budget')]
         burn = sum(d['burn'] for d in open_windows)
         budget = sum(d['budget'] for d in open_windows)

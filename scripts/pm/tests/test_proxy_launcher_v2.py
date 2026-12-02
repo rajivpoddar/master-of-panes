@@ -271,7 +271,8 @@ def test_codex_weekly_does_not_require_a_5h_sample():
         return {'accounts': [('account', account)]}
 
     mod = SimpleNamespace(model_pool=lambda _: 'codex', read_config=lambda _: {},
-                          bindings=lambda *_: ('codex', ['account']), pool_status=weekly_only)
+                          bindings=lambda *_: ('codex', ['account']), pool_status=weekly_only,
+                          load_horizons=lambda: {}, active_horizon=lambda *_: None)
     result = _subscription('codex', {'model': 'codex-model'}, mod, SimpleNamespace(CONFIG='unused'), rows, 1000, 600)
     assert (result['burn'], result['budget'], result['valid_until']) == (0.2, 25, 4600)
 
