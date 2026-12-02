@@ -32,6 +32,8 @@ test("agyComposerHolds requires the whole payload and refuses paste placeholders
   assert.equal(agyComposerHolds(agyComposer(TYPED), "hello cto and more"), false);
   assert.equal(agyComposerHolds({ kind: "text", text: "line one\n[Pasted text #1 +40 lines]" }, "x"), false);
   assert.equal(agyComposerHolds({ kind: "unknown", reason: "x" }, "x"), false);
+  assert.equal(agyComposerHolds({ kind: "text", text: '{"url":"https://exam\nple.test/path"}' }, '{"url":"https://example.test/path"}'), true);
+  assert.equal(agyComposerHolds({ kind: "text", text: "x" }, "  \n"), false);
 });
 
 test("agyIsBusy detects running turn, not idle", () => {

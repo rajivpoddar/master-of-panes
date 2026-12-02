@@ -23,7 +23,7 @@ import { join } from "node:path";
 import type { Hono } from "hono";
 
 import {
-  CTO_MAX_OPEN_TURN_MS, agyComposer, agyComposerHolds, agyIsBusy, confirmAgyAcceptance,
+  CTO_MAX_OPEN_TURN_MS, agyComposer, agyComposerHolds, agyIsBusy, confirmAgyAcceptance, hookAcceptsPrompt,
   type AgyHookPromptEvent, type AgyProfile, DEFAULT_AGY_PROFILE,
 } from "./agyAdapter.js";
 import { CTO_AGENT_COMMAND, CTO_SLOT_ID, type CtoPaneConfig, type CtoPaneResult } from "./ctoPane.js";
@@ -249,8 +249,12 @@ export function registerCtoRoutes(app: Hono, deps: CtoRouteDeps) {
         // 2. Paste as one bracketed paste and prove it landed before submitting.
         if (!(await deps.paste(paneId, text, pid))) return { status: 502, body: { success: false, reason: "cto_paste_outcome_unknown" } };
         await sleep(dwellMs);
-        const after = agyComposer(await deps.capture(paneId).catch(() => ""), profile);
-        const landed = agyComposerHolds(after, text);
+        let landed = false;
+        for (let elapsed = 0; elapsed <= 2500; elapsed += 250) {
+          const after = agyComposer(await deps.capture(paneId).catch(() => ""), profile);
+          if (agyComposerHolds(after, text)) { landed = true; break; }
+          if (elapsed < 2500) await sleep(250);
+        }
         if (!landed) {
           // A write already happened. Even an empty frame does not prove the TUI had no effect.
           return { status: 502, body: { success: false, reason: "cto_paste_unverified" } };
@@ -260,6 +264,12 @@ export function registerCtoRoutes(app: Hono, deps: CtoRouteDeps) {
         // 3. Submit, then require agy's own record of THIS prompt.
         const hookCursor = deps.tracker.activitySequence();
         if (!(await deps.submit(paneId, pid))) return { status: 502, body: { success: false, reason: "cto_submit_failed" } };
+        await sleep(500);
+        const remaining = agyComposer(await deps.capture(paneId).catch(() => ""), profile);
+        if (agyComposerHolds(remaining, text) && !hookAcceptsPrompt(deps.tracker.promptEvents(hookCursor), text, 0)) {
+          if (!(await recipientIntact())) return { status: 502, body: { success: false, reason: "recipient_changed_after_paste" } };
+          if (!(await deps.submit(paneId, pid))) return { status: 502, body: { success: false, reason: "cto_submit_failed" } };
+        }
         const proof = await confirmAgyAcceptance({
           sentText: text,
           hookEvents: () => deps.tracker.promptEvents(hookCursor),

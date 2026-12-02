@@ -93,6 +93,55 @@ test("send: pastes, submits, accepted only on agy's own turn-start hook; replay 
   assert.equal(conflict.status, 409);
 });
 
+test("send: waits for a slowly rendered soft-wrapped payload", async () => {
+  let captures = 0;
+  let h: ReturnType<typeof harness>;
+  h = harness({ capture: async () => {
+    captures++;
+    if (captures <= 3) return IDLE;
+    return h.fake.screen;
+  }, paste: async (_pane, text) => {
+    h.fake.pastes.push(text);
+    h.fake.screen = typed('{"url":"https://exam\nple.test/path"}');
+    return true;
+  } });
+  const res = await h.send("k-slow", '{"url":"https://example.test/path"}');
+  assert.equal(res.status, 200);
+  assert.ok(captures >= 5);
+  assert.equal(h.fake.submits, 1);
+});
+
+test("send: retries a swallowed Enter once while payload remains", async () => {
+  let h: ReturnType<typeof harness>;
+  h = harness({ submit: async () => {
+    h.fake.submits++;
+    if (h.fake.submits === 2) {
+      h.fake.screen = BUSY;
+      h.tracker.record({ hookEventName: "PreInvocation", lastUserInput: "wake", invocationNum: 0 });
+    }
+    return true;
+  } });
+  assert.equal((await h.send("k-swallowed", "wake")).status, 200);
+  assert.equal(h.fake.submits, 2);
+});
+
+test("send: does not retry when acceptance is already recorded despite a stale frame", async () => {
+  let h: ReturnType<typeof harness>;
+  h = harness({ submit: async () => {
+    h.fake.submits++;
+    h.tracker.record({ hookEventName: "PreInvocation", lastUserInput: "wake", invocationNum: 0 });
+    return true;
+  } });
+  assert.equal((await h.send("k-stale-frame", "wake")).status, 200);
+  assert.equal(h.fake.submits, 1);
+});
+
+test("send: does not retry Enter when the payload is gone", async () => {
+  const h = harness({}, { hookOnSubmit: false });
+  assert.equal((await h.send("k-gone", "wake")).status, 502);
+  assert.equal(h.fake.submits, 1);
+});
+
 test("send: busy turn is a zero-effect refusal and the same key can retry once idle", async () => {
   const h = harness({}, { screen: BUSY });
   const first = await h.send("k-busy", "wake");

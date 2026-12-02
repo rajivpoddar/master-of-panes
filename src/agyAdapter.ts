@@ -86,8 +86,9 @@ export function agyIsBusy(pane: string, profile: AgyProfile = DEFAULT_AGY_PROFIL
 export function agyComposerHolds(composer: AgyComposer, payload: string): boolean {
   if (composer.kind !== "text") return false;
   if (/\[Pasted text/i.test(composer.text)) return false;
-  const squash = (s: string) => s.replace(/\s+/g, " ").trim();
-  return squash(composer.text) === squash(payload);
+  const normalize = (s: string) => s.replace(/\s+/g, "");
+  const expected = normalize(payload);
+  return expected.length > 0 && normalize(composer.text).includes(expected);
 }
 
 function textOf(value: unknown): string[] {
