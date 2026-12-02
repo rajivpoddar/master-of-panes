@@ -1573,6 +1573,27 @@ def _gate_step_succeeded(job):
         successful(step) and step.get("name") == UNIT_GATE_STEP for step in steps)
 
 
+def _carrying_select_attempt_binds(current, attested, attempt_started, run, gate, jobs):
+    """Carried-over unit-select: this attempt's succeeded gate, same run and head."""
+    head = run.get("head_sha")
+    if (attested is None or current is None or attested >= current
+            or attempt_started is None or not isinstance(head, str)
+            or HEX40.fullmatch(head) is None or not successful(gate)
+            or gate.get("run_attempt") != current):
+        return False
+    select = [job for job in jobs if job["name"] == "unit-select"]
+    if len(select) != 1:
+        return False
+    select = select[0]
+    return (select.get("run_id") == run.get("id")
+            and select.get("head_sha") == head
+            and select.get("conclusion") == "success"
+            # GitHub re-stamps the carried job to the latest attempt number.
+            and select.get("run_attempt") == current
+            and _started_before(select, attempt_started)
+            and _completed_before(select, attempt_started))
+
+
 def receipt_attempt_binds(receipt_attempt, run, gate, jobs):
     """The schedule receipt names the attempt that actually executed the gate.
 
@@ -1597,6 +1618,14 @@ def receipt_attempt_binds(receipt_attempt, run, gate, jobs):
     if current is None or attested is None or attested > current:
         return False
     attempt_started = _utc_instant(run.get("run_started_at"))
+    # Rerun-failed carries the successful unit-select job forward with the
+    # earlier attempt's schedule receipt while unit-gate runs (and succeeds) on
+    # this attempt. Accept that one receipt; anything else needs this attempt's
+    # own gate attestation or the historical jobs proof. The receipt's own head
+    # and run id are checked once facts are parsed, by the caller.
+    if (not _started_before(gate, attempt_started)
+            and _carrying_select_attempt_binds(current, attested, attempt_started, run, gate, jobs)):
+        return True
     if _started_before(gate, attempt_started):
         if attested >= current:
             return False

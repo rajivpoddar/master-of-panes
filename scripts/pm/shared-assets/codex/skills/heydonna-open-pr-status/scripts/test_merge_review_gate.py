@@ -1461,6 +1461,37 @@ def t73_carried_gate_does_not_cover_a_different_shard_execution():
     assert merge.unit_gate_attested_count(run, jobs, required) is None
 
 
+def _carried_select_world():
+    # rerun-failed: the unit-select job is carried from the earlier attempt
+    # (started and completed before it); unit-gate re-executes on this attempt.
+    run, jobs, required = _carried_unit_world(
+        2, 1, gate_started=stamp(40), shard_started=stamp(40))
+    for job in jobs:
+        if job["name"] == "unit-select":
+            job["started_at"] = stamp(0)
+            job["completed_at"] = stamp(10)
+    return run, jobs, required
+
+
+def t80_carried_select_with_reexecuted_gate_attests():
+    # The unit-select receipt is earlier (run 46893941868); the gate is not.
+    run, jobs, required = _carried_select_world()
+    gate = next(job for job in jobs if job["name"] == "unit-gate")
+    select = next(job for job in jobs if job["name"] == "unit-select")
+    assert gate["started_at"] == stamp(40), gate
+    assert select["started_at"] == stamp(0), select
+    assert select["completed_at"] == stamp(10), select
+    assert merge.unit_gate_attested_count(run, jobs, required) == 3
+    merge.verify_ci_required_jobs(run, jobs, required)
+
+
+def t81_carried_select_for_a_different_head_refuses():
+    # An earlier receipt bound to a head other than the required head is invalid.
+    run, jobs, required = _carried_select_world()
+    required["head"] = "b" * 40
+    assert merge.unit_gate_attested_count(run, jobs, required) is None
+
+
 def t74_copied_gate_binds_only_the_attempt_whose_window_contains_it():
     # The gate ran in attempt 1. Attempts 2 and 3 reissue that row with the
     # same timestamps, so a jobs-list match cannot tell them apart. At attempt
