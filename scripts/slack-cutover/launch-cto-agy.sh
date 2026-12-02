@@ -1,13 +1,16 @@
 #!/bin/bash
 # Must be exec'd by the pinned tmux pane. Does not edit Claude settings.
-# Native agy loads hooks from ~/.gemini/config/hooks.json and --agent personas
-# from ~/.gemini/config/agents/<name>/, not from the process cwd. Publish
-# symlinks from this AGY_HOME into that config (never replacing a different
-# file) so the pane cwd can be the shared app checkout.
+# Native agy loads hooks from ~/.gemini/config/hooks.json and always-on rule
+# files from ~/.gemini/config/rules/, not from the process cwd. It runs plain
+# `agy` (no --agent, which would drop the shell tool): the CTO persona is the
+# split rule files in $AGY_HOME/rules. Publish symlinks from this AGY_HOME into
+# that config (never replacing a different file) so the pane cwd can be the
+# shared app checkout.
 #
 # Bind the pinned pane id and launcher context before exec, including when
-# recovery respawns this same script. --rollback-links removes only the two
-# config symlinks this cutover created.
+# recovery respawns this same script. --rollback-links removes only the config
+# symlinks this cutover created (hooks.json, rules/mop-cto-*.md, and the legacy
+# agents/<name> link from the --agent cutover).
 set -euo pipefail
 AGY_HOME=$(cd -P -- "$(dirname -- "$0")/.." && pwd -P)
 export AGY_HOME MOP_CTO_AGY_PID="$$"
@@ -23,8 +26,12 @@ remove_if_ours() {
 rollback_links() {
   local gemini="${CTO_GEMINI_CONFIG:-$HOME/.gemini/config}"
   local agent="${CTO_AGENT:-heydonna-cto}"
+  local link
   remove_if_ours "$gemini/hooks.json" "$AGY_HOME/.agents/hooks.json"
   remove_if_ours "$gemini/agents/$agent" "$AGY_HOME/agents/$agent"
+  for link in "$gemini"/rules/mop-cto-[0-9][0-9].md; do
+    remove_if_ours "$link" "$AGY_HOME/rules/$(basename -- "$link")"
+  done
 }
 
 if [ "${1:-}" = "--rollback-links" ]; then
@@ -101,9 +108,20 @@ publish_link() {
 test -x "$AGY_BIN"
 test -d "$APP_CWD"
 test -f "$AGY_HOME/.agents/hooks.json"
-test -f "$AGY_HOME/agents/$CTO_AGENT/agent.md"
+RULE_FILES=("$AGY_HOME"/rules/mop-cto-[0-9][0-9].md)
+test -f "${RULE_FILES[0]}"
 bind_identity
 publish_link "$AGY_HOME/.agents/hooks.json" "$GEMINI_CONFIG/hooks.json"
-publish_link "$AGY_HOME/agents/$CTO_AGENT" "$GEMINI_CONFIG/agents/$CTO_AGENT"
+# The --agent cutover linked agents/<name> without tools:, which left the pane with no shell. Drop only our link.
+remove_if_ours "$GEMINI_CONFIG/agents/$CTO_AGENT" "$AGY_HOME/agents/$CTO_AGENT"
+# Remove published rule links whose target part no longer exists (persona re-split into fewer parts).
+for link in "$GEMINI_CONFIG"/rules/mop-cto-[0-9][0-9].md; do
+  if [ -L "$link" ] && [ "$(dirname -- "$(readlink "$link")")" = "$AGY_HOME/rules" ] && [ ! -e "$link" ]; then
+    "$TRASH" "$link"
+  fi
+done
+for rule in "${RULE_FILES[@]}"; do
+  publish_link "$rule" "$GEMINI_CONFIG/rules/$(basename -- "$rule")"
+done
 cd "$APP_CWD"
-exec "$AGY_BIN" --agent "$CTO_AGENT" "$@"
+exec "$AGY_BIN" "$@"

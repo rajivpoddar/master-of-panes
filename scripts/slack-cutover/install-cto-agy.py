@@ -2,7 +2,9 @@
 """Prepare the dedicated workspace; do not create or start a pane or edit global settings."""
 import argparse
 import json
+import os
 from pathlib import Path
+import re
 import secrets
 import shlex
 import stat
@@ -18,6 +20,20 @@ def install_file(target, contents):
             raise SystemExit(f"Refusing to overwrite {target}")
 
 
+def install_managed(target, contents):
+    """Write a file this installer owns, replacing older content atomically (no partial reads)."""
+    if target.is_symlink():
+        raise SystemExit(f"Refusing to write through a symlink: {target}")
+    if target.exists() and target.read_text() == contents:
+        return
+    mode = target.stat().st_mode & 0o777 if target.exists() else 0o600
+    tmp = target.with_name(f".{target.name}.tmp{os.getpid()}")
+    with tmp.open("w") as stream:
+        stream.write(contents)
+    tmp.chmod(mode)
+    os.replace(tmp, target)
+
+
 RECALL_BEGIN = "<!-- mop-cto-recall:begin -->"
 
 
@@ -31,39 +47,90 @@ headers from ~/.claude/scripts/sprinto-mcp-headers.py and never prints the token
 """
 
 
-def install_persona(workspace, source, persona):
-    """Write the --agent persona outside the app repo. agy discovers it by name."""
+RULE_PREFIX = "mop-cto-"
+RULE_FRONTMATTER = "---\ntrigger: always_on\n---\n"
+# agy truncates any one rule file past 24,000 bytes. Stay far below it so nothing is cut.
+RULE_TARGET_BYTES = 8000
+RULE_HARD_BYTES = 20000
+
+
+def split_blocks(text):
+    """Split markdown into heading-led blocks (fence-aware); oversized blocks split at blank lines."""
+    blocks, current, fenced = [], [], False
+    for line in text.rstrip("\n").split("\n"):
+        if line.startswith("```"):
+            fenced = not fenced
+        if line.startswith("## ") and not fenced and current:
+            blocks.append("\n".join(current))
+            current = []
+        current.append(line)
+    blocks.append("\n".join(current))
+    out = []
+    for block in blocks:
+        if len(block.encode()) <= RULE_TARGET_BYTES:
+            out.append(block)
+            continue
+        piece = ""
+        for para in block.split("\n\n"):
+            if piece and len((piece + "\n\n" + para).encode()) > RULE_TARGET_BYTES:
+                out.append(piece)
+                piece = para
+            else:
+                piece = piece + "\n\n" + para if piece else para
+        out.append(piece)
+    return out
+
+
+def pack_parts(blocks):
+    parts, current = [], ""
+    for block in blocks:
+        if current and len((current + "\n\n" + block).encode()) > RULE_TARGET_BYTES:
+            parts.append(current)
+            current = block
+        else:
+            current = current + "\n\n" + block if current else block
+    parts.append(current)
+    return parts
+
+
+def install_rules(workspace, source, persona):
+    """Write the CTO persona as always-on agy rule files in <workspace>/rules.
+
+    Plain `agy` (no --agent) loads ~/.gemini/config/rules/*.md; the launcher
+    symlinks each file there. Every part stays far below agy's 24,000-byte
+    per-file truncation and carries a numbered marker, so a pane can prove all
+    parts loaded.
+    """
     body_path = persona or (source / "cto-agent-body.md")
     if not body_path.is_file():
         raise SystemExit(f"Missing CTO persona: {body_path}")
     body = body_path.read_text()
     if body.startswith("+ ") or "\n+ " in body:
         raise SystemExit(f"Refusing persona with a stray diff marker: {body_path}")
-    agent_dir = workspace / "agents" / AGENT_NAME
-    if agent_dir.is_symlink():
-        raise SystemExit(f"Expected a local agent directory: {agent_dir}")
-    agent_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    script_src = source / "sprinto-query.py"
     bin_dir = workspace / "bin"
     bin_dir.mkdir(mode=0o700, exist_ok=True)
     script = bin_dir / "sprinto-query"
-    install_file(script, script_src.read_text())
+    install_managed(script, (source / "sprinto-query.py").read_text())
     script.chmod(stat.S_IRWXU)
-    note = SPRINTO_NOTE.format(bin=script)
     recall = (source / "cto-agy-recall-section.md").read_text().rstrip("\n")
-    agent = "\n".join([
-        "---",
-        f"name: {AGENT_NAME}",
-        "description: HeyDonna CTO (Abhijit) on the agy pane. Architectural review and PM guidance, not the default coder.",
-        "mainAgent: true",
-        "subagent: false",
-        "---",
-        body.rstrip("\n"),
-        "",
-        recall,
-        note,
-    ])
-    install_file(agent_dir / "agent.md", agent)
+    blocks = split_blocks(body) + [recall + "\n" + SPRINTO_NOTE.format(bin=script).rstrip("\n")]
+    parts = pack_parts(blocks)
+    rules = workspace / "rules"
+    if rules.is_symlink():
+        raise SystemExit(f"Expected a local rules directory: {rules}")
+    rules.mkdir(mode=0o700, exist_ok=True)
+    wanted = set()
+    for index, text in enumerate(parts, 1):
+        name = f"{RULE_PREFIX}{index:02d}.md"
+        marker = f"<!-- mop-cto-persona part {index}/{len(parts)} -->"
+        contents = f"{RULE_FRONTMATTER}{marker}\n{text.rstrip(chr(10))}\n"
+        if len(contents.encode()) >= RULE_HARD_BYTES:
+            raise SystemExit(f"Persona part {name} is too large for agy ({len(contents.encode())} bytes)")
+        install_managed(rules / name, contents)
+        wanted.add(name)
+    for old in rules.glob(f"{RULE_PREFIX}[0-9][0-9].md"):
+        if old.name not in wanted:
+            old.unlink()  # generated by this installer; superseded by the current numbering
 
 
 def install_recall(workspace, source, target):
@@ -114,8 +181,9 @@ def main():
         raise SystemExit(f"Expected a private workspace configuration directory: {target}")
     source = Path(__file__).resolve().parent
     for name in ("launch-cto-agy.sh", "agy-hook-relay.py"):
-        install_file(target / name, (source / name).read_text())
-    install_persona(path, source, args.persona)
+        install_managed(target / name, (source / name).read_text())
+        (target / name).chmod(0o700)
+    install_rules(path, source, args.persona)
     token = target / "hook-token"
     try:
         with token.open("x") as stream:
@@ -128,9 +196,10 @@ def main():
     hooks_dir.mkdir(mode=0o700, exist_ok=True)
     if hooks_dir.is_symlink():
         raise SystemExit(f"Expected a local hooks directory: {hooks_dir}")
-    hooks = {"mop-cto-lifecycle": {event: [{"command": command}]
-                                  for event in ("PreInvocation", "PostInvocation", "Stop")}}
-    install_file(hooks_dir / "hooks.json", json.dumps(hooks, indent=2) + "\n")
+    lifecycle = {event: [{"command": command}] for event in ("PreInvocation", "PostInvocation", "Stop")}
+    # PreToolUse is grouped by matcher: the guard answers allow/deny for run_command only.
+    lifecycle["PreToolUse"] = [{"matcher": "run_command", "hooks": [{"command": command}]}]
+    install_managed(hooks_dir / "hooks.json", json.dumps({"mop-cto-lifecycle": lifecycle}, indent=2) + "\n")
     install_recall(path, source, target)
     print(f"Prepared agy launcher and hooks in {target}; nothing started")
 
