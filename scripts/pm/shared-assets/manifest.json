@@ -420,7 +420,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-pm-buddhi",
-      "sha256": "db1b6e632a6d117e392b442b159e4730978bbd21f76516c232db31b3bce80eaf",
+      "sha256": "baf121ae6e91b043d11981587ea4f6a92d619c0220f6bc724b8678629ce471bb",
       "source_path": "claude/rules/20-buddhi-pm.md"
     },
     {
@@ -1838,7 +1838,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-hourly-heartbeat",
-      "sha256": "52a720e46f761a8beee3383b3662ce5e9285c6aff29be35bb6c2eb3d6985cda4",
+      "sha256": "cc674619da8463165fa0b44b5cc6bcf69ee47dac01052d4e761fc71e8b044782",
       "source_path": "claude/skills/hourly-report-processing/SKILL.md"
     },
     {
