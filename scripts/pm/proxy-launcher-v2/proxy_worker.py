@@ -155,13 +155,29 @@ def by_env(job):
     if job['type'].endswith('-reviewer') or job['type'] in {'hd-planner', 'hd-investigator', 'customer-artifact-investigator'}:
         env['BULK_READ_EXEMPT'] = '1'
     # Fetch credentials outside the optional write fence; never serialize them.
-    if not env.get('GH_TOKEN'):
+    # Shadow lanes never receive a token and never call gh (Rajiv ts 1796226949.863809).
+    if env.get('PROXY_AGENT_SHADOW') == '1':
+        for key in ('GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN'):
+            env.pop(key, None)
+    elif not env.get('GH_TOKEN'):
         try:
             gh = subprocess.run(['gh', 'auth', 'token'], capture_output=True, text=True, timeout=10, env=env)
             if gh.returncode == 0:
                 env['GH_TOKEN'] = gh.stdout.strip()
         except (OSError, subprocess.SubprocessError):
             pass
+    cwd = job.get('cwd') or ''
+    if cwd:
+        try:
+            head = subprocess.run(['git', '-C', cwd, 'rev-parse', 'HEAD'], capture_output=True, text=True, timeout=10)
+            sha = head.stdout.strip()
+            if head.returncode == 0 and re.fullmatch(r'[0-9a-f]{40}', sha):
+                env['PROXY_AGENT_LAUNCH_HEAD'] = sha
+        except (OSError, subprocess.SubprocessError):
+            pass
+    if env.get('PROXY_AGENT_SHADOW') == '1':
+        for key in ('GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN'):
+            env.pop(key, None)
     return env
 
 
@@ -515,7 +531,8 @@ class Lane:
         j = self.job
         env = {**self.env, 'PROXY_AGENT_RUN_TOKEN': j['token'], 'PROXY_AGENT_RUN_NAME': j['name'],
                'PROXY_AGENT_STOP_MODEL': j['model'], 'PROXY_AGENT_STOP_LOG': str(self.log), 'PROXY_AGENT_STOP_JSONL': str(self.jsonl),
-               'PROXY_AGENT_STOP_TYPE': j['type'], 'PROXY_AGENT_STOP_BRIEF': j['original_brief'], 'PROXY_AGENT_STOP_REASON': self.stop_reason}
+               'PROXY_AGENT_STOP_TYPE': j['type'], 'PROXY_AGENT_STOP_BRIEF': j['original_brief'], 'PROXY_AGENT_STOP_REASON': self.stop_reason,
+               'PROXY_AGENT_STOP_CWD': j.get('cwd') or ''}
         # A single opt-in worker's exit must not opt in the entire Ready Pool;
         # queued candidate rows carry their own launcher version in their intent.
         env.pop('PROXY_LAUNCHER_V2', None)

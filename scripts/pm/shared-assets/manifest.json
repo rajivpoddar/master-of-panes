@@ -1161,7 +1161,7 @@
       "dependency_status": "closed",
       "mode": 493,
       "ownership_class": "shared-claude-proxy-notify",
-      "sha256": "c70b1342f92d2ac70c2217092020fb36181d12b469336edae7dff0372a82937f",
+      "sha256": "c0ed396f2e56f3dfce66658f8c6a434750f292e8a66cc5c9bd31d871202bf076",
       "source_path": "claude/scripts/proxy-agent-notify.py"
     },
     {
@@ -1170,7 +1170,7 @@
       "dependency_status": "closed",
       "mode": 493,
       "ownership_class": "shared-claude-proxy-launcher",
-      "sha256": "974fb64c1f6ed23b16094319463fb15a96307167cd2a4d7e93ffbff0d2cf0a17",
+      "sha256": "23c73b724bea3622b1fb0169d65228c1a06f3e945c9c1b9dd4b5ed3081bf5015",
       "source_path": "claude/scripts/proxy-agent-stop.sh"
     },
     {
@@ -1215,7 +1215,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-proxy-launcher",
-      "sha256": "b99d0c35ef3ffbb3bdeca5dbd5718f53072d7301b46f46eb874405a3b6231df9",
+      "sha256": "f34b9d83d6c03063623eb2155f45e6f701afe3502d5737891c276af4a45b68ee",
       "source_path": "claude/scripts/proxy-handoff.py"
     },
     {
@@ -1327,6 +1327,15 @@
       "ownership_class": "shared-claude-issue-triage",
       "sha256": "44e53adeb7fbe8ad090b45839850a92f8d510d66bdbf3b75ed84de025cc29db3",
       "source_path": "claude/scripts/ready_pool_select.py"
+    },
+    {
+      "canonical_target": "/Users/rajiv/.claude/scripts/remote-box-run.sh",
+      "dependencies": [],
+      "dependency_status": "closed",
+      "mode": 493,
+      "ownership_class": "shared-claude-proxy-launcher",
+      "sha256": "83257f5ba2e3f532f8584075f499d973bfa4b34180c366e84e1f8c8f7658d228",
+      "source_path": "claude/scripts/remote-box-run.sh"
     },
     {
       "canonical_target": "/Users/rajiv/.claude/scripts/remote-qa-convex-prod-base-env.test.py",
@@ -1541,7 +1550,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-proxy-launcher",
-      "sha256": "0598386864bf24679a1d45a94f3e80a3079092df8a997c2f391d892a04c0550b",
+      "sha256": "5f3c1f90725b07ac55db676311afa5c6b436285ea8fa90516f7b1aac9627f857",
       "source_path": "claude/scripts/tests/test_proxy_handoff.py"
     },
     {
@@ -1586,7 +1595,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-proxy-launcher",
-      "sha256": "63237974107d831a2b2894180affef4ca42e0c11f4d4c407e0439a28282ccb69",
+      "sha256": "379092d1aabb69b2270e1faee074d989f51e27a81fa377e0585a48555b2afce1",
       "source_path": "claude/scripts/tests/test_proxy_result_block.py"
     },
     {
@@ -1597,6 +1606,15 @@
       "ownership_class": "shared-claude-proxy-launcher",
       "sha256": "8d5aaf985107fe104e31e9f72c24109523395de0ff052f64223063d5a82a969f",
       "source_path": "claude/scripts/tests/test_proxy_run_state_machine.py"
+    },
+    {
+      "canonical_target": "/Users/rajiv/.claude/scripts/tests/test_remote_box_run.py",
+      "dependencies": [],
+      "dependency_status": "closed",
+      "mode": 420,
+      "ownership_class": "shared-claude-proxy-launcher",
+      "sha256": "ad0f349975b83f8df265cc90c2e5aa9c1aaa6b976a4c36b25b587a84abf763f5",
+      "source_path": "claude/scripts/tests/test_remote_box_run.py"
     },
     {
       "canonical_target": "/Users/rajiv/.claude/scripts/validate-issue-contract-ledger.py",
@@ -2529,7 +2547,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-codex-skill-test",
-      "sha256": "b2b257b9b554f27e8c4f3b5c1255a00b5587651e1330cba8f07f3186273dc22a",
+      "sha256": "c54457b7e6fbacf1524bce3f2652ed6a4d06769d13970a9c410714e122551d36",
       "source_path": "codex/skills/heydonna-open-pr-status/scripts/test_merge_review_gate.py"
     },
     {

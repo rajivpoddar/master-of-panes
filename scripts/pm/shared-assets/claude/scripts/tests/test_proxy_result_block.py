@@ -79,14 +79,18 @@ def test_the_last_block_wins_and_code_fences_inside_it_are_tolerated():
 
 # ---- the result command ------------------------------------------------------------------------------------------------------
 
-def run_result(tmp, text, *, brief='ISSUE: 14461\nPR: 14470\n', cwd=None, env=None, fmt='json'):
+def run_result(tmp, text, *, brief='ISSUE: 14461\nPR: 14470\n', cwd=None, env=None, fmt='json', rc='', launch_head=''):
     out = tmp / 'out.md'
     out.write_text(text)
     bf = tmp / 'brief.md'
     bf.write_text(brief)
-    done = subprocess.run([sys.executable, '-I', str(SCRIPTS / 'proxy-agent-notify.py'), 'result', '--name', NAME, '--type', 'hd-builder', '--brief', str(bf),
-                           '--out', str(out), '--jsonl', str(tmp / 'none.jsonl'), '--cwd', str(cwd or tmp), '--format', fmt],
-                          capture_output=True, text=True, env={**os.environ, **(env or {})})
+    cmd = [sys.executable, '-I', str(SCRIPTS / 'proxy-agent-notify.py'), 'result', '--name', NAME, '--type', 'hd-builder', '--brief', str(bf),
+           '--out', str(out), '--jsonl', str(tmp / 'none.jsonl'), '--cwd', str(cwd or tmp), '--format', fmt]
+    if rc != '':
+        cmd += ['--rc', rc]
+    if launch_head:
+        cmd += ['--launch-head', launch_head]
+    done = subprocess.run(cmd, capture_output=True, text=True, env={**os.environ, **(env or {})})
     assert done.returncode == 0, done.stderr
     return json.loads(done.stdout) if fmt == 'json' else done.stdout
 
@@ -125,6 +129,77 @@ def test_a_missing_or_invalid_block_is_unstructured_and_the_head_comes_from_git_
     got = run_result(tmp_path, text, cwd=clone)
     assert got['status'] == 'UNSTRUCTURED' and got['reason'] == reason and got['block'] is None
     assert got['head'] == sha  # refs/pull/14470/head on the remote, not anything the lane wrote
+
+
+def _lane_repo(tmp_path, branch='feature'):
+    origin = tmp_path / 'origin.git'
+    git('init', '-q', '--bare', str(origin))
+    clone = tmp_path / 'lane'
+    git('init', '-q', '-b', branch, str(clone))
+    git('remote', 'add', 'origin', str(origin), cwd=clone)
+    (clone / 'f').write_text('one\n')
+    git('add', 'f', cwd=clone)
+    git('commit', '-q', '-m', 'one', cwd=clone)
+    first = git('rev-parse', 'HEAD', cwd=clone)
+    git('push', '-q', 'origin', f'HEAD:refs/heads/{branch}', cwd=clone)
+    return clone, first
+
+
+def test_rc0_with_a_verified_push_since_launch_recovers_done(tmp_path):
+    clone, launch = _lane_repo(tmp_path)
+    (clone / 'f').write_text('two\n')
+    git('commit', '-q', '-am', 'two', cwd=clone)
+    pushed = git('rev-parse', 'HEAD', cwd=clone)
+    git('push', '-q', 'origin', 'HEAD:refs/heads/feature', cwd=clone)
+    got = run_result(tmp_path, 'Did the work.\nDONE: finished\n', cwd=clone, rc='0', launch_head=launch)
+    assert got['status'] == 'STRUCTURED' and got['verdict'] == 'DONE' and got['head'] == pushed
+    assert got['block']['recovered'] is True and f'head={pushed}' in got['block']['notes'] and 'recovered=true' in got['block']['notes']
+
+
+def test_rc0_with_a_proof_log_rc0_recovers_done_and_names_the_log(tmp_path):
+    clone, _launch = _lane_repo(tmp_path)
+    head = git('rev-parse', 'HEAD', cwd=clone)
+    (clone / 'qa-proof.log').write_text('setup\nrc=0\n')
+    got = run_result(tmp_path, 'no block here\n', cwd=clone, rc='0')
+    assert got['status'] == 'STRUCTURED' and got['block']['recovered'] is True and got['head'] == head
+    assert 'qa-proof.log' in got['block']['notes'] and 'recovered=true' in got['block']['notes']
+
+
+def test_recovery_does_not_fire_on_nonzero_rc_or_without_a_signal_or_on_a_bad_block(tmp_path):
+    clone, launch = _lane_repo(tmp_path)
+    (clone / 'f').write_text('two\n')
+    git('commit', '-q', '-am', 'two', cwd=clone)
+    git('push', '-q', 'origin', 'HEAD:refs/heads/feature', cwd=clone)
+    (clone / 'qa-proof.log').write_text('rc=0\n')
+    (tmp_path / 'sig').mkdir()
+    failed = run_result(tmp_path / 'sig', 'no block\n', cwd=clone, rc='1', launch_head=launch)
+    assert failed['status'] == 'UNSTRUCTURED' and failed['block'] is None
+    (tmp_path / 'plain').mkdir()
+    neither = run_result(tmp_path / 'plain', 'no block\n', cwd=clone, rc='0')
+    # A worktree with neither signal stays unstructured:
+    empty = tmp_path / 'empty'
+    empty.mkdir()
+    git('init', '-q', '-b', 'feature', str(empty))
+    (empty / 'f').write_text('x\n')
+    git('add', 'f', cwd=empty)
+    git('commit', '-q', '-m', 'c', cwd=empty)
+    (tmp_path / 'quiet').mkdir()
+    quiet = run_result(tmp_path / 'quiet', 'no block\n', cwd=empty, rc='0', launch_head=git('rev-parse', 'HEAD', cwd=empty))
+    assert quiet['status'] == 'UNSTRUCTURED' and quiet['reason'] == 'no_result_block'
+    only_fail_log = tmp_path / 'failog'
+    only_fail_log.mkdir()
+    git('init', '-q', '-b', 'feature', str(only_fail_log))
+    (only_fail_log / 'f').write_text('x\n')
+    git('add', 'f', cwd=only_fail_log)
+    git('commit', '-q', '-m', 'c', cwd=only_fail_log)
+    (only_fail_log / 'qa-proof.log').write_text('rc=1\n')
+    (tmp_path / 'badlog').mkdir()
+    badlog = run_result(tmp_path / 'badlog', 'no block\n', cwd=only_fail_log, rc='0')
+    assert badlog['status'] == 'UNSTRUCTURED'
+    (tmp_path / 'badblock').mkdir()
+    invalid = run_result(tmp_path / 'badblock', final_text(block(head='deadbeef')), cwd=clone, rc='0', launch_head=launch)
+    assert invalid['status'] == 'UNSTRUCTURED' and invalid['reason'] == 'invalid:head_invalid'
+    assert neither['block']['recovered'] is True  # the proof log under clone is a real rc=0 signal
 
 
 def test_unstructured_with_no_pr_and_no_observed_push_has_an_empty_head_never_an_invented_one(tmp_path):

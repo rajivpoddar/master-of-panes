@@ -6,8 +6,9 @@ Rajiv approved ("yes, do it", D0AMF0XE6TS thread 1795441948.588769, ts 179544339
   - A lane rewrites it at every push and before it stops; the launcher injects the current file into
     any successor's brief (same issue number).
   - DON'T entries (what was tried and failed, and why) are never dropped without PM approval.
-  - A successor's first output is a two-line restate (goal + next step); the restate is checked against
-    the handoff's first NEXT item, and a mismatch stops the lane before it spends.
+  - A successor's first output is a two-line restate (goal + next step). The check is whether that
+    step names the same PR/issue and the same head or test identifier. A mismatch logs a warning
+    and the lane continues (Rajiv C0ALZJHGE49 thread 1795941578.477919, ts 1796225818.572679).
 
 Commands (the issue comes from --issue N, or from --brief FILE: PROXY_AGENT_ISSUE, then its ISSUE: line,
 then its PR: line mapped through a pr-<M>.issue link, then the PR number itself):
@@ -21,7 +22,7 @@ then its PR: line mapped through a pr-<M>.issue link, then the PR number itself)
   inject    --brief F [--type T] [--name N] [--dry-run]
                                             print the HANDOFF block + contract for the brief (empty when not eligible)
   restate-check (--issue N | --brief F) (--next TEXT | --restate-file F | --jsonl F)
-                                            RESTATE_OK / NO_HANDOFF rc 0, RESTATE_MISMATCH rc 4
+                                            RESTATE_OK / NO_HANDOFF / RESTATE_WARN rc 0. A mismatch does not stop the lane.
   link      --pr M --issue N               remember that PR M belongs to issue N
   list                                      one line per handoff file
 
@@ -53,8 +54,6 @@ SLACK_TS = re.compile(r"^\d{9,11}\.\d{6}$")
 SECRET_LIKE = re.compile(r"(?i)(bearer\s+[a-z0-9._~+/=-]{20,}|\b(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-)[A-Za-z0-9_-]{10,})")
 HEAD_RE = re.compile(r"^##\s+(.+?)\s*$")
 BULLET = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+(.*)$")
-STOP = frozenset("""a an and are as at be but by for from has have in is it its not of on or so that the their then this to was were will with you your
-into than also only when which who how all any can may must should would about after before over per via no yes do does did""".split())
 
 
 def log(message: str) -> None:
@@ -383,7 +382,7 @@ CONTRACT = """HANDOFF CONTRACT (Rajiv, D0AMF0XE6TS thread 1795441948.588769, ts 
    RESTATE GOAL: <the brief's goal in one sentence, your words>
    RESTATE NEXT: <the first NEXT item of the handoff above, keeping its issue/PR numbers, file paths and shas; with no handoff, your first planned step>
    Then run: python3 -I {self} restate-check --issue {key} --next "<your RESTATE NEXT text>"
-   RESTATE_OK or NO_HANDOFF: proceed. RESTATE_MISMATCH: STOP before spending anything more: no edits, no box, no model calls beyond reading. Print the RESULT block (verdict BLOCKED, notes "handoff_restate_mismatch") and end with BLOCKED: handoff_restate_mismatch <one line>. PM reconciles from primary sources.
+   RESTATE_OK or NO_HANDOFF: proceed. RESTATE_WARN / RESTATE_MISMATCH: the check logs a warning and you CONTINUE. Do not stop, do not spend a turn reconciling it, and do not end BLOCKED for it. The expected NEXT line is printed so you can see the difference.
 2. KEEP THE HANDOFF CURRENT: at EVERY push and before you stop, write a draft with the five sections in this order (## DONE, ## OPEN, ## NEXT, ## DECIDED + WHY, ## DON'T) and install it with: python3 -I {self} write --issue {key} --from <draft>. NEXT holds AT MOST 3 items (Rajiv D0AMF0XE6TS thread 1795939337.580659, ts 1795939579.423039). Each item is: <first move a successor can do in under 15 min, with ids, paths, shas> - done when: <observable finish line, e.g. a run id green, a comment posted, a head pushed>. The first NEXT item is the one a successor restates. Keep it short: facts, not a diary; ids and links, not pasted logs.
 3. DON'T = what was tried and failed, and why. A DON'T is never deleted or reworded: the write command refuses it. Add one with: python3 -I {self} add-dont --issue {key} "<what not to do and why>". Dropping one needs PM approval, never yours.
 4. Your RESULT block (above) gets ONE more key: "handoff": "{path}". A missing handoff is recorded as handoff_status=missing."""
@@ -448,45 +447,6 @@ def cmd_inject(args) -> int:
 
 
 # ---- restate check --------------------------------------------------------------------------------------------------------------------
-def tokens(text: str) -> list[str]:
-    out = []
-    for tok in re.findall(r"[a-z0-9][a-z0-9_./:#@-]*", text.lower()):
-        tok = tok.rstrip(".:,;-")
-        tok = re.sub(r":\d+(?:-\d+)?$", "", tok)
-        if tok:
-            out.append(tok)
-    return out
-
-
-def is_ident(tok: str) -> bool:
-    return any(c.isdigit() for c in tok) or "/" in tok
-
-
-def ident_match(want: str, have: set[str]) -> bool:
-    base = want.rsplit("/", 1)[-1]
-    for t in have:
-        if t == want or (len(t) >= 6 and (want.startswith(t) or t.startswith(want))):
-            return True
-        if "/" in want and t.rsplit("/", 1)[-1] == base:
-            return True
-    return False
-
-
-def similarity(expected: str, restated: str) -> tuple[float, list[str], int, int]:
-    exp, got = tokens(expected), tokens(restated)
-    have = set(got)
-    idents = sorted({t for t in exp if is_ident(t)})
-    missing = [i for i in idents if not ident_match(i, have)]
-
-    def stem(t: str) -> str:
-        return t[:-1] if len(t) > 4 and t.endswith("s") else t
-
-    content = {stem(t) for t in exp if not is_ident(t) and len(t) >= 3 and t not in STOP}
-    gcontent = {stem(t) for t in got if not is_ident(t) and len(t) >= 3 and t not in STOP}
-    coverage = (len(content & gcontent) / len(content)) if content else 1.0
-    return coverage, missing, len(idents) - len(missing), len(idents)
-
-
 def restate_from_jsonl(path: str) -> str:
     try:
         with open(path, encoding="utf-8", errors="replace") as fh:
@@ -510,12 +470,36 @@ def restate_from_jsonl(path: str) -> str:
 
 
 
+REF_RE = re.compile(r"(?i)(?:\b(?:issue|pr|pull)\s*#?\s*|#)(\d{1,7})\b")
+SHA_RE = re.compile(r"\b([0-9a-f]{7,40})\b", re.I)
+TEST_RE = re.compile(r"(?i)(?:[\w./-]+/)?([\w.-]+\.(?:spec|test)\.(?:ts|tsx|js|jsx|py)|[\w.-]+\.test\.sh)\b")
+
+
+def structured_ids(text: str) -> tuple[set[str], set[str], set[str]]:
+    """PR/issue numbers, commit shas and test-file basenames named by one step."""
+    refs = {m.group(1) for m in REF_RE.finditer(text)}
+    shas = {m.group(1).lower() for m in SHA_RE.finditer(text) if not m.group(1).isdigit()}
+    tests = {m.group(1).lower() for m in TEST_RE.finditer(text)}
+    return refs, shas, tests
+
+
+def heads_match(expected: set[str], got: set[str]) -> bool:
+    def one(want: str) -> bool:
+        return any(
+            min(len(want), len(have)) >= 7 and (want == have or want.startswith(have) or have.startswith(want))
+            for have in got
+        )
+    return all(one(want) for want in expected)
+
+
 def emit_mismatch(key: str, expected: str, **fields) -> int:
-    """Print the refusal plus the exact NEXT line, untruncated (#15572 cut it at 160)."""
+    """Warn and print the exact NEXT line, untruncated (#15572 cut it at 160). The lane continues."""
     meta = " ".join(f"{name}={value}" for name, value in fields.items())
+    log(f"RESTATE_WARN issue={key} {meta} action=continue")
+    print(f"RESTATE_WARN issue={key} {meta} action=continue")
     print(f"RESTATE_MISMATCH issue={key} {meta} expected_restate_line:")
     print(expected)
-    return 4
+    return 0
 
 
 def cmd_restate_check(args) -> int:
@@ -542,14 +526,20 @@ def cmd_restate_check(args) -> int:
     restated = m.group(1) if m else restated
     if not restated.strip():
         return emit_mismatch(key, expected, reason="no_restate")
-    coverage, missing, hit, total = similarity(expected, restated)
-    threshold = float(os.environ.get("PROXY_HANDOFF_RESTATE_MIN", "0.5"))
-    id_ok = total == 0 or (hit / total) >= 0.75
-    if coverage >= threshold and id_ok:
-        print(f"RESTATE_OK issue={key} coverage={coverage:.2f} identifiers={hit}/{total}")
+    # Structured check only (Rajiv ts 1796225818.572679): the same PR/issue numbers and the same
+    # head or test identifier. Wording overlap is not a gate, and a mismatch does not stop the lane.
+    exp_refs, exp_shas, exp_tests = structured_ids(expected)
+    got_refs, got_shas, got_tests = structured_ids(restated)
+    missing_refs = sorted(exp_refs - got_refs)
+    missing_tests = sorted(t for t in exp_tests if t not in got_tests)
+    head_ok = heads_match(exp_shas, got_shas)
+    if not missing_refs and not missing_tests and head_ok:
+        print(f"RESTATE_OK issue={key} refs={len(exp_refs)} heads={len(exp_shas)} tests={len(exp_tests)}")
         return 0
-    return emit_mismatch(key, expected, coverage=f"{coverage:.2f}", identifiers=f"{hit}/{total}",
-                         missing=",".join(missing) or "-")
+    return emit_mismatch(key, expected, reason="identifier_mismatch",
+                         missing_refs=",".join(missing_refs) or "-",
+                         head="ok" if head_ok else "mismatch",
+                         missing_tests=",".join(missing_tests) or "-")
 
 
 def cmd_link(args) -> int:

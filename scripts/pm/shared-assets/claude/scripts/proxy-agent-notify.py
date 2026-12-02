@@ -496,12 +496,140 @@ def pi_loop_result(text: str, name: str, role: str, brief: str, cwd: str, jsonl:
             "proof_links": [], "next_stage": None, "notes": _clean(text.removeprefix("BLOCKED: "), 1800), "handoff": None}
 
 
-def structured_result(text: str, name: str, brief: str, cwd: str, jsonl: str, role: str = "") -> dict:
+_PROOF_RC0 = re.compile(r"^(?:exit|rc)=0$")
+_PROOF_TERM0 = re.compile(r"^TERMINAL\b.*\brc=0\b")
+_PROOF_OTHER = re.compile(r"^(?:exit|rc)=\d+$|^TERMINAL\b.*\brc=\d+\b")
+_BRANCH_NAME = re.compile(r"[A-Za-z0-9._/-]+")
+
+
+def _git(cwd: str, *args: str) -> subprocess.CompletedProcess[str] | None:
+    git = os.environ.get("PROXY_NOTIFY_GIT", "git")
+    return run([git, "-C", cwd, *args], timeout=20)
+
+
+def _proof_status(text: str) -> str:
+    """Last rc=/TERMINAL status in a proof log: '0', 'other', or '' when none."""
+    found = ""
+    for raw in text.splitlines():
+        line = raw.strip()
+        if _PROOF_RC0.match(line) or _PROOF_TERM0.match(line):
+            found = "0"
+        elif _PROOF_OTHER.match(line):
+            found = "other"
+    return found
+
+
+def proof_log_rc0(cwd: str) -> str:
+    """A proof log under the lane worktree whose last status line is rc=0, else ''."""
+    root = Path(cwd)
+    if not root.is_dir():
+        return ""
+    skip = {".git", "node_modules"}
+    try:
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+            rel = Path(dirpath).relative_to(root)
+            depth = 0 if rel == Path(".") else len(rel.parts)
+            dirnames[:] = [d for d in dirnames if d not in skip and not d.startswith(".")]
+            if depth >= 3:
+                dirnames[:] = []
+            for name in filenames:
+                lower = name.lower()
+                proof = lower.endswith(".receipt") or (lower.startswith("remote-box") and lower.endswith(".log"))
+                proof = proof or ("proof" in lower and lower.endswith((".log", ".txt", ".out")))
+                if not proof:
+                    continue
+                path = Path(dirpath) / name
+                if path.is_symlink():
+                    continue
+                try:
+                    if not path.is_file() or path.stat().st_size > 1_000_000:
+                        continue
+                    if _proof_status(path.read_text(errors="replace")) == "0":
+                        return str(path)
+                except OSError:
+                    continue
+    except OSError:
+        return ""
+    return ""
+
+
+def local_head(cwd: str) -> str:
+    done = _git(cwd, "rev-parse", "HEAD")
+    if done is None or done.returncode != 0:
+        return ""
+    sha = done.stdout.strip().lower()
+    return sha if HEX40_FULL.match(sha) else ""
+
+
+def verified_push_since_launch(cwd: str, launch_head: str) -> str:
+    """Remote branch tip when it is a new commit after launch_head, else ''.
+
+    Verified means: a real branch, ls-remote returns a commit we have locally, it differs from the
+    launch HEAD, and the launch HEAD is its ancestor. A missing launch head or rc!=0 never qualifies.
+    """
+    launch = (launch_head or "").strip().lower()
+    if not HEX40_FULL.match(launch) or not cwd:
+        return ""
+    branch = _git(cwd, "rev-parse", "--abbrev-ref", "HEAD")
+    if branch is None or branch.returncode != 0:
+        return ""
+    name = branch.stdout.strip()
+    if not name or name == "HEAD" or not _BRANCH_NAME.fullmatch(name) or name.startswith("-") or ".." in name:
+        return ""
+    remote = _git(cwd, "ls-remote", "origin", f"refs/heads/{name}")
+    if remote is None or remote.returncode != 0:
+        return ""
+    found = re.match(r"([0-9a-f]{40})\s", remote.stdout)
+    if not found:
+        return ""
+    sha = found.group(1)
+    if sha == launch:
+        return ""
+    kind = _git(cwd, "cat-file", "-t", sha)
+    if kind is None or kind.returncode != 0 or kind.stdout.strip() != "commit":
+        return ""
+    ancestor = _git(cwd, "merge-base", "--is-ancestor", launch, sha)
+    if ancestor is None or ancestor.returncode != 0:
+        return ""
+    return sha
+
+
+def recover_result(text: str, name: str, brief: str, cwd: str, role: str, rc: str, launch_head: str) -> dict | None:
+    """DONE/recovered=true only for rc=0 with no RESULT block and a verified push or a proof log rc=0."""
+    if str(rc) != "0" or extract_block(text) is not None:
+        return None
+    pushed = verified_push_since_launch(cwd, launch_head)
+    proof = proof_log_rc0(cwd)
+    if not pushed and not proof:
+        return None
+    head = pushed or local_head(cwd)
+    if not HEX40_FULL.match(head):
+        return None
+    try:
+        issue, pr = parse_refs(Path(brief).read_text(errors="replace")) if brief else (None, None)
+    except OSError:
+        issue, pr = None, None
+    notes = "recovered=true"
+    if pushed:
+        notes += f" head={pushed}"
+    if proof:
+        notes += f" proof={proof}"
+    return {"lane": _clean(name or "proxy", 80), "type": _clean((role or "unknown").strip() or "unknown", 60),
+            "issue": int(issue) if issue else None, "pr": int(pr) if pr else None, "head": head, "verdict": "DONE",
+            "proof_links": [], "next_stage": None, "notes": _clean(notes, 2000), "handoff": None, "recovered": True}
+
+
+def structured_result(text: str, name: str, brief: str, cwd: str, jsonl: str, role: str = "",
+                      rc: str = "", launch_head: str = "") -> dict:
     clean = pi_loop_result(text, name, role, brief, cwd, jsonl)
     reason = ""
     if not clean:
         body = extract_block(text)
-        clean, reason = (None, "no_result_block") if body is None else validate_block(body, name)
+        if body is None:
+            clean = recover_result(text, name, brief, cwd, role, rc, launch_head)
+            reason = "" if clean else "no_result_block"
+        else:
+            clean, reason = validate_block(body, name)
     if clean:
         clean["handoff_status"] = handoff_status(clean)
         return {"status": "STRUCTURED", "block": clean, "head": clean["head"] or "", "reason": "", "verdict": clean["verdict"]}
@@ -520,7 +648,8 @@ def message_json(block: dict) -> str:
 
 def result_command(args: argparse.Namespace) -> None:
     text = result_text(args.jsonl, args.out)
-    found = structured_result(text, args.name, args.brief, args.cwd or os.getcwd(), args.jsonl, role=args.type)
+    found = structured_result(text, args.name, args.brief, args.cwd or os.getcwd(), args.jsonl, role=args.type,
+                              rc=args.rc, launch_head=args.launch_head or os.environ.get("PROXY_AGENT_LAUNCH_HEAD", ""))
     block = found["block"]
     values = {"RESULT_STATUS": found["status"], "RESULT_HEAD": found["head"], "RESULT_VERDICT": found["verdict"],
               "RESULT_REASON": found["reason"], "RESULT_JSON": json.dumps(block, separators=(",", ":")) if block else "",
@@ -544,6 +673,7 @@ def main() -> int:
     parser.add_argument("--out", default="")
     parser.add_argument("--jsonl", default="")
     parser.add_argument("--rc", default="")
+    parser.add_argument("--launch-head", default="")
     try:
         parsed = parser.parse_args()
         if parsed.cmd == "result":

@@ -189,11 +189,11 @@ def test_restate_check_accepts_a_faithful_restate_and_rejects_a_mismatch(hdir, r
     rc, out = run("restate-check", "--issue", "14679", "--next", faithful)
     assert rc == 0 and out.startswith("RESTATE_OK")
     rc, out = run("restate-check", "--issue", "14679", "--next", "RESTATE NEXT: rebase the branch and rewrite the wizard tests")
-    assert rc == 4 and out.startswith("RESTATE_MISMATCH")
+    assert rc == 0 and "RESTATE_WARN" in out and "RESTATE_MISMATCH" in out  # warns and continues; it does not stop the lane
     rc, out = run("restate-check", "--issue", "14679", "--next", "launch hd-proof-qa and run the QA spec on the remote QA box with --on-miss")
-    assert rc == 4 and "missing=" in out and "14692" in out  # right words, but the PR and head identifiers are gone
+    assert rc == 0 and "missing_refs=" in out and "14692" in out  # right words, but the PR and head identifiers are gone
     rc, out = run("restate-check", "--issue", "14679", "--next", "  ")
-    assert rc == 4 and "no_restate" in out
+    assert rc == 0 and "no_restate" in out and "RESTATE_WARN" in out
 
 
 def test_restate_mismatch_prints_the_exact_expected_line(hdir, run):
@@ -206,10 +206,26 @@ def test_restate_mismatch_prints_the_exact_expected_line(hdir, run):
     assert len(long_next) > 160
     run("write", "--issue", "15572", text=handoff(next_item=long_next))
     rc, out = run("restate-check", "--issue", "15572", "--next", "RESTATE NEXT: rebase the branch")
-    assert rc == 4 and out.startswith("RESTATE_MISMATCH")
+    assert rc == 0 and "RESTATE_MISMATCH" in out and "RESTATE_WARN" in out
     assert "expected_restate_line:" in out and "expected='" not in out
     assert long_next in out
     assert long_next[160:] in out
+
+
+def test_restate_matches_ids_not_wording_and_a_mismatch_does_not_stop(hdir, run):
+    # Same PR, head and test file with none of the original prose still passes. A different head warns and returns 0.
+    run("write", "--issue", "14679", text=handoff())
+    terse = ("RESTATE NEXT: PR #14692 head 7e08919f014b3e62c92f6eaddc9448b22727f07b "
+             "13956-upload-document-labels.spec.ts")
+    rc, out = run("restate-check", "--issue", "14679", "--next", terse)
+    assert rc == 0 and out.startswith("RESTATE_OK")
+    wrong_head = "RESTATE NEXT: PR #14692 head aaaaaaaaaaaaaaaa 13956-upload-document-labels.spec.ts"
+    rc, out = run("restate-check", "--issue", "14679", "--next", wrong_head)
+    assert rc == 0 and "RESTATE_WARN" in out and "head=mismatch" in out
+    wrong_pr = ("RESTATE NEXT: PR #1 head 7e08919f014b3e62c92f6eaddc9448b22727f07b "
+                "13956-upload-document-labels.spec.ts")
+    rc, out = run("restate-check", "--issue", "14679", "--next", wrong_pr)
+    assert rc == 0 and "missing_refs=14692" in out
 
 
 def test_restate_check_without_a_handoff_does_not_block(hdir, run):
@@ -227,7 +243,8 @@ def test_restate_check_reads_the_first_restate_from_the_lane_stream(hdir, run, t
     rc, out = run("restate-check", "--issue", "14679", "--jsonl", str(stream))
     assert rc == 0 and out.startswith("RESTATE_OK")
     stream.write_text(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "starting work"}]}}) + "\n")
-    assert run("restate-check", "--issue", "14679", "--jsonl", str(stream))[0] == 4
+    rc, out = run("restate-check", "--issue", "14679", "--jsonl", str(stream))
+    assert rc == 0 and "RESTATE_WARN" in out
 
 
 # ---- key resolution ------------------------------------------------------------------------------------------------------------------

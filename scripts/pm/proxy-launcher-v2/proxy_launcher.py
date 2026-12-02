@@ -431,7 +431,65 @@ def refuse_pm_checkout(cwd):
         raise Refusal(2, f'LANE_CWD_IS_PM_CHECKOUT cwd={cwd}')
 
 
-def cwd_for(args, req):
+SHADOW_TOKEN_KEYS = ('GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN')
+
+
+def write_gh_shim(directory):
+    """A gh that refuses every call. Shadow lanes cannot reach GitHub through the real client."""
+    directory.mkdir(mode=0o700, exist_ok=True)
+    if directory.is_symlink() or directory.stat().st_mode & 0o022:
+        raise Refusal(2, 'untrusted_shadow_shim')
+    shim = directory / 'gh'
+    shim.write_text('#!/bin/sh\necho "gh blocked by PROXY_AGENT_SHADOW" >&2\nexit 99\n')
+    shim.chmod(0o700)
+    return directory
+
+
+def shadow_checkout(src, path, branch):
+    """Standalone clone: not a linked worktree, no alternates, no push URL, no credential helper.
+
+    Rajiv ts 1796226949.863809, CTO ts 1796225897.699429. PROXY_AGENT_SHADOW=1 must not be able to push.
+    """
+    cloned = capture(['git', 'clone', '--no-hardlinks', str(src), str(path)], timeout=180)
+    if cloned.returncode != 0 or not (path / '.git').is_dir():
+        raise Refusal(2, 'shadow_clone_failed')
+    common = git(path, 'rev-parse', '--path-format=absolute', '--git-common-dir')
+    gitdir = git(path, 'rev-parse', '--path-format=absolute', '--git-dir')
+    if common != gitdir or (path / '.git' / 'objects' / 'info' / 'alternates').exists():
+        raise Refusal(2, 'shadow_not_standalone')
+    capture(['git', '-C', str(path), 'config', '--local', '--unset-all', 'remote.origin.pushurl'], timeout=20)
+    if capture(['git', '-C', str(path), 'config', '--local', '--get', 'remote.origin.pushurl'], timeout=20).returncode == 0:
+        raise Refusal(2, 'shadow_push_url_remains')
+    # An empty local helper disables inherited helpers. Unset would let the global helper run.
+    if capture(['git', '-C', str(path), 'config', '--local', 'credential.helper', ''], timeout=20).returncode != 0:
+        raise Refusal(2, 'shadow_credential_helper')
+    if branch:
+        checked = capture(['git', '-C', str(path), 'checkout', '-B', branch, 'origin/' + branch], timeout=60)
+        if checked.returncode != 0:
+            raise Refusal(2, 'BRANCH_MISSING ' + branch)
+    shim = write_gh_shim(path.parent / ('.shadow-bin-' + path.name))
+    (path.parent / (path.name + '.shadow-shim')).write_text(str(shim) + '\n')
+    return path
+
+
+def shadow_lane_env(env, cwd):
+    """Env for a shadow lane: tokens removed, gh shim first on PATH."""
+    sidecar = Path(cwd).parent / (Path(cwd).name + '.shadow-shim')
+    try:
+        shim = Path(sidecar.read_text().strip())
+    except OSError:
+        shim = write_gh_shim(Path(cwd).parent / ('.shadow-bin-' + Path(cwd).name))
+    if not (shim / 'gh').is_file():
+        shim = write_gh_shim(shim)
+    clean = {k: v for k, v in env.items() if k not in SHADOW_TOKEN_KEYS}
+    clean['PROXY_AGENT_SHADOW'] = '1'
+    clean['PATH'] = str(shim) + os.pathsep + clean.get('PATH', '')
+    return clean
+
+
+def cwd_for(args, req, env=None):
+    if env is None:
+        env = os.environ
     if args.resume:
         return args.cwd
     # Every lane, PM roles included, gets its own worktree; none is ever handed the PM checkout. A PM role keeps ignoring --cwd.
@@ -452,6 +510,8 @@ def cwd_for(args, req):
     if path.exists() or path.is_symlink():
         raise Refusal(2, 'worktree_exists_use_resume')
     branch = None if req.pm_role else requested_branch(req.brief)  # a PM role starts detached at origin/main and fetches what it needs
+    if env.get('PROXY_AGENT_SHADOW') == '1':
+        return shadow_checkout(src, path, branch)
     # Keep both the checkout and linked Git administrative state inside the
     # existing /tmp write fence. Never write branch custody to the PM checkout.
     with lock(WORKTREES / '.source.lock'):
@@ -606,15 +666,18 @@ def choose(args, req, env, reservation, *, allow_preempt=True):
     return d
 
 
-def stage_job(args, req, model, cwd, out, receipt):
-    context = {k: v for k, v in req.env.items() if k in {'PATH', 'HOME', 'LANG', 'PROXY_AGENT_CAP_OVERRIDE',
+def stage_job(args, req, model, cwd, out, receipt, launch_env=None):
+    # Shadow launches pass the scrubbed env (shim PATH, no tokens). Every other launch keeps req.env.
+    source = launch_env if launch_env is not None and launch_env.get('PROXY_AGENT_SHADOW') == '1' else req.env
+    context = {k: v for k, v in source.items() if k in {'PATH', 'HOME', 'LANG', 'PROXY_AGENT_CAP_OVERRIDE',
                'PROXY_AGENT_RUN_STATE_DIR', 'PROXY_AGENT_STATE_DIR', 'PROXY_AGENT_DISK_WATCH', 'PROXY_AGENT_DISK_LOW_KIB',
                'PROXY_AGENT_DISK_WATCH_S', 'PROXY_AGENT_INKLING_FENCE', 'PROXY_AGENT_NO_CONTINUE', 'PROXY_AGENT_MAX_CONTINUE',
                'PROXY_AGENT_MAX_WALL_S', 'PROXY_ZERO_EDIT_TURNS', 'PROXY_SILENT_TIMEOUT_S', 'PROXY_GUARD_WALL_MIN',
                'PROXY_AGENT_RUNNING_WAIT_S', 'INKLING_BASE_URL',
                'INKLING_HEALTH_URL', 'SPARK_MODELS_URL', 'SPARK_PROXY_CAP', 'PROXY_PI_BIN', 'PROXY_PI_SERVED_MODEL',
                'PROXY_SPARK_THROUGHPUT_CACHE', 'PROXY_SPARK_MIN_TPS', 'PROXY_BURN_V2_CACHE', 'PROXY_BURN_V2_COOLDOWNS',
-               'PROXY_LANE_STARTED_AT', 'PROXY_PREDECESSOR', 'PROXY_PREDECESSOR_OUT', 'PROXY_INHERITED_HEAD', 'PROXY_ESCALATIONS'}}
+               'PROXY_LANE_STARTED_AT', 'PROXY_PREDECESSOR', 'PROXY_PREDECESSOR_OUT', 'PROXY_INHERITED_HEAD', 'PROXY_ESCALATIONS',
+               'PROXY_AGENT_SHADOW'}}
     job_dir = Path(tempfile.mkdtemp(prefix='proxy-agent-job.'))
     job = {'dir': str(job_dir), 'scripts': str(INSTALLED), 'name': args.name, 'type': args.role, 'cwd': str(cwd),
            'brief': str(args.brief), 'original_brief': str(args.original), 'out': str(out), 'log': str(out.with_suffix('.log')),
@@ -818,13 +881,15 @@ def start(args, req, argv, handoff):
         print(f'PROXY_AGENT_PATHS out={out} delivery={out}.delivery jsonl={out.with_suffix(".jsonl")}')
         return 0
     out.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    cwd = cwd_for(args, req)
+    cwd = cwd_for(args, req, env)
     refuse_pm_checkout(cwd)
+    if env.get('PROXY_AGENT_SHADOW') == '1':
+        env = shadow_lane_env(env, cwd)
     # Reserve a real review round only after worktree/settings prerequisites can be found.
     agent_doc(args.role, cwd)
     host_gate(env)
     receipt = review(args, 'reserve')
-    job = stage_job(args, req, model, cwd, out, receipt)
+    job = stage_job(args, req, model, cwd, out, receipt, launch_env=env)
     rung = (3 if req.role == 'hd-builder' else 2) if req.tier == 2 else 1
     state(args, 'start', ['--type', req.role, '--brief', str(args.brief), '--cwd', str(cwd), '--out', str(out),
                           '--model', job['model'], '--model-arg', job['model_arg'], '--pm-role', str(int(req.pm_role)), '--rung', str(rung),

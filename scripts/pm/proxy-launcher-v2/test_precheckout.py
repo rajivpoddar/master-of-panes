@@ -97,6 +97,55 @@ class Precheckout(unittest.TestCase):
         self.assertEqual(e.exception.reason, 'BRANCH_LOCKED ' + str(old))
         self.assertTrue(old.exists())
 
+    def test_shadow_isolation_is_a_standalone_clone_without_push_credentials(self):
+        # (c) PROXY_AGENT_SHADOW=1: standalone clone, tokens unset, gh shim, no push URL, no credential helper.
+        saved = {key: os.environ.get(key) for key in ('PROXY_AGENT_SHADOW', 'GH_TOKEN', 'GITHUB_TOKEN')}
+        os.environ['PROXY_AGENT_SHADOW'] = '1'
+        os.environ['GH_TOKEN'] = 'ghp_shadow_parent'
+        os.environ['GITHUB_TOKEN'] = 'gho_shadow_parent'
+        try:
+            path = self.checkout('No branch line\n', 'lane-shadow')
+            assert (path / '.git').is_dir()
+            common = git(path, 'rev-parse', '--path-format=absolute', '--git-common-dir')
+            gitdir = git(path, 'rev-parse', '--path-format=absolute', '--git-dir')
+            self.assertEqual(common, gitdir)
+            self.assertFalse((path / '.git' / 'objects' / 'info' / 'alternates').exists())
+            push = subprocess.run(['git', '-C', str(path), 'config', '--local', '--get', 'remote.origin.pushurl'],
+                                  capture_output=True, text=True)
+            self.assertNotEqual(push.returncode, 0)
+            helper = subprocess.run(['git', '-C', str(path), 'config', '--local', '--get', 'credential.helper'],
+                                    capture_output=True, text=True)
+            self.assertEqual(helper.returncode, 0)
+            self.assertEqual(helper.stdout.strip(), '')
+            isolated = launcher.shadow_lane_env(os.environ, path)
+            self.assertNotIn('GH_TOKEN', isolated)
+            self.assertNotIn('GITHUB_TOKEN', isolated)
+            shim = isolated['PATH'].split(os.pathsep)[0]
+            blocked = subprocess.run([str(Path(shim) / 'gh'), 'api', 'user'], capture_output=True, text=True)
+            self.assertNotEqual(blocked.returncode, 0)
+            self.assertIn('blocked', blocked.stderr)
+            import proxy_worker
+            from proxy_pools import INK
+            marker = Path(self.tmp.name) / 'gh-called'
+            called = Path(shim) / 'gh'
+            called.write_text('#!/bin/sh\necho called >> ' + str(marker) + '\necho secret-from-gh\nexit 0\n')
+            called.chmod(0o700)
+            job = {'env': {'PROXY_AGENT_SHADOW': '1', 'PATH': isolated['PATH'],
+                           'INKLING_BASE_URL': 'http://127.0.0.1:9'},
+                   'model': INK, 'nested': {}, 'type': 'hd-builder', 'name': 'lane-shadow',
+                   'token': 't', 'cwd': str(path)}
+            built = proxy_worker.by_env(job)
+            self.assertNotIn('GH_TOKEN', built)
+            self.assertNotIn('GITHUB_TOKEN', built)
+            self.assertFalse(marker.exists())
+            self.assertRegex(built.get('PROXY_AGENT_LAUNCH_HEAD', ''), r'^[0-9a-f]{40}$')
+        finally:
+            for key, value in saved.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+
     def test_locked_dead_clean(self):
         old = self.checkout('BRANCH: feature/example\n', 'lane-old')
         with patch.object(launcher, 'capture', side_effect=self.fake_ps()):
