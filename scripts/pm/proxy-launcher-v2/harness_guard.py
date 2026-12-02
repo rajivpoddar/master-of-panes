@@ -1,18 +1,23 @@
 #!/usr/bin/env python3
-"""Harness stops for hd-builder proxy lanes, decided from the lane jsonl stream.
+"""Harness stops for proxy lanes, decided from the lane jsonl stream.
 
-Only lane names proxy-build-* and proxy-rw-* are in scope. Planner, QA and 12b
-lanes never match. The worker tails the stream and SIGTERMs; this module only
-decides.
+Scopes (lane_scope): `builder` is hd-builder and rework (type hd-builder, or lane
+names proxy-build-* / proxy-rw-*). Every other lane is `watched`, except the
+long-running spark-lab and superproofer types, which are left alone. The worker
+tails the stream and SIGTERMs; this module only decides.
 
-PROXY_SILENT_TIMEOUT_S  default 720 (12 minutes). Fires when no tool call is in
-flight and no tool call has been seen for that long. A quiet stream is
-"silent"; a stream that keeps emitting text is "no-tool-call".
-PROXY_ZERO_EDIT_TURNS   default 25. Fires when that many turns have closed with
-no successful Edit or Write result and no confirmed git commit. A failed Edit,
-or a commit command whose result is an error, does not count. One turn is one
-assistant message id: the CLI splits thinking, text and tool_use for the same
-turn across lines.
+PROXY_SILENT_TIMEOUT_S  default 720 (12 minutes), builder and watched lanes. Fires
+when no tool call is in flight and no tool call has been seen for that long. A
+quiet stream is "silent"; a stream that keeps emitting text is "no-tool-call".
+PROXY_ZERO_EDIT_TURNS   default 25 for Inkling lanes, 60 for Claude/Codex/grok lanes, BUILDER lanes only. Fires when that many turns
+have closed with no successful Edit or Write result and no git commit that moved
+the lane worktree HEAD. A failed Edit, a commit command whose result is an error,
+or a commit that did not move HEAD (for example --dry-run) does not count. One
+turn is one assistant message id: the CLI splits thinking, text and tool_use for
+the same turn across lines.
+PROXY_GUARD_WALL_MIN    default 60 minutes, WATCHED lanes only. Wall clock for the
+whole lane, counted from the manifest lane_started_at, so continuations and
+resumes share one clock. It fires even while a tool is still running.
 """
 import json
 import re
@@ -27,30 +32,96 @@ _GIT_COMMIT = re.compile(
 _ERROR_TEXT = re.compile(
     r'(?i)(?:\A\s*(?:error\b|fatal:|exception\b)|<tool_use_error>|inputvalidationerror)'
 )
-# A clean tree prints these and did not create a commit, even with no is_error flag.
-_COMMIT_MISS = re.compile(
-    r'(?i)nothing to commit|no changes added to commit|changes not staged for commit'
-)
+
+
+# Long-running work that a wall cap would break; they get no guard at all.
+UNGUARDED_TYPES = frozenset({'spark-lab', 'superproofer'})
 
 
 def builder_lane(name):
-    """True only for hd-builder lane names. Everyone else is left alone."""
+    """True for rework/builder lane names (proxy-build-*, proxy-rw-*)."""
     return isinstance(name, str) and (name.startswith('proxy-build-') or name.startswith('proxy-rw-'))
 
 
-def limits(env):
-    """(silent_seconds, zero_edit_turns). Unset or below 1 keeps the default."""
-    def num(key, default):
-        raw = env.get(key, '')
-        if raw is None or raw == '':
-            return float(default)
-        try:
-            value = float(raw)
-        except (TypeError, ValueError):
-            return float(default)
-        return value if value >= 1 else float(default)
+def lane_scope(name, lane_type=None):
+    """'builder' (silent + zero-edit), 'watched' (silent + wall clock) or None (unguarded)."""
+    if lane_type == 'hd-builder' or builder_lane(name):
+        return 'builder'
+    if lane_type in UNGUARDED_TYPES:
+        return None
+    return 'watched'
 
-    return num('PROXY_SILENT_TIMEOUT_S', 720), int(num('PROXY_ZERO_EDIT_TURNS', 25))
+
+def _num(env, key, default):
+    raw = env.get(key, '')
+    if raw is None or raw == '':
+        return float(default)
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return float(default)
+    return value if value >= 1 else float(default)
+
+
+def zero_edit_default(model=None):
+    """Zero-edit turn cap by model class (Rajiv ts 1796195464.840379): Inkling lanes 25,
+    Claude/Codex/grok lanes 60. An unknown model keeps the conservative 25."""
+    name = str(model or '').lower()
+    return 25 if not name or 'inkling' in name else 60
+
+
+def limits(env, model=None):
+    """(silent_seconds, zero_edit_turns). Unset or below 1 keeps the default;
+    PROXY_ZERO_EDIT_TURNS overrides the model-class default."""
+    return _num(env, 'PROXY_SILENT_TIMEOUT_S', 720), int(_num(env, 'PROXY_ZERO_EDIT_TURNS', zero_edit_default(model)))
+
+
+def wall_limit(env):
+    """Watched-lane wall clock in seconds (PROXY_GUARD_WALL_MIN minutes, default 60)."""
+    return _num(env, 'PROXY_GUARD_WALL_MIN', 60) * 60
+
+
+def lane_age_s(name, env, now_epoch=None):
+    """Seconds since the lane first started, from the run-state manifest lane_started_at
+    (kept across resumes), else PROXY_LANE_STARTED_AT, else 0 (a fresh lane)."""
+    import datetime as dt
+    import os
+    from pathlib import Path
+    root = Path(env.get('PROXY_AGENT_RUN_STATE_DIR') or os.environ.get('PROXY_AGENT_RUN_STATE_DIR')
+                or Path.home() / '.local/state/proxy-agent-runs')
+    candidates = []
+    try:
+        candidates.append(json.loads((root / str(name) / 'manifest.json').read_text()).get('lane_started_at'))
+    except (OSError, ValueError, AttributeError):
+        pass
+    candidates.append(env.get('PROXY_LANE_STARTED_AT'))
+    now_epoch = time.time() if now_epoch is None else now_epoch
+    for value in candidates:
+        try:
+            stamp = dt.datetime.fromisoformat(str(value).replace('Z', '+00:00'))
+        except (TypeError, ValueError):
+            continue
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=dt.timezone.utc)
+        return max(0.0, now_epoch - stamp.timestamp())
+    return 0.0
+
+
+def make_guard(name, lane_type, env, started=None, lane_age=0.0, head_fn=None, model=None):
+    """The Guard for this lane, or None when the lane is unguarded.
+
+    `started` is the guard clock now (time.monotonic by default); `lane_age` is how
+    long the lane already ran, so the wall deadline is lane_started + wall.
+    `head_fn` returns the lane worktree HEAD sha, or '' when unknown."""
+    scope = lane_scope(name, lane_type)
+    if scope is None:
+        return None
+    started = time.monotonic() if started is None else float(started)
+    silent_s, zero_turns = limits(env, model)
+    if scope == 'builder':
+        return Guard(silent_s=silent_s, zero_turns=zero_turns, started=started, head_fn=head_fn, scope=scope)
+    return Guard(silent_s=silent_s, zero_turns=0, started=started, scope=scope,
+                 wall_s=wall_limit(env), wall_origin=started - max(0.0, float(lane_age)))
 
 
 def git_commit(command):
@@ -87,24 +158,54 @@ def _result_failed(block):
 
 
 def _result_counts(kind, block):
-    """An edit counts on success. A commit counts only when the result confirms it."""
-    if _result_failed(block):
-        return False
-    if kind == 'commit':
-        text = _result_text(block).strip()
-        return bool(text) and not _COMMIT_MISS.search(text)
-    return kind == 'edit'
+    """An edit counts on success. A commit result must also not be an error; the
+    caller then confirms it against the worktree HEAD, never against output text."""
+    return not _result_failed(block) and kind in ('edit', 'commit')
+
+
+# Last lines of the effective agent definition for every watched (light, admission,
+# triage, planner, QA, investigator) lane. Four lanes ended without a RESULT block
+# in Tick 2 because the role guide the stub points to ends with other text.
+RESULT_FOOTER = (
+    'FINAL OUTPUT CONTRACT. These are the very last lines of your final reply, with nothing after them.\n'
+    'Print this RESULT block once, as valid JSON, with no secrets or raw customer data:\n'
+    'RESULT_BEGIN\n'
+    '{"lane": %(lane)s, "type": %(type)s, "issue": <number or null>, "pr": <number or null>, '
+    '"head": "<pushed 40-character lowercase SHA>", "verdict": "<DONE|BLOCKED|FAILED|HANDOFF>", '
+    '"proof_links": ["<HTTPS report or CI URL>"], "next_stage": "<next stage or null>", '
+    '"notes": "<one or two plain sentences>"}\n'
+    'RESULT_END\n'
+    'Then print exactly one final line starting with DONE:, BLOCKED: or HANDOFF: (a FAILED verdict ends with BLOCKED:). '
+    'Write nothing after that line.'
+)
+
+
+def with_result_footer(body, name, lane_type):
+    """The agent definition body with RESULT_FOOTER as its final lines, for watched lanes only."""
+    if lane_scope(name, lane_type) != 'watched':
+        return body
+    footer = RESULT_FOOTER % {'lane': json.dumps(str(name)), 'type': json.dumps(str(lane_type))}
+    return body.rstrip() + '\n\n' + footer
 
 
 class Guard:
-    def __init__(self, silent_s, zero_turns, started=None):
+    def __init__(self, silent_s, zero_turns, started=None, wall_s=None, wall_origin=None, head_fn=None, scope='builder'):
         self.silent_s = float(silent_s)
-        self.zero_turns = int(zero_turns)
+        # 0 or None disables the zero-edit cap (watched lanes).
+        self.zero_turns = int(zero_turns or 0)
+        self.scope = scope
         # Default to the worker clock. Tests pass an explicit zero so they don't depend on it.
         if started is None:
             started = time.monotonic()
         self.last_tool_at = float(started)
         self.last_event_at = float(started)
+        # Whole-lane wall clock: the deadline is wall_origin + wall_s, in the same clock as `now`.
+        self.wall_s = float(wall_s) if wall_s else 0.0
+        self.wall_origin = float(started if wall_origin is None else wall_origin)
+        # A commit counts as progress only when the lane worktree HEAD moved. The
+        # command text and its output are never evidence.
+        self.head_fn = head_fn
+        self.last_head = self._head()
         self.inflight = 0
         self.edited = False
         # Edit/Write/commit calls waiting for their own tool_result. A call counts
@@ -131,9 +232,36 @@ class Guard:
             self._close()
         return self.reason
 
+    def _head(self):
+        if not self.head_fn:
+            return ''
+        try:
+            return str(self.head_fn() or '').strip()
+        except Exception:
+            return ''
+
+    def _commit_moved_head(self):
+        head = self._head()
+        if not head or head == self.last_head:
+            return False
+        self.last_head = head
+        return True
+
+    def wall_expired(self, now):
+        return bool(self.wall_s) and float(now) - self.wall_origin >= self.wall_s
+
+    def check_wall(self, now):
+        """Set the wall-clock reason if the lane deadline passed. Used before a segment starts."""
+        if not self.reason and self.wall_expired(now):
+            self.reason = 'wall-clock'
+        return self.reason
+
     def poll(self, now):
-        """Time-based stop. Not called on a tool that has not returned."""
-        if self.reason or self.inflight:
+        """Time-based stop. The wall deadline holds even while a tool is still running;
+        the silence clock does not run while a tool is in flight."""
+        if self.reason:
+            return self.reason
+        if self.check_wall(now) or self.inflight:
             return self.reason
         now = float(now)
         if now - self.last_tool_at >= self.silent_s:
@@ -142,6 +270,10 @@ class Guard:
         return self.reason
 
     def handoff_line(self, worktree):
+        if self.reason == 'wall-clock':
+            minutes = self.wall_s / 60
+            return (f'HANDOFF: harness stop wall-clock after {self.turns} turns, lane wall cap {minutes:g} min '
+                    f'(PROXY_GUARD_WALL_MIN) reached, WIP at {worktree}\n')
         return f'HANDOFF: harness stop {self.reason} after {self.turns} turns, WIP at {worktree}\n'
 
     def _assistant(self, event, now):
@@ -181,7 +313,7 @@ class Guard:
         # The result for this turn already arrived (feed applies it before close).
         # Anything still pending was not confirmed, so it must not arm a later turn.
         self.pending.clear()
-        if not self.edited and self.closed >= self.zero_turns and not self.reason:
+        if self.zero_turns and not self.edited and self.closed >= self.zero_turns and not self.reason:
             self.reason = 'zero-edit'
 
     def _tool(self, block, now):
@@ -232,7 +364,8 @@ class Guard:
         for block in results:
             spec = self._take_pending(block, solo)
             if spec and _result_counts(spec['kind'], block):
-                self.edited = True
+                if spec['kind'] == 'edit' or self._commit_moved_head():
+                    self.edited = True
         if results:
             self.inflight = max(0, self.inflight - len(results))
             # An in-flight call does not count as silence. The clock starts

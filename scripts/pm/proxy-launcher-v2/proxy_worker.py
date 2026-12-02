@@ -149,6 +149,8 @@ def worker_cmd(job, env, brief, log):
     doc = Path(job['agent_doc']).read_text()
     parts = doc.split('---', 2) if doc.startswith('---\n') else []
     body = parts[2].strip() if len(parts) == 3 else doc
+    # The effective definition, as loaded: light, admission and triage lanes end on the RESULT contract.
+    body = harness_guard.with_result_footer(body, job['name'], job['type'])
     tools = re.search(r'^tools:[ \t]*(.+)$', parts[1], re.M) if len(parts) == 3 else None
     allowed = tools[1].strip('[]\" ') if tools else ''
     model = job['model']
@@ -190,6 +192,8 @@ def worker_cmd(job, env, brief, log):
 
 
 class Lane:
+    KILL_WAIT_S = 8  # SIGTERM grace before a harness stop escalates to SIGKILL
+
     def __init__(self, job, jobfile):
         self.job, self.jobfile = job, jobfile
         self.out, self.jsonl, self.log = (Path(job[k]) for k in ('out', 'jsonl', 'log'))
@@ -243,6 +247,12 @@ class Lane:
             # finish() still emits the normal PROXY_STOP through proxy-agent-stop.sh.
             if not self.stop_reason:
                 self.abort(self.harness.reason, signal.SIGTERM)
+                # A tool still running at the deadline must not outlive the SIGTERM.
+                for child in tuple(self.children):
+                    try:
+                        child.wait(timeout=self.KILL_WAIT_S)
+                    except subprocess.TimeoutExpired:
+                        self.abort(self.harness.reason, signal.SIGKILL)
 
         harness_guard.watch(events, self.harness, stop, fire)
 
@@ -256,8 +266,22 @@ class Lane:
             handle.write(line)
         self.log_line(log, 'HARNESS_STOP ' + line.strip())
 
+    def lane_head(self):
+        """HEAD of the lane worktree, or '' when it cannot be read (no repo, no commits yet)."""
+        try:
+            done = subprocess.run(['git', '-C', str(self.job.get('cwd', '')), 'rev-parse', 'HEAD'], capture_output=True,
+                                  text=True, timeout=5, stdin=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError):
+            return ''
+        return done.stdout.strip() if done.returncode == 0 else ''
+
     def segment(self, argv, prompt, target, events, log):
         if self.stopping.is_set():
+            return 143, 0
+        # The lane wall clock spans every continuation and resume: stop before spending another segment.
+        if self.harness is not None and self.harness.check_wall(time.monotonic()):
+            self.stop_reason = self.harness.reason
+            self.stopping.set()
             return 143, 0
         admitted = subprocess.run([*PY, str(SCRIPTS / 'proxy_launcher.py'), '--check-segment', str(self.jobfile)],
                                   env=self.env, stderr=log, stdin=subprocess.DEVNULL, timeout=20)
@@ -330,9 +354,9 @@ class Lane:
             wall = number(self.env, 'PROXY_AGENT_MAX_WALL_S', 10800)
             continuation = Path(j['dir']) / 'continue.md'
             continuation.write_text('Continue the existing task. End with the required RESULT block and DONE:, BLOCKED:, or HANDOFF:.\n')
-            if harness_guard.builder_lane(j['name']):
-                silent_s, zero_turns = harness_guard.limits(self.env)
-                self.harness = harness_guard.Guard(silent_s=silent_s, zero_turns=zero_turns)
+            # Builders: silent + zero-edit. Every other lane: silent + whole-lane wall clock (lane_started_at spans resumes).
+            self.harness = harness_guard.make_guard(j['name'], j['type'], self.env, lane_age=harness_guard.lane_age_s(j['name'], self.env),
+                                                    head_fn=self.lane_head, model=j['model'])
             for idx in range(limit + 1):
                 segment_dir = Path(j['dir'])
                 out, events = (self.out, self.jsonl) if not idx else (segment_dir / f'result-{idx}.md', segment_dir / f'events-{idx}.jsonl')

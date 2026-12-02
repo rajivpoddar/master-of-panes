@@ -3,6 +3,8 @@
     python3 -m pytest scripts/pm/proxy-launcher-v2/test_harness_guard.py -q
 """
 import json
+import os
+import subprocess
 import threading
 import time
 
@@ -23,8 +25,8 @@ def assistant(turn, tool=None, command=None):
     return events
 
 
-def play(events, zero=25, silent=10**9, started=0.0):
-    guard = hg.Guard(silent_s=silent, zero_turns=zero, started=started)
+def play(events, zero=25, silent=10**9, started=0.0, head_fn=None):
+    guard = hg.Guard(silent_s=silent, zero_turns=zero, started=started, head_fn=head_fn)
     reason = ''
     for event in events:
         reason = guard.feed(event, started)
@@ -40,6 +42,18 @@ def test_defaults_and_lane_scope():
     assert hg.builder_lane('proxy-build-15572e') and hg.builder_lane('proxy-rw-13176')
     for name in ('proxy-plan-15572', 'proxy-qa-15572', 'proxy-12b-15572', 'pm-admission-reviewer', 'proxy-build'):
         assert not hg.builder_lane(name)
+    # Scopes: builder = silent + zero-edit; watched = silent + wall; long-running types are left alone.
+    assert hg.lane_scope('proxy-build-1', 'hd-builder') == 'builder'
+    assert hg.lane_scope('proxy-rw-1', None) == 'builder'
+    assert hg.lane_scope('anything', 'hd-builder') == 'builder'
+    for name, kind in (('proxy-plan-14858', 'hd-planner'), ('proxy-rqa-15194', 'remote-qa-runner'), ('proxy-qa-1', 'hd-proof-qa'),
+                       ('admit-15575b', 'claude'), ('tc-15579d', 'pm-triage-agent'), ('inv-err1202', 'hd-investigator'),
+                       ('perpr-1', 'claude'), ('proxy-agy-setup2', 'claude')):
+        assert hg.lane_scope(name, kind) == 'watched', name
+    assert hg.lane_scope('lab-1', 'spark-lab') is None and hg.lane_scope('sp-1', 'superproofer') is None
+    assert hg.wall_limit({}) == 3600
+    assert hg.wall_limit({'PROXY_GUARD_WALL_MIN': '5'}) == 300
+    assert hg.wall_limit({'PROXY_GUARD_WALL_MIN': '0'}) == 3600 and hg.wall_limit({'PROXY_GUARD_WALL_MIN': 'x'}) == 3600
 
 
 def test_split_turn_lines_count_as_one_turn():
@@ -61,19 +75,84 @@ def test_zero_edit_fires_at_25_read_turns_and_not_before():
     assert guard.handoff_line('/tmp/wt') == 'HANDOFF: harness stop zero-edit after 25 turns, WIP at /tmp/wt\n'
 
 
-def test_edit_write_or_git_commit_disarms_the_cap():
+def heads(*values):
+    """A head_fn that returns each value in turn, then the last one forever."""
+    queue = list(values)
+    return lambda: queue.pop(0) if len(queue) > 1 else queue[0]
+
+
+def test_edit_write_or_head_moving_commit_disarms_the_cap():
     reads = []
     for n in range(1, 26):
         reads += assistant(n, 'Read')
-    for tool, command in (('Edit', None), ('Write', None), ('Bash', 'git commit -m wip'), ('Bash', 'cd /tmp/wt && git -C /tmp/wt commit -m wip')):
-        events = assistant(0, tool, command) + reads
-        guard, reason = play(events)
+    for tool, command in (('Edit', None), ('Write', None)):
+        guard, reason = play(assistant(0, tool, command) + reads)
         assert reason == '' and guard.edited, tool
+    # A commit counts only when the worktree HEAD moved (the first call is the launch HEAD).
+    for command in ('git commit -m wip', 'cd /tmp/wt && git -C /tmp/wt commit -m wip'):
+        guard, reason = play(assistant(0, 'Bash', command) + reads, head_fn=heads('aaa', 'bbb'))
+        assert reason == '' and guard.edited, command
     # A status command is not a commit, so the cap still fires.
-    events = assistant(0, 'Bash', 'git status') + reads
-    assert play(events)[1] == 'zero-edit'
+    assert play(assistant(0, 'Bash', 'git status') + reads, head_fn=heads('aaa', 'bbb'))[1] == 'zero-edit'
+    # With no way to read HEAD, a commit command proves nothing.
+    assert play(assistant(0, 'Bash', 'git commit -m wip') + reads)[1] == 'zero-edit'
     assert hg.git_commit('echo git commit') is False
     assert hg.git_commit('FOO=1 git commit -m x') is True
+
+
+def test_dry_run_commit_output_is_not_progress_but_a_real_commit_is(tmp_path):
+    """CTO REVISE on 5cd6b0fb: a real `git commit --dry-run` in a repo with no HEAD printed
+    text and was counted as an edit, so the lane ran past 25 turns. Progress is the HEAD move."""
+    repo = tmp_path / 'wt'
+    repo.mkdir()
+    env = {**os.environ, 'GIT_AUTHOR_NAME': 't', 'GIT_AUTHOR_EMAIL': 't@t', 'GIT_COMMITTER_NAME': 't', 'GIT_COMMITTER_EMAIL': 't@t',
+           'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_SYSTEM': os.devnull}
+
+    def git(*args):
+        return subprocess.run(['git', '-C', str(repo), *args], capture_output=True, text=True, env=env)
+
+    assert git('init', '-q').returncode == 0
+    (repo / 'a.txt').write_text('a\n')
+    assert git('add', 'a.txt').returncode == 0
+
+    def head():
+        done = git('rev-parse', 'HEAD')
+        return done.stdout.strip() if done.returncode == 0 else ''
+
+    dry = git('commit', '--dry-run', '-m', 'wip')
+    assert dry.stdout.strip() and head() == ''  # nonempty output, and still no commit
+    dry_result = {'type': 'tool_result', 'tool_use_id': 'toolu_dry', 'content': dry.stdout}
+
+    def commit_stream(result, command):
+        call = {'type': 'tool_use', 'id': result['tool_use_id'], 'name': 'Bash', 'input': {'command': command}}
+        return [
+            {'type': 'assistant', 'message': {'id': 'm0', 'content': [{'type': 'thinking'}]}},
+            {'type': 'assistant', 'message': {'id': 'm0', 'content': [call]}},
+            {'type': 'user', 'message': {'content': [result]}},
+        ]
+
+    dry_events = commit_stream(dry_result, 'git commit --dry-run -m wip') + _reads(1, 26)
+    guard, reason = play(dry_events, head_fn=head)
+    # The dry-run turn plus 24 reads is turn 25: HANDOFF there, not a lane that runs on.
+    assert reason == 'zero-edit' and guard.turns == 25 and guard.edited is False
+    assert guard.handoff_line('/tmp/wt') == 'HANDOFF: harness stop zero-edit after 25 turns, WIP at /tmp/wt\n'
+
+    # Same dry run inside a repo that already has a HEAD: output text, HEAD unchanged.
+    assert git('commit', '-q', '-m', 'first').returncode == 0
+    (repo / 'a.txt').write_text('b\n')
+    assert git('add', 'a.txt').returncode == 0
+    guard, reason = play(dry_events, head_fn=head)
+    assert reason == 'zero-edit' and guard.edited is False
+
+    # A real commit moves HEAD, so it counts and the cap stays disarmed.
+    guard = hg.Guard(silent_s=10**9, zero_turns=25, started=0, head_fn=head)
+    real = git('commit', '-m', 'second')
+    assert real.returncode == 0 and head()
+    real_result = {'type': 'tool_result', 'tool_use_id': 'toolu_real', 'content': real.stdout}
+    reason = ''
+    for event in commit_stream(real_result, 'git commit -m second') + _reads(1, 40):
+        reason = guard.feed(event, 0) or reason
+    assert reason == '' and guard.edited is True
 
 
 def test_write_on_the_25th_turn_is_seen_before_the_cap():
@@ -217,3 +296,237 @@ def test_failed_edit_still_hands_off_at_25_and_a_success_prevents_it(tmp_path):
     }
     guard, reason = play(_edit_stream(1, 'toolu_ok', saved) + _reads(2, 31))
     assert reason == '' and guard.edited is True and guard.closed >= 25
+
+
+# ---- Guard 3: watched lanes (planner, QA, light, admission, triage) get silent + wall cap ----
+
+def _write_events(path, events):
+    with path.open('a') as handle:
+        for event in events:
+            handle.write(json.dumps(event) + '\n')
+
+
+def _run_watch(path, guard, step):
+    """watch() on a fake clock that advances `step` seconds per poll. Returns (reason, clock)."""
+    clock = {'t': 0.0}
+    found = []
+
+    def sleep(_interval):
+        clock['t'] += step
+
+    reason = hg.watch(path, guard, lambda: bool(found), found.append, now=lambda: clock['t'], sleep=sleep, interval=1)
+    assert found == ([reason] if reason else [])
+    return reason, clock['t']
+
+
+def test_planner_silent_12_minutes_hands_off(tmp_path):
+    """proxy-plan-14858 sat 3h20m: a hd-planner lane now gets the 12-min silent cap and a HANDOFF line."""
+    guard = hg.make_guard('proxy-plan-14858', 'hd-planner', {}, started=0)
+    assert guard.scope == 'watched' and guard.zero_turns == 0
+    path = tmp_path / 'plan.jsonl'
+    path.write_text('')
+    _write_events(path, assistant(1, 'Read'))
+    reason, at = _run_watch(path, guard, step=60)
+    assert reason == 'silent' and 720 <= at <= 780
+    out = tmp_path / 'out.md'
+    out.write_text(guard.handoff_line('/private/tmp/proxy-worktrees/proxy-plan-14858'))
+    line = out.read_text()
+    assert line.startswith('HANDOFF: harness stop silent after 1 turns, WIP at ') and line.endswith('\n')
+
+
+def test_qa_lane_past_the_wall_cap_hands_off_even_with_a_tool_in_flight(tmp_path):
+    """proxy-rqa-15194 ran 3h58m. A tool that never returns keeps the silence clock off, so only the wall cap stops it."""
+    path = tmp_path / 'qa.jsonl'
+    path.write_text('')
+    # A Bash call with no result yet: in flight for the whole run.
+    _write_events(path, [assistant(1, 'Bash', 'sleep 99999')[1]])
+    guard = hg.make_guard('proxy-rqa-15194', 'hd-proof-qa', {}, started=0)
+    reason, at = _run_watch(path, guard, step=300)
+    assert guard.inflight == 1 and reason == 'wall-clock' and 3600 <= at < 3600 + 300
+    line = guard.handoff_line('/private/tmp/wt')
+    assert line == ('HANDOFF: harness stop wall-clock after 1 turns, lane wall cap 60 min '
+                    '(PROXY_GUARD_WALL_MIN) reached, WIP at /private/tmp/wt\n')
+
+    # PROXY_GUARD_WALL_MIN tunes it.
+    tuned = hg.make_guard('proxy-rqa-15194', 'hd-proof-qa', {'PROXY_GUARD_WALL_MIN': '5'}, started=0)
+    assert _run_watch(path, tuned, step=60)[0] == 'wall-clock' and tuned.wall_s == 300
+
+    # A resume shares the lane clock: 58 min already spent leaves 2 min.
+    resumed = hg.make_guard('proxy-rqa-15194', 'hd-proof-qa', {}, started=0, lane_age=58 * 60)
+    reason, at = _run_watch(path, resumed, step=30)
+    assert reason == 'wall-clock' and 120 <= at <= 150
+    expired = hg.make_guard('proxy-rqa-15194', 'hd-proof-qa', {}, started=0, lane_age=2 * 3600)
+    assert expired.check_wall(0) == 'wall-clock'
+
+
+def test_builder_keeps_the_zero_edit_cap_and_has_no_wall_cap(tmp_path):
+    builder = hg.make_guard('proxy-build-15572e', 'hd-builder', {}, started=0, head_fn=lambda: '')
+    assert builder.scope == 'builder' and builder.wall_s == 0 and builder.zero_turns == 25
+    guard, reason = play(_reads(1, 26), head_fn=lambda: '')
+    assert reason == 'zero-edit' and guard.turns == 25
+    # Same stream through a make_guard builder fires the same way.
+    reason = ''
+    for event in _reads(1, 26):
+        reason = builder.feed(event, 0) or reason
+    assert reason == 'zero-edit'
+    # No wall cap: a tool in flight for 10 hours is left alone.
+    long = hg.make_guard('proxy-rw-13176', None, {}, started=0, lane_age=10 * 3600)
+    long.feed(assistant(1, 'Bash', 'sleep 99999')[1], 0)
+    assert long.poll(10**6) == ''
+
+
+def test_watched_lane_has_no_zero_edit_cap_and_runs_on_under_both_limits():
+    guard = hg.make_guard('admit-15575b', 'claude', {}, started=0)
+    reason, now = '', 0.0
+    for n in range(1, 41):  # 40 read-only turns, one a minute: 40 min, never silent for 12
+        now += 60
+        for event in assistant(n, 'Read'):
+            reason = guard.feed(event, now) or reason
+        reason = guard.poll(now) or reason
+    assert reason == '' and guard.turns == 40 and guard.edited is False
+    assert guard.poll(40 * 60 + 719) == ''  # still under the silence window
+    assert guard.poll(40 * 60 + 720) == 'silent'
+    assert hg.make_guard('lab-1', 'spark-lab', {}) is None and hg.make_guard('sp-1', 'superproofer', {}) is None
+
+
+def test_lane_age_comes_from_the_manifest_and_survives_resume(tmp_path):
+    import datetime as dt
+    root = tmp_path / 'runs'
+    (root / 'proxy-rqa-1').mkdir(parents=True)
+    started = dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=2)
+    (root / 'proxy-rqa-1' / 'manifest.json').write_text(json.dumps({'lane_started_at': started.isoformat()}))
+    env = {'PROXY_AGENT_RUN_STATE_DIR': str(root)}
+    assert 7190 <= hg.lane_age_s('proxy-rqa-1', env) <= 7260
+    assert hg.lane_age_s('proxy-none', env) == 0.0
+    env['PROXY_LANE_STARTED_AT'] = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=10)).isoformat()
+    assert 590 <= hg.lane_age_s('proxy-none', env) <= 660
+
+
+# ---- footer: RESULT/HANDOFF contract is the last thing in the effective agent definition ----
+
+def test_result_footer_is_the_final_lines_of_light_admission_and_triage_definitions():
+    body = 'Read the role guide.\n\nTrailing role text.\n\n'
+    for name, kind in (('admit-15575b', 'claude'), ('tc-15579d', 'pm-triage-agent'), ('inv-err1202', 'hd-investigator'),
+                       ('perpr-15577', 'claude'), ('proxy-12b-1', 'pm-admission-reviewer'), ('proxy-plan-1', 'hd-planner')):
+        out = hg.with_result_footer(body, name, kind)
+        lines = out.rstrip('\n').split('\n')
+        assert out.startswith(body.rstrip()), name
+        assert lines[-1].startswith('Then print exactly one final line starting with DONE:, BLOCKED: or HANDOFF:'), name
+        assert lines[-2] == 'RESULT_END' and lines[-4] == 'RESULT_BEGIN', name
+        assert f'"lane": "{name}", "type": "{kind}"' in lines[-3], name
+    # Builders and long-running types keep their definition untouched.
+    assert hg.with_result_footer(body, 'proxy-build-1', 'hd-builder') == body
+    assert hg.with_result_footer(body, 'lab-1', 'spark-lab') == body
+
+
+def test_worker_cmd_appends_the_footer_to_the_loaded_agent_definition(tmp_path, monkeypatch):
+    import proxy_worker as pw
+    doc = tmp_path / 'agent.md'
+    doc.write_text('---\nname: claude\ntools: Bash, Read\n---\nRead heydonna-app CLAUDE.md and its linked role guide.\n')
+    monkeypatch.setattr(pw, 'settings', lambda job, env, brief, log: (tmp_path / 's.json', None, []))
+    monkeypatch.setattr(pw.shutil, 'which', lambda *_a, **_k: '/bin/echo')
+
+    def body(name, kind):
+        job = {'name': name, 'type': kind, 'agent_doc': str(doc), 'model': 'claude-sonnet-5-5', 'model_arg': 'sonnet',
+               'max_turns': 5, 'pm_role': False}
+        argv = pw.worker_cmd(job, {'PATH': '/bin'}, 'brief', None)
+        return argv[argv.index('--append-system-prompt') + 1]
+
+    light = body('admit-15575b', 'claude')
+    assert light.startswith('Read heydonna-app CLAUDE.md')
+    assert light.rstrip().split('\n')[-1].endswith('Write nothing after that line.')
+    assert 'RESULT_BEGIN' in light and light.rstrip().split('\n')[-2] == 'RESULT_END'
+    assert body('proxy-build-1', 'hd-builder') == 'Read heydonna-app CLAUDE.md and its linked role guide.'
+
+
+# ---- worker wiring: whole-lane wall clock, in-flight tool, HANDOFF line ----
+
+def _lane(tmp_path, guard):
+    import proxy_worker as pw
+    job = {'out': str(tmp_path / 'out.md'), 'jsonl': str(tmp_path / 'events.jsonl'), 'log': str(tmp_path / 'lane.log'),
+           'cwd': '/private/tmp/wt', 'name': 'proxy-rqa-15194', 'type': 'hd-proof-qa', 'env': {}}
+    lane = pw.Lane(job, tmp_path / 'job.json')
+    lane.harness = guard
+    return pw, lane
+
+
+def test_expired_wall_clock_stops_a_continuation_or_resume_before_it_spends_a_segment(tmp_path):
+    guard = hg.make_guard('proxy-rqa-15194', 'hd-proof-qa', {}, lane_age=3 * 3600)
+    pw, lane = _lane(tmp_path, guard)
+    assert lane.segment(['never-run'], tmp_path / 'p.md', tmp_path / 'o.md', tmp_path / 'e.jsonl', None) == (143, 0)
+    assert lane.stop_reason == 'wall-clock' and lane.stopping.is_set()
+    with (tmp_path / 'lane.log').open('a') as log:
+        lane._record_harness(log)
+    text = (tmp_path / 'out.md').read_text()
+    assert text.startswith('HANDOFF: harness stop wall-clock after 0 turns, lane wall cap 60 min') and text.endswith('/private/tmp/wt\n')
+    assert 'HARNESS_STOP HANDOFF: harness stop wall-clock' in (tmp_path / 'lane.log').read_text()
+    # The terminal marker the stop path reads is this last line.
+    assert pw.terminal_marker(tmp_path / 'out.md') == 'HANDOFF'
+
+
+def test_wall_deadline_kills_a_tool_that_ignores_sigterm_and_writes_the_handoff(tmp_path):
+    guard = hg.Guard(silent_s=10**9, zero_turns=0, started=time.monotonic(), wall_s=0.2, wall_origin=time.monotonic(), scope='watched')
+    pw, lane = _lane(tmp_path, guard)
+    pw.Lane.KILL_WAIT_S = 0.3
+    events = tmp_path / 'events.jsonl'
+    events.write_text('')
+    _write_events(events, [assistant(1, 'Bash', 'sleep 9999')[1]])  # in flight, never returns
+    child = subprocess.Popen(['/bin/bash', '-c', 'trap "" TERM; echo ready; while :; do sleep 0.1; done'],
+                             stdout=subprocess.PIPE, start_new_session=True)
+    assert child.stdout.readline().strip() == b'ready'  # the trap is installed
+    lane.children = [child]
+    done = threading.Event()
+    try:
+        lane._watch_harness(events, done)
+        assert guard.inflight == 1 and guard.reason == 'wall-clock' and lane.stop_reason == 'wall-clock'
+        assert child.wait(timeout=10) == -9  # TERM ignored, so the escalation SIGKILLed it
+    finally:
+        if child.poll() is None:
+            child.kill()
+        child.stdout.close()
+
+
+# ---- zero-edit cap by model class + launcher env pass-through (Rajiv ts 1796195464.840379) ----
+
+def test_zero_edit_cap_is_25_for_inkling_and_60_for_claude_codex_grok_builders():
+    for model in ('inkling-2-mini', 'pi/inkling-2-mini', 'Inkling-3'):
+        assert hg.limits({}, model) == (720.0, 25), model
+        assert hg.make_guard('proxy-build-1', 'hd-builder', {}, started=0, model=model).zero_turns == 25
+    for model in ('claude-sonnet-5-5', 'claude-opus-5-5', 'gpt-6-luna', 'grok-5-fast'):
+        assert hg.limits({}, model) == (720.0, 60), model
+        assert hg.make_guard('proxy-rw-1', 'hd-builder', {}, started=0, model=model).zero_turns == 60
+    assert hg.limits({}) == (720.0, 25)  # unknown model keeps the conservative cap
+    # PROXY_ZERO_EDIT_TURNS overrides either class, per lane.
+    assert hg.limits({'PROXY_ZERO_EDIT_TURNS': '40'}, 'inkling-2-mini')[1] == 40
+    assert hg.limits({'PROXY_ZERO_EDIT_TURNS': '40'}, 'claude-sonnet-5-5')[1] == 40
+    # Behaviour: a Claude builder runs past turn 25 and stops at 60; an Inkling builder stops at 25.
+    claude = hg.make_guard('proxy-rw-15492h', 'hd-builder', {}, started=0, head_fn=lambda: '', model='claude-sonnet-5-5')
+    ink = hg.make_guard('proxy-rw-15492h', 'hd-builder', {}, started=0, head_fn=lambda: '', model='inkling-2-mini')
+    got = {}
+    for label, guard in (('claude', claude), ('ink', ink)):
+        for event in _reads(1, 70):
+            reason = guard.feed(event, 0)
+            if reason:
+                got[label] = (reason, guard.turns)
+                break
+    assert got == {'claude': ('zero-edit', 60), 'ink': ('zero-edit', 25)}
+
+
+def test_launcher_job_env_carries_the_guard_tunables_to_the_worker(tmp_path, monkeypatch):
+    """proxy-rw-15492h set PROXY_ZERO_EDIT_TURNS=60 on the launch env and still stopped at 25:
+    stage_job only copies whitelisted env into job.json, so the guard never saw it."""
+    import types
+    import proxy_launcher as pl
+    monkeypatch.setattr(pl, 'identity', lambda m: m)
+    monkeypatch.setattr(pl, 'model_arg', lambda m: m)
+    monkeypatch.setattr(pl, 'nested_models', lambda req, m: {})
+    monkeypatch.setattr(pl, 'agent_doc', lambda role, cwd: tmp_path / 'agent.md')
+    env = {'PATH': '/bin', 'PROXY_ZERO_EDIT_TURNS': '60', 'PROXY_SILENT_TIMEOUT_S': '900', 'PROXY_GUARD_WALL_MIN': '90',
+           'UNRELATED_SECRET': 'x'}
+    args = types.SimpleNamespace(name='proxy-rw-15492h', role='hd-builder', brief='b', original='o', max_turns=50, token='t')
+    job = pl.stage_job(args, types.SimpleNamespace(env=env, pm_role=False), 'claude-sonnet-5-5', tmp_path, tmp_path / 'out.md', None)
+    assert job['env']['PROXY_ZERO_EDIT_TURNS'] == '60' and job['env']['PROXY_SILENT_TIMEOUT_S'] == '900'
+    assert job['env']['PROXY_GUARD_WALL_MIN'] == '90' and 'UNRELATED_SECRET' not in job['env']
+    # The worker merges job env over its own, so the guard reads the lane's value.
+    merged = {**os.environ, **job['env']}
+    assert hg.limits(merged, job['model']) == (900.0, 60) and hg.wall_limit(merged) == 5400
