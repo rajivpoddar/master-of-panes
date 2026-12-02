@@ -39,7 +39,7 @@ def eventually(read, timeout=15):
 
 
 @pytest.fixture
-def host(tmp_path):
+def host(tmp_path, monkeypatch):
     operator = Path.home()
     live_pm = operator / 'Downloads/projects/heydonna-app/.claude/settings.json'
     live_hooks = operator / '.claude/hooks'
@@ -130,7 +130,30 @@ print(json.dumps({'type': 'result', 'session_id': 'fixture-session', 'result': t
     def run(args, **opts):
         return subprocess.run(args, env=env, cwd=pm_repo, capture_output=True, text=True, timeout=25, **opts)
 
+    # cb1c5e28: every lane, PM roles included, gets a worktree cut from a mirror of the PM checkout's origin. The PM checkout
+    # therefore needs a real origin with a main branch, and the mirror and worktree root must be fixture-local: the launcher
+    # hard-codes /private/tmp/proxy-worktrees, whose live mirror points at GitHub and must never see fixture refs.
+    def git(cwd, *args):
+        subprocess.run(['git', '-C', str(cwd), '-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid', *args],
+                       env=env, check=True, capture_output=True, text=True, timeout=25)
+
+    origin, seed = tmp_path / 'origin.git', tmp_path / 'seed'
+    git(tmp_path, 'init', '--bare', '-b', 'main', str(origin))
+    git(tmp_path, 'init', '-b', 'main', str(seed))
+    git(seed, 'commit', '--allow-empty', '-m', 'fixture main')
+    git(seed, 'push', str(origin), 'main')
     run(['git', 'init'], check=True)
+    git(pm_repo, 'remote', 'add', 'origin', str(origin))
+    pm_copy = tmp_path / 'pm'
+    v2 = pm_copy / 'proxy-launcher-v2'
+    shutil.copytree(V2, v2, ignore=shutil.ignore_patterns('__pycache__', 'test_*'))
+    (pm_copy / 'shared-assets').symlink_to(PM / 'shared-assets')
+    launcher = v2 / 'proxy_launcher.py'
+    live_root = "WORKTREES = Path('/private/tmp/proxy-worktrees')"
+    source = launcher.read_text()
+    assert live_root in source, 'launcher no longer hard-codes the lane worktree root; update this fixture'
+    launcher.write_text(source.replace(live_root, f"WORKTREES = Path({str(tmp_path / 'worktrees')!r})"))
+    monkeypatch.setattr(sys.modules[__name__], 'V2', v2)
     run([*ledger, 'init'], check=True)
     run(['tmux', 'new-session', '-d', '-s', 'proof'], check=True)
     try:
