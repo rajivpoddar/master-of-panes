@@ -1,22 +1,20 @@
 """Focused tests for issue-scoped auto routing bans."""
 import importlib.util
-import json
 from pathlib import Path
 import sys
-from types import SimpleNamespace
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'proxy-launcher-v2'))
 import proxy_bans
-from proxy_pools import INK, TERRA, Request, candidates, pool_of
+from proxy_pools import FABLE, INK, SOL, TERRA, Request, candidates, pool_of
 
 
 @pytest.fixture
 def sources(tmp_path):
     drive = tmp_path / 'Downloads/projects/heydonna-app/.claude/drives/save-v2/DRIVE.md'
     drive.parent.mkdir(parents=True)
-    drive.write_text('# Drive\n- #123\n')
+    drive.write_text('# Drive\n## Slices\n| Slice | Issue |\n| A | #123 |\n## Status\n#456\n')
     handoffs = tmp_path / '.claude/state/handoffs'
     handoffs.mkdir(parents=True)
     return {'HOME': str(tmp_path)}, handoffs
@@ -49,15 +47,19 @@ def test_save_issue_and_workstream(sources):
         assert TERRA in candidates(req)
 
 
-def test_pr_closing_issue(sources, monkeypatch):
-    env, handoffs = sources
-    (handoffs / 'issue-456.md').write_text("## DON'T\n- ftB ban\n")
-    def lookup(*args, **kwargs):
-        return SimpleNamespace(stdout=json.dumps({'closingIssuesReferences': [{'number': 456}]}))
-    monkeypatch.setattr(proxy_bans.subprocess, 'run', lookup)
-    req = request('PR: #789\n', env)
-    assert (req.ban_issue, req.ban_source) == (456, 'handoff')
-    assert all(pool_of(m) != 'spark' for m in candidates(req))
+def test_pr_without_issue_does_not_call_gh(sources, monkeypatch, capsys):
+    import subprocess
+    import proxy_launcher as launcher
+    env, _ = sources
+    def fail(*args, **kwargs):
+        raise AssertionError('admission must not invoke gh')
+    monkeypatch.setattr(subprocess, 'run', fail)
+    brief = Path(env['HOME']) / 'brief.md'
+    brief.write_text('PR: #789\n')
+    args = launcher.parse(['hd-builder', str(brief)], env)
+    req = launcher.hydrate(args, env)
+    assert (req.ban_issue, req.ban_source) == (None, '')
+    assert 'issue unknown' in capsys.readouterr().err
 
 
 def test_exact_pin_overrides_both_bans(sources):
@@ -83,9 +85,29 @@ def test_launcher_and_queue_apply_same_ban(sources, tmp_path, capsys):
     queued = drain.v2_request({'brief': str(brief), 'cwd': str(tmp_path), 'type': 'hd-builder'}, env, [])
     assert candidates(launch_req) == candidates(queued)
     assert all(pool_of(m) != 'spark' for m in candidates(queued))
+    brief.write_text('PR: #789\n')
+    queued = drain.v2_request({'brief': str(brief), 'cwd': str(tmp_path), 'type': 'hd-builder', 'issue': 456}, env, [])
+    assert (queued.ban_issue, queued.ban_source) == (456, 'handoff')
+    queued = drain.v2_request({'brief': str(brief), 'cwd': str(tmp_path), 'type': 'hd-builder'}, env, [])
+    assert (queued.ban_issue, queued.ban_source) == (None, '')
+    assert 'issue unknown' in capsys.readouterr().err
 
 
-def test_missing_drive_fails_closed(sources):
+def test_missing_drive_does_not_refuse(sources):
     env, _ = sources
-    with pytest.raises(ValueError, match='ban_save_v2_drive_unreadable'):
-        proxy_bans.restrictions('ISSUE: #42', {'HOME': '/nonexistent'})
+    missing = {'HOME': str(Path(env['HOME']) / 'missing')}
+    assert proxy_bans.restrictions('ISSUE: #42', missing) == (None, '')
+
+
+def test_drive_prose_issue_does_not_match(sources):
+    env, _ = sources
+    assert proxy_bans.restrictions('ISSUE: #456', env) == (None, '')
+    assert proxy_bans.restrictions('ISSUE: #123', env) == (123, 'save-v2')
+
+
+def test_top_tier_save_v2_keeps_codex(sources):
+    env, _ = sources
+    req = Request('hd-planner', 'auto', 1, 'WORKSTREAM: save-v2', env, ban_source='save-v2')
+    assert FABLE in candidates(req)
+    assert SOL in candidates(req)
+    assert all(pool_of(m) in {'claude', 'ultra', 'codex'} for m in candidates(req))

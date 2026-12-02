@@ -134,7 +134,7 @@ def v2_request(entry, env, argv):
         raise ValueError('invalid_rung')
     model = option(argv, '--model') or 'auto'
     from proxy_bans import restrictions
-    issue, source = restrictions(brief, env) if model == 'auto' else (None, '')
+    issue, source = restrictions(brief, env, entry.get('issue')) if model == 'auto' else (None, '')
     return Request(role, model, int(rung), brief, env, bool(option(argv, '--resume')), issue, source)
 
 

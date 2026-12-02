@@ -1,31 +1,28 @@
 """Resolve the launch brief's issue-scoped automatic model restrictions."""
-import json
 from pathlib import Path
 import re
-import subprocess
+import sys
 
 
-def restrictions(brief, env):
+def restrictions(brief, env, queue_issue=None):
     issue_match = re.search(r'^\s*ISSUE\s*:\s*#(\d+)\b', brief, re.I | re.M)
-    pr_match = re.search(r'^\s*PR\s*:\s*#(\d+)\b', brief, re.I | re.M)
-    issues = [int(issue_match[1])] if issue_match else []
-    if not issues and pr_match:
-        try:
-            result = subprocess.run(['gh', 'pr', 'view', pr_match[1], '--repo', 'Scribie/heydonna-app',
-                                     '--json', 'closingIssuesReferences'], capture_output=True, text=True,
-                                    timeout=10, env=env, check=True)
-            issues = [int(ref['number']) for ref in json.loads(result.stdout)['closingIssuesReferences']]
-        except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as exc:
-            raise ValueError('ban_issue_lookup_failed') from exc
+    queued = re.fullmatch(r'#?(\d+)', str(queue_issue or '').strip())
+    issues = [int(issue_match[1])] if issue_match else [int(queued[1])] if queued else []
+    if not issues and re.search(r'^\s*PR\s*:\s*#\d+\b', brief, re.I | re.M):
+        print('WARNING: issue unknown; skipping issue-scoped ban checks', file=sys.stderr)
     home = Path(env.get('HOME', str(Path.home())))
     save = bool(re.search(r'^\s*WORKSTREAM\s*:\s*save-v2\s*$', brief, re.I | re.M))
     if issues:
         drive = home / 'Downloads/projects/heydonna-app/.claude/drives/save-v2/DRIVE.md'
         try:
             text = drive.read_text()
+        except FileNotFoundError:
+            text = ''
         except OSError as exc:
             raise ValueError('ban_save_v2_drive_unreadable') from exc
-        save_issue = next((issue for issue in issues if re.search(rf'(?<!\w)#{issue}(?!\d)', text)), None)
+        section = re.search(r'^##\s+Slices\b[^\n]*\n(.*?)(?=^##\s|\Z)', text, re.I | re.M | re.S)
+        rows = '\n'.join(line for line in section[1].splitlines() if line.lstrip().startswith('|')) if section else ''
+        save_issue = next((issue for issue in issues if re.search(rf'(?<!\w)#{issue}(?!\d)', rows)), None)
         if save_issue is not None:
             return save_issue, 'save-v2'
     if save:

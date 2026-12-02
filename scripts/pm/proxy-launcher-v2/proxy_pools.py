@@ -181,7 +181,7 @@ def candidates(req):
     if req.ban_source == 'handoff':
         models = tuple(m for m in models if pool_of(m) != 'spark')
     elif req.ban_source == 'save-v2':
-        models = tuple(m for m in models if pool_of(m) in {'claude', 'ultra'} or identity(m) == TERRA)
+        models = tuple(m for m in models if pool_of(m) in {'claude', 'ultra', 'codex'})
     return models
 
 
