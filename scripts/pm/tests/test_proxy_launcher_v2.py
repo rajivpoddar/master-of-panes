@@ -276,6 +276,34 @@ def test_codex_weekly_does_not_require_a_5h_sample():
     assert (result['burn'], result['budget'], result['valid_until']) == (0.2, 25, 4600)
 
 
+def test_continuation_idle_sample_does_not_trigger_new_launch_burst_guard(tmp_path, monkeypatch):
+    now = time.time()
+    cache = tmp_path / 'spark.json'
+    cache.write_text(json.dumps(dict(observed_at=now, active_requests=0, queued_requests=0,
+                                     per_request_tps=None, warming_up=False)))
+    env = {'PROXY_SPARK_THROUGHPUT_CACHE': str(cache), 'PROXY_AGENT_RUN_STATE_DIR': str(tmp_path / 'runs')}
+    monkeypatch.setattr(launcher, 'host_gate', lambda _: None)
+    monkeypatch.setattr(launcher, 'Burn', lambda _: Meter())
+    monkeypatch.setattr(launcher, 'live_pools', lambda *a, **k: {'spark': 1})
+    monkeypatch.setattr(launcher, 'spark_health', lambda _: lambda _model: True)
+    monkeypatch.setattr(launcher, 'spark_limit', lambda _: 10)
+    brief = tmp_path / 'brief'
+    brief.write_text('WORK_SHAPE: small-rework')
+    req = Request('hd-builder', INK, 1, brief.read_text(), env)
+    decision = launcher.evaluate(req, env=env, name='new')
+    assert (decision.model, decision.reasons) == (None, ((INK, 'spark_warming'),))
+    reservation = tmp_path / 'runs/.v2-admission/lane.json'
+    reservation.parent.mkdir(parents=True)
+    reservation.write_text(json.dumps({'token': 'test-token', 'pool': 'spark'}))
+    active = tmp_path / 'runs/lane/active/token'
+    active.parent.mkdir(parents=True)
+    active.write_text('test-token')
+    job = tmp_path / 'job.json'
+    job.write_text(json.dumps({'env': env, 'original_brief': str(brief), 'type': 'hd-builder',
+                               'model_arg': INK, 'name': 'lane', 'token': 'test-token'}))
+    assert launcher.check_segment(job) == 0
+
+
 @pytest.mark.parametrize('overrides, live, reason', [
     ({}, 0, 'spark_throughput_ok'),
     ({'per_request_tps': 4.2}, 0, 'spark_throughput_low_or_unavailable'),

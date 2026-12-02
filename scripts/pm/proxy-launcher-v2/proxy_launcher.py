@@ -214,7 +214,7 @@ def _fresh_spark_counts(sample, now):
             all(type(sample.get(k)) is int and sample[k] >= 0 for k in ('active_requests', 'queued_requests')))
 
 
-def _spark_gate(env, sample, now):
+def _spark_gate(env, sample, now, *, continuation=False):
     if not _fresh_spark_counts(sample, now):
         return lambda _: (False, 'spark_throughput_unavailable')
     if sample.get('warming_up') is True:
@@ -225,14 +225,14 @@ def _spark_gate(env, sample, now):
     if active == queued == 0:
         # A genuinely idle engine has no rate. Allow cold start but avoid
         # admitting a burst against the same idle sample.
-        return lambda live: (False, 'spark_warming') if live else (True, 'spark_idle')
+        return lambda live: (False, 'spark_warming') if live and not continuation else (True, 'spark_idle')
     floor = number(env, 'PROXY_SPARK_MIN_TPS', 8, lo=0.01)
     if type(tps) not in (int, float) or not floor < tps < float('inf'):
         return lambda _: (False, 'spark_throughput_low_or_unavailable')
     return lambda _: (True, 'spark_throughput_ok')
 
 
-def spark_throughput(env, *, now=None):
+def spark_throughput(env, *, now=None, continuation=False):
     """Lazy Spark gate: a fresh (<=30s) cache snapshot, else one direct read.
 
     Nothing is read until a Spark candidate is actually considered, so a
@@ -247,7 +247,7 @@ def spark_throughput(env, *, now=None):
             sample = read_json(path)
             if not _fresh_spark_counts(sample, t):
                 sample = spark_dashboard(env, t)
-            gate.append(_spark_gate(env, sample, t))
+            gate.append(_spark_gate(env, sample, t, continuation=continuation))
         return gate[0](live)
     return check
 
@@ -306,11 +306,11 @@ def live_pools(env, *, exclude='', ps_text=None):
     return Counter([*lanes.values(), *(['pm'] * pm)])
 
 
-def evaluate(req, *, env, name='', ps_text=None, offer=True, health=None, rotate=False):
+def evaluate(req, *, env, name='', ps_text=None, offer=True, health=None, rotate=False, continuation=False):
     meter = Burn(env)
     return decide(req, meter, live_pools(env, exclude=name, ps_text=ps_text), health or spark_health(env),
                   spark_limit(env), (HOME / '.claude/state/proxy-no-codex').is_file(), offer=offer,
-                  spark_throughput=spark_throughput(env), rotate_team=meter.rotate_team if rotate else None)
+                  spark_throughput=spark_throughput(env, continuation=continuation), rotate_team=meter.rotate_team if rotate else None)
 
 
 def team_rotation_preview(env, *, name='', ps_text=None):
@@ -534,7 +534,7 @@ def check_segment(path):
         active = reservation.parent.parent / job['name'] / 'active/token'
         if current.get('token') != job['token'] or not active.is_file() or active.read_text().strip() != job['token']:
             raise Refusal(75, 'lost_reservation')
-        d = evaluate(req, env=env, name=job['name'], offer=False)
+        d = evaluate(req, env=env, name=job['name'], offer=False, continuation=True)
         if not d.model:
             raise Refusal(75, 'continuation_capacity ' + str(d.reasons))
         atomic(reservation, {**current, 'worker_pid': os.getppid()})
