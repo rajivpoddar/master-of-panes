@@ -196,6 +196,22 @@ def test_restate_check_accepts_a_faithful_restate_and_rejects_a_mismatch(hdir, r
     assert rc == 4 and "no_restate" in out
 
 
+def test_restate_mismatch_prints_the_exact_expected_line(hdir, run):
+    # #15572: the refusal used expected[:160]!r, so the lane never saw the rest of NEXT.
+    long_next = (
+        "Rebase `build/15572-save-v2-claim` onto `hotfix/15580-save-v2-admission-deny` after #15580 merges "
+        "and keep `saveV2ClaimProofMatches` behind that refusal - done when: PR #15584's head contains #15580 "
+        "and the proof check is still after the closed return."
+    )
+    assert len(long_next) > 160
+    run("write", "--issue", "15572", text=handoff(next_item=long_next))
+    rc, out = run("restate-check", "--issue", "15572", "--next", "RESTATE NEXT: rebase the branch")
+    assert rc == 4 and out.startswith("RESTATE_MISMATCH")
+    assert "expected_restate_line:" in out and "expected='" not in out
+    assert long_next in out
+    assert long_next[160:] in out
+
+
 def test_restate_check_without_a_handoff_does_not_block(hdir, run):
     assert run("restate-check", "--issue", "14999", "--next", "anything")[1].startswith("NO_HANDOFF")
     run("add-dont", "--issue", "14998", "x", "y", "z")  # skeleton, NEXT unset

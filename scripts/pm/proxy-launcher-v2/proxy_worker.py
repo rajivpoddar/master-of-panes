@@ -20,6 +20,7 @@ from proxy_burn import Burn
 from proxy_launcher import HOME, PM_REPO, PY, atomic, helper, lock, number
 from proxy_pools import INK, ORN, QWEN, pool_of, sizing
 from proxy_settings import settings
+import harness_guard
 
 NO_CONTINUE = ('pm-lock-release', 'prod-', 'manual-lease-release', 'customer-artifact-investigator',
                'remote-qa-runner', 'pm-admission-reviewer', 'codex-', 'main-red-skip')
@@ -197,6 +198,8 @@ class Lane:
         self.stop_settled = False
         self.children = []
         self.env = {**os.environ, **job['env']}
+        self.harness = None
+        self.harness_noted = False
 
     def abort(self, why, sig):
         self.stop_reason = why
@@ -231,6 +234,28 @@ class Lane:
         log.write(f'[{dt.datetime.now(dt.timezone.utc).isoformat()}] {text}\n')
         log.flush()
 
+    def _watch_harness(self, events, done):
+        def stop():
+            return done.is_set() or self.stopping.is_set()
+
+        def fire(_reason):
+            # Empty stop_reason means this watcher is the one ending the lane.
+            # finish() still emits the normal PROXY_STOP through proxy-agent-stop.sh.
+            if not self.stop_reason:
+                self.abort(self.harness.reason, signal.SIGTERM)
+
+        harness_guard.watch(events, self.harness, stop, fire)
+
+    def _record_harness(self, log):
+        guard = self.harness
+        if guard is None or not guard.reason or self.harness_noted:
+            return
+        self.harness_noted = True
+        line = guard.handoff_line(str(self.job.get('cwd', '')))
+        with self.out.open('a', encoding='utf-8') as handle:
+            handle.write(line)
+        self.log_line(log, 'HARNESS_STOP ' + line.strip())
+
     def segment(self, argv, prompt, target, events, log):
         if self.stopping.is_set():
             return 143, 0
@@ -248,20 +273,27 @@ class Lane:
             subprocess.Popen([*PY, helper('proxy-run-state.py'), 'running', '--name', j['name'], '--token', j['token'],
                               '--wait-s', self.env.get('PROXY_AGENT_RUNNING_WAIT_S', '180')], stdin=subprocess.DEVNULL,
                              stdout=subprocess.DEVNULL, stderr=log, env=self.env, start_new_session=True)
-        with prompt.open('rb') as inputf:
-            first = subprocess.Popen(argv, stdin=inputf, stdout=subprocess.PIPE, stderr=log, env=self.env, start_new_session=True)
-            self.children = [first]
-            try:
-                snd = subprocess.Popen([*PY, '-u', helper('proxy-agent-stream.py'), str(target), str(events)],
-                                       stdin=first.stdout, stderr=log, env=self.env, start_new_session=True)
-                self.children.append(snd)
-                if self.stopping.is_set():
-                    self.abort(self.stop_reason, signal.SIGTERM)
-            finally:
-                first.stdout.close()
-            cli_rc, render_rc = first.wait(), snd.wait()
-            self.children.clear()
-        return cli_rc or render_rc, cli_rc
+        done = threading.Event() if self.harness is not None else None
+        if done is not None:
+            threading.Thread(target=self._watch_harness, args=(events, done), daemon=True).start()
+        try:
+            with prompt.open('rb') as inputf:
+                first = subprocess.Popen(argv, stdin=inputf, stdout=subprocess.PIPE, stderr=log, env=self.env, start_new_session=True)
+                self.children = [first]
+                try:
+                    snd = subprocess.Popen([*PY, '-u', helper('proxy-agent-stream.py'), str(target), str(events)],
+                                           stdin=first.stdout, stderr=log, env=self.env, start_new_session=True)
+                    self.children.append(snd)
+                    if self.stopping.is_set():
+                        self.abort(self.stop_reason, signal.SIGTERM)
+                finally:
+                    first.stdout.close()
+                cli_rc, render_rc = first.wait(), snd.wait()
+                self.children.clear()
+            return cli_rc or render_rc, cli_rc
+        finally:
+            if done is not None:
+                done.set()
 
     def rotate_or_cool(self, status, seconds, prior, log):
         j = self.job
@@ -298,6 +330,9 @@ class Lane:
             wall = number(self.env, 'PROXY_AGENT_MAX_WALL_S', 10800)
             continuation = Path(j['dir']) / 'continue.md'
             continuation.write_text('Continue the existing task. End with the required RESULT block and DONE:, BLOCKED:, or HANDOFF:.\n')
+            if harness_guard.builder_lane(j['name']):
+                silent_s, zero_turns = harness_guard.limits(self.env)
+                self.harness = harness_guard.Guard(silent_s=silent_s, zero_turns=zero_turns)
             for idx in range(limit + 1):
                 segment_dir = Path(j['dir'])
                 out, events = (self.out, self.jsonl) if not idx else (segment_dir / f'result-{idx}.md', segment_dir / f'events-{idx}.jsonl')
@@ -314,6 +349,8 @@ class Lane:
                     if events.is_file():
                         with events.open('rb') as src, self.jsonl.open('ab') as dst:
                             shutil.copyfileobj(src, dst)
+                # After the continuation copy, so a later segment cannot overwrite the line.
+                self._record_harness(log)
                 if pool == 'sarvam' and status != 402:
                     # Fresh estimated credit must include this segment's flushed
                     # usage before spending again (including a continuation).

@@ -1215,7 +1215,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-proxy-launcher",
-      "sha256": "5dd242ca864bfc27d1036133730a94bcee3e340624f6d98fa519b2e9e0a77d69",
+      "sha256": "b99d0c35ef3ffbb3bdeca5dbd5718f53072d7301b46f46eb874405a3b6231df9",
       "source_path": "claude/scripts/proxy-handoff.py"
     },
     {
@@ -1532,7 +1532,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-proxy-launcher",
-      "sha256": "62c1294e8419546bcf56f6e89c418992428fd53b81f84bc01b5e44f319de5c45",
+      "sha256": "0598386864bf24679a1d45a94f3e80a3079092df8a997c2f391d892a04c0550b",
       "source_path": "claude/scripts/tests/test_proxy_handoff.py"
     },
     {

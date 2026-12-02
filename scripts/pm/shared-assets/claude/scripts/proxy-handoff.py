@@ -509,6 +509,15 @@ def restate_from_jsonl(path: str) -> str:
     return ""
 
 
+
+def emit_mismatch(key: str, expected: str, **fields) -> int:
+    """Print the refusal plus the exact NEXT line, untruncated (#15572 cut it at 160)."""
+    meta = " ".join(f"{name}={value}" for name, value in fields.items())
+    print(f"RESTATE_MISMATCH issue={key} {meta} expected_restate_line:")
+    print(expected)
+    return 4
+
+
 def cmd_restate_check(args) -> int:
     key = _key_from(args)
     if not key:
@@ -532,17 +541,15 @@ def cmd_restate_check(args) -> int:
     m = re.search(r"RESTATE NEXT:\s*(.+)", restated)
     restated = m.group(1) if m else restated
     if not restated.strip():
-        print(f"RESTATE_MISMATCH issue={key} reason=no_restate expected={expected[:160]!r}")
-        return 4
+        return emit_mismatch(key, expected, reason="no_restate")
     coverage, missing, hit, total = similarity(expected, restated)
     threshold = float(os.environ.get("PROXY_HANDOFF_RESTATE_MIN", "0.5"))
     id_ok = total == 0 or (hit / total) >= 0.75
     if coverage >= threshold and id_ok:
         print(f"RESTATE_OK issue={key} coverage={coverage:.2f} identifiers={hit}/{total}")
         return 0
-    print(f"RESTATE_MISMATCH issue={key} coverage={coverage:.2f} identifiers={hit}/{total} "
-          f"missing={','.join(missing) or '-'} expected={expected[:160]!r}")
-    return 4
+    return emit_mismatch(key, expected, coverage=f"{coverage:.2f}", identifiers=f"{hit}/{total}",
+                         missing=",".join(missing) or "-")
 
 
 def cmd_link(args) -> int:
