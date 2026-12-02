@@ -70,7 +70,7 @@ test("dedicated launcher runs plain agy and fake agy relays native invocation/St
   const gemini = realpathSync(mkdtempSync(join(tmpdir(), "cto-agy-gemini-")));
   writeFileSync(agy, `#!/usr/bin/env python3
 import json, os, subprocess, sys
-assert sys.argv[1:] == ['--continue']
+assert sys.argv[1:] == ['--dangerously-skip-permissions', '--add-dir', os.environ['AGY_HOME'], '--continue']
 assert str(os.getpid()) == os.environ['MOP_CTO_AGY_PID']
 hooks = os.path.join(os.environ['AGY_HOME'], '.agents', 'hooks.json')
 assert os.getcwd() != os.environ['AGY_HOME']
@@ -95,6 +95,10 @@ def pre(line):
 assert pre('git reset --hard HEAD')['decision'] == 'deny'
 assert pre('gh pr merge 1 --squash') == {'decision': 'allow'}
 `, { mode: 0o700 });
+  mkdirSync(join(gemini, "rules"), { recursive: true });
+  execFileSync("ln", ["-s", join(home, "rules", "mop-cto-01.md"), join(gemini, "rules", "mop-cto-01.md")]);
+  execFileSync("ln", ["-s", join(home, ".agents/hooks.json"), join(gemini, "hooks.json")]);
+  writeFileSync(join(gemini, "rules/pushya-keep.md"), "keep\n");
   const server = await listen();
   const launch = () => exec("/bin/bash", [join(home, ".mop/launch-cto-agy.sh"), "--continue"], {
     env: {
@@ -109,11 +113,12 @@ assert pre('gh pr merge 1 --squash') == {'decision': 'allow'}
     },
   });
   try { await launch(); } finally { await server.close(); }
-  assert.equal(readlinkSync(join(gemini, "hooks.json")), join(home, ".agents/hooks.json"));
+  assert.equal(existsSync(join(gemini, "hooks.json")), false); // not global: {} from this hook denies every session
+  assert.equal(existsSync(join(gemini, "rules/mop-cto-01.md")), false);
+  assert.equal(readFileSync(join(gemini, "rules/pushya-keep.md"), "utf8"), "keep\n");
   assert.equal(existsSync(join(gemini, "agents/heydonna-cto")), false); // plain agy: no --agent link
-  const ruleNames = readdirSync(join(home, "rules")).sort();
+  const ruleNames = readdirSync(join(home, ".agents/rules")).sort();
   assert.ok(ruleNames.length >= 3 && ruleNames.every((name) => /^mop-cto-\d\d\.md$/.test(name)));
-  for (const name of ruleNames) assert.equal(readlinkSync(join(gemini, "rules", name)), join(home, "rules", name));
   const bodies = server.rows.map((row) => JSON.parse(row.body));
   assert.deepEqual(bodies.map((body) => body.hookEventName), ["PreInvocation", "PostInvocation", "Stop"]);
   assert.ok(server.rows.every((row) => row.path === "/hooks/cto"));
@@ -297,7 +302,11 @@ test("rollback removes only the config links this cutover created", async () => 
       CTO_AGENT: "heydonna-cto",
     },
   });
-  assert.ok(readdirSync(join(gemini, "rules")).length >= 3);
+  mkdirSync(join(gemini, "rules"), { recursive: true });
+  for (const name of readdirSync(join(home, ".agents/rules"))) {
+    execFileSync("ln", ["-s", join(home, "rules", name), join(gemini, "rules", name)]);
+  }
+  execFileSync("ln", ["-s", join(home, ".agents/hooks.json"), join(gemini, "hooks.json")]);
   writeFileSync(join(gemini, "rules/pushya-rule.md"), "keep-rule\n");
   writeFileSync(join(gemini, "settings.json"), "keep-me\n");
   mkdirSync(join(gemini, "agents/pushya"), { recursive: true });
@@ -314,7 +323,7 @@ test("rollback removes only the config links this cutover created", async () => 
   assert.equal(readFileSync(join(gemini, "agents/pushya/agent.md"), "utf8"), "pushya\n");
   assert.equal(readlinkSync(join(gemini, "agents/other")), "/tmp");
   assert.equal(readFileSync(join(home, ".agents/hooks.json"), "utf8"), hookTarget);
-  assert.equal(existsSync(join(home, "rules/mop-cto-01.md")), true);
+  assert.equal(existsSync(join(home, ".agents/rules/mop-cto-01.md")), true);
 
   const foreign = realpathSync(mkdtempSync(join(tmpdir(), "cto-agy-foreign-")));
   writeFileSync(join(foreign, "hooks.json"), "not a symlink\n");
@@ -333,9 +342,9 @@ test("rollback removes only the config links this cutover created", async () => 
 test("persona is split into always-on rule files, each far below agy's 24,000-byte truncation", () => {
   const home = realpathSync(mkdtempSync(join(tmpdir(), "cto-agy-persona-")));
   execFileSync("python3", ["-I", install, home]);
-  const names = readdirSync(join(home, "rules")).sort();
+  const names = readdirSync(join(home, ".agents/rules")).sort();
   assert.ok(names.length >= 3);
-  const parts = names.map((name) => readFileSync(join(home, "rules", name), "utf8"));
+  const parts = names.map((name) => readFileSync(join(home, ".agents/rules", name), "utf8"));
   for (const [index, part] of parts.entries()) {
     assert.ok(Buffer.byteLength(part) < 20000, names[index]);
     assert.ok(part.startsWith("---\ntrigger: always_on\n---\n"), names[index]);
@@ -360,7 +369,8 @@ test("persona is split into always-on rule files, each far below agy's 24,000-by
   assert.equal(command.includes("SPRINTO_HEADER_HELPER"), false);
   assert.match(command, /https:\/\/mcp\.sprinto\.com\/mcp/);
   execFileSync("python3", ["-I", install, home]); // idempotent
-  assert.deepEqual(readdirSync(join(home, "rules")).sort(), names);
+  assert.deepEqual(readdirSync(join(home, ".agents/rules")).sort(), names);
+  assert.equal(existsSync(join(home, "rules/mop-cto-01.md")), false); // legacy global-publish directory is not rewritten
 });
 
 test("installer replaces a prior --agent cutover's hooks and relay instead of refusing", () => {
@@ -384,6 +394,28 @@ async function pinnedGuard() {
   const shell = (command: unknown) => ({ hookEventName: "PreToolUse", toolCall: { name: "run_command", args: { CommandLine: command } } });
   return { pinned, pinHome, run, shell };
 }
+
+test("pane guard denies a missing, blank, or non-string command before the policy", async () => {
+  const { pinned, run } = await pinnedGuard();
+  const malformed = [
+    { hookEventName: "PreToolUse", toolCall: { name: "run_command" } },
+    { hookEventName: "PreToolUse", toolCall: { name: "run_command", args: {} } },
+    { hookEventName: "PreToolUse", toolCall: { name: "run_command", args: { CommandLine: "" } } },
+    { hookEventName: "PreToolUse", toolCall: { name: "run_command", args: { CommandLine: "  \n\t" } } },
+    { hookEventName: "PreToolUse", toolCall: { name: "run_command", args: { CommandLine: null } } },
+    { hookEventName: "PreToolUse", toolCall: { name: "run_command", args: { CommandLine: 1 } } },
+    { hookEventName: "PreToolUse", toolCall: { name: "run_command", args: [] } },
+  ];
+  for (const payload of malformed) {
+    const out = await run(pinned, payload);
+    assert.equal(out.decision, "deny", JSON.stringify(payload));
+    assert.match(out.reason, /missing a command/, JSON.stringify(payload));
+  }
+  assert.deepEqual(
+    await run(pinned, { hookEventName: "PreToolUse", toolCall: { name: "run_command", args: { CommandLine: "git status" } } }),
+    { decision: "allow" },
+  );
+});
 
 test("pane guard denies destructive commands and allows the rest, including gh pr merge", async () => {
   const { pinned, run, shell } = await pinnedGuard();

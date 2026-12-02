@@ -151,14 +151,22 @@ def command_reason(command, depth=0):
 
 
 def pretool_decision(payload):
-    """allow, or deny for a destructive run_command. Any bug here denies rather than lets a command through."""
+    """allow, or deny for a destructive run_command.
+
+    A missing, blank, or non-string CommandLine is refused before the command
+    policy. An empty command used to become "" and then allow. Any other parse
+    failure denies rather than letting a command through.
+    """
     try:
         call = payload.get("toolCall") or {}
-        if call.get("name") != "run_command":
+        if not isinstance(call, dict) or call.get("name") != "run_command":
             return {}
-        command = (call.get("args") or {}).get("CommandLine") or ""
-        if not isinstance(command, str):
-            raise TypeError("CommandLine is not a string")
+        args = call.get("args")
+        if not isinstance(args, dict) or "CommandLine" not in args:
+            return {"decision": "deny", "reason": "Blocked: run_command is missing a command."}
+        command = args.get("CommandLine")
+        if not isinstance(command, str) or command.strip() == "":
+            return {"decision": "deny", "reason": "Blocked: run_command is missing a command."}
         reason = command_reason(command)
     except Exception:
         return {"decision": "deny", "reason": "Blocked: the CTO command guard could not parse this command."}

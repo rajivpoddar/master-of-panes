@@ -1,11 +1,11 @@
 #!/bin/bash
 # Must be exec'd by the pinned tmux pane. Does not edit Claude settings.
-# Native agy loads hooks from ~/.gemini/config/hooks.json and always-on rule
-# files from ~/.gemini/config/rules/, not from the process cwd. It runs plain
-# `agy` (no --agent, which would drop the shell tool): the CTO persona is the
-# split rule files in $AGY_HOME/rules. Publish symlinks from this AGY_HOME into
-# that config (never replacing a different file) so the pane cwd can be the
-# shared app checkout.
+# Plain `agy` (no --agent, which drops the shell tool) loads ~/.gemini/config/rules
+# and ~/.gemini/config/hooks.json for EVERY session. The CTO persona and its
+# PreToolUse guard therefore stay in this workspace (.agents/rules, .agents/hooks.json)
+# and are loaded only by this launcher's --add-dir. The pane cwd stays the shared
+# app checkout. A global hook that returns {} is a deny, so this script removes
+# only the config symlinks it previously published instead of leaving them in place.
 #
 # Bind the pinned pane id and launcher context before exec, including when
 # recovery respawns this same script. --rollback-links removes only the config
@@ -23,15 +23,25 @@ remove_if_ours() {
   fi
 }
 
+unpublish_persona() {
+  # Drop only symlinks this cutover created. A regular file or a different target stays.
+  local gemini="$1" link target base
+  remove_if_ours "$gemini/hooks.json" "$AGY_HOME/.agents/hooks.json"
+  for link in "$gemini"/rules/mop-cto-[0-9][0-9].md; do
+    [ -L "$link" ] || continue
+    target=$(readlink "$link")
+    base=$(basename -- "$link")
+    if [ "$target" = "$AGY_HOME/rules/$base" ] || [ "$target" = "$AGY_HOME/.agents/rules/$base" ]; then
+      "$TRASH" "$link"
+    fi
+  done
+}
+
 rollback_links() {
   local gemini="${CTO_GEMINI_CONFIG:-$HOME/.gemini/config}"
   local agent="${CTO_AGENT:-heydonna-cto}"
-  local link
-  remove_if_ours "$gemini/hooks.json" "$AGY_HOME/.agents/hooks.json"
   remove_if_ours "$gemini/agents/$agent" "$AGY_HOME/agents/$agent"
-  for link in "$gemini"/rules/mop-cto-[0-9][0-9].md; do
-    remove_if_ours "$link" "$AGY_HOME/rules/$(basename -- "$link")"
-  done
+  unpublish_persona "$gemini"
 }
 
 if [ "${1:-}" = "--rollback-links" ]; then
@@ -88,40 +98,17 @@ bind_identity() {
   umask "$old_umask"
 }
 
-publish_link() {
-  local src="$1" dst="$2"
-  mkdir -p "$(dirname "$dst")"
-  if [ -L "$dst" ]; then
-    if [ "$(readlink "$dst")" = "$src" ]; then
-      return
-    fi
-    echo "Refusing to retarget $dst" >&2
-    exit 1
-  fi
-  if [ -e "$dst" ]; then
-    echo "Refusing to replace $dst" >&2
-    exit 1
-  fi
-  ln -s "$src" "$dst"
-}
-
 test -x "$AGY_BIN"
 test -d "$APP_CWD"
 test -f "$AGY_HOME/.agents/hooks.json"
-RULE_FILES=("$AGY_HOME"/rules/mop-cto-[0-9][0-9].md)
+RULE_FILES=("$AGY_HOME"/.agents/rules/mop-cto-[0-9][0-9].md)
 test -f "${RULE_FILES[0]}"
 bind_identity
-publish_link "$AGY_HOME/.agents/hooks.json" "$GEMINI_CONFIG/hooks.json"
 # The --agent cutover linked agents/<name> without tools:, which left the pane with no shell. Drop only our link.
 remove_if_ours "$GEMINI_CONFIG/agents/$CTO_AGENT" "$AGY_HOME/agents/$CTO_AGENT"
-# Remove published rule links whose target part no longer exists (persona re-split into fewer parts).
-for link in "$GEMINI_CONFIG"/rules/mop-cto-[0-9][0-9].md; do
-  if [ -L "$link" ] && [ "$(dirname -- "$(readlink "$link")")" = "$AGY_HOME/rules" ] && [ ! -e "$link" ]; then
-    "$TRASH" "$link"
-  fi
-done
-for rule in "${RULE_FILES[@]}"; do
-  publish_link "$rule" "$GEMINI_CONFIG/rules/$(basename -- "$rule")"
-done
+# Global rules and the global hook apply to every agy. Remove only ours; --add-dir loads them for this pane.
+unpublish_persona "$GEMINI_CONFIG"
 cd "$APP_CWD"
-exec "$AGY_BIN" "$@"
+# --dangerously-skip-permissions stops the permission prompt (Rajiv DM ts 1796198997.934759).
+# It does not skip PreToolUse: the workspace hook still denies destructive run_command calls.
+exec "$AGY_BIN" --dangerously-skip-permissions --add-dir "$AGY_HOME" "$@"
