@@ -186,12 +186,21 @@ def test_opt_in_worker_lifecycle_and_scoped_exact_pin_resume(tmp_path, host):
     def reply(lane, text, seq=1):
         (tmp_path / f'reply-{lane}-{seq}').write_text(text)
 
+    run(['tmux', 'set-option', '-g', 'remain-on-exit', 'on'], check=True)
+    primary = run(['tmux', 'display-message', '-p', '-t', 'proof:0', '#{window_id}'], check=True).stdout.strip()
+    sibling = run(['tmux', 'new-window', '-d', '-P', '-F', '#{window_id}', '-t', 'proof'], check=True).stdout.strip()
+    before = set(run(['tmux', 'list-windows', '-t', 'proof', '-F', '#{window_id}'], check=True).stdout.split())
     meter(1)
     lane = prefix + '-done'
     proc = launch(lane)
     wait_running(lane)
+    windows = set(run(['tmux', 'list-windows', '-t', 'proof', '-F', '#{window_id}'], check=True).stdout.split())
+    own, = windows - before
     reply(lane, 'DONE: fixture complete')
     complete(proc, 0)
+    eventually(lambda: own not in run(['tmux', 'list-windows', '-t', 'proof', '-F', '#{window_id}'], check=True).stdout.split())
+    after = set(run(['tmux', 'list-windows', '-t', 'proof', '-F', '#{window_id}'], check=True).stdout.split())
+    assert {primary, sibling} <= after
     assert state(lane)['state'] == 'done' and row(lane)[0] != 'open' and not (registry(lane) / 'active').exists()
 
     lane = prefix + '-capacity'

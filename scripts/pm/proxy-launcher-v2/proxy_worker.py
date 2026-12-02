@@ -194,6 +194,7 @@ class Lane:
         self.out, self.jsonl, self.log = (Path(job[k]) for k in ('out', 'jsonl', 'log'))
         self.stopping = threading.Event()
         self.stop_reason = ''
+        self.stop_settled = False
         self.children = []
         self.env = {**os.environ, **job['env']}
 
@@ -354,6 +355,7 @@ class Lane:
                helper('proxy-run-state.py')]
         try:
             subprocess.run(cmd, stdin=subprocess.DEVNULL, env=env, timeout=120, check=True)
+            self.stop_settled = True
         except (OSError, subprocess.SubprocessError) as exc:
             print('PROXY_AGENT_WARN reason=stop_settlement_' + type(exc).__name__, file=sys.stderr)
             return 2  # no receipt; ownership is uncertain and must not be replayed
@@ -370,6 +372,28 @@ class Lane:
             print('PROXY_AGENT_WARN reason=stop_delivery_' + type(exc).__name__, file=sys.stderr)
         atomic(Path(j['dir']) / 'receipt.json', {'rc': rc, 'marker': terminal_marker(self.out), 'reason': self.stop_reason})
         return rc
+
+
+def close_dead_window_on_exit(env):
+    """Ask tmux to close only this pane's unlinked, otherwise empty window after exit."""
+    pane = env.get('TMUX_PANE', '')
+    if not env.get('TMUX') or not re.fullmatch(r'%\d+', pane):
+        return
+    try:
+        result = subprocess.run(['tmux', 'display-message', '-p', '-t', pane, '#{window_id}'],
+                                capture_output=True, text=True, env=env, timeout=3, check=True)
+        window = result.stdout.strip()
+        if not re.fullmatch(r'@\d+', window):
+            return
+        # tmux evaluates this on its command queue after the pane has died. A
+        # split, linked window, or index-zero window is deliberately left alone.
+        condition = '#{&&:#{pane_dead},#{&&:#{==:#{window_panes},1},#{&&:#{==:#{window_linked},0},#{!=:#{window_index},0}}}}'
+        command = f'if-shell -F -t {pane} {shlex.quote(condition)} {shlex.quote("kill-window -t " + window)}'
+        subprocess.run(['tmux', 'set-hook', '-a', '-w', '-t', pane, 'pane-died', command],
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       env=env, timeout=3, check=True)
+    except (OSError, subprocess.SubprocessError):
+        pass  # Hourly dead-window cleanup remains the backstop.
 
 
 def main(jobfile):
@@ -390,7 +414,10 @@ def main(jobfile):
             lane.abort('worker_failed', signal.SIGTERM)
         finally:
             lane.stopping.set()
-        return lane.finish(rc)
+        result = lane.finish(rc)
+        if lane.stop_settled:
+            close_dead_window_on_exit(lane.env)
+        return result
 
 
 if __name__ == '__main__':
