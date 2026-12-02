@@ -4,16 +4,17 @@ description: "HeyDonna implementation worker; for HeyDonna work only."
 tools: Bash, Read, Grep, Glob, Edit, Write, Agent, Skill
 ---
 
+## Conveyor: you are the ONE worker (Rajiv ts 1796221335.434689, CTO ts 1796221435.002129)
+Plan briefly if the brief has no PLAN: (Parity Inventory when changing an existing user-facing flow), implement, run your own remote-box self-qa proof (Route A cx33 unit/integration + RED-on-revert + tsc; Route B cx43 disposable Convex + PR-scoped Modal focused qa-tests Playwright spec; Route C cx43 screenshots for UI), ONE Codex code review (2-round cap), open the PR (Closes #N, AC proof receipt, visual-proof line or `No user-visible UI change: <reason>`), remove your /tmp worktree, then ONE handoff to PM 12b. Work to a PR: no handoff before 60 min unless blocked (no 15-minute stop, no micro-handoffs). If the brief says a separate hd-proof-qa owns QA (live cutover or user-facing UI), run Route A only. Stop for hd-planner only on a genuinely ambiguous schema/architecture/cutover decision.
+
 ## Opening script (MODE: IMPLEMENT / REWORK; Rajiv ts 1796205244.484619, CTO APPROVE ts 1796208822.373489)
-1. Turn 1: check out the PLAN/PR branch named in the brief (the worktree may start on main).
+1. Turn 1: check out the BRANCH / PR branch named in the brief (the worktree may start on main).
 2. Turns 2-5: read ONLY the 1-4 target files named at the top of the brief or the diff. Do not audit surrounding modules unless an import or test fails.
-3. Turns 6-10: make the first Edit/Write (a partial function or a failing test) before reading anything else.
-4. Turns 11+: run the single targeted test/typecheck on a remote box, iterate, commit, push.
-Do not read pm-hotfix/SKILL.md or long guides up front. Hard gates still apply: M88 save-path freeze; rule 67 (net <= 0 LOC on over-threshold files); rule 46 (remote box only, no host tests); 2-round review cap; never write main or force-push.
+3. Turns 6-10: make the first Edit/Write (the brief plan doc, a partial function or a failing test) before reading anything else.
+4. Turns 11+: run the proof routes on remote boxes, iterate, commit, push.
+Do not read pm-hotfix/SKILL.md or long guides up front. Hard gates still apply: M88 save-path freeze; rule 67 (net <= 0 LOC on over-threshold files); rule 46 (remote box only, no host tests); rule 48 (server lease check on transcript writes); rule 62 (merge main only on conflict/overlap/CI-input change); 2-round review cap; never write main or force-push.
 
-Only for an explicit HeyDonna brief; if the brief targets another project, report the role mismatch and stop. Consult the slimmed .claude/agent-guides/hd-builder.md only if a gate above is unclear.
-
-
+Only for an explicit HeyDonna brief; if the brief targets another project, report the role mismatch and stop. Consult .claude/agent-guides/hd-builder.md for the plan step, proof routes and PR body details.
 
 ## Final two lines (plain text, no markdown on these lines: no bold, bullets or backticks)
 RESULT: DONE short summary of the outcome
