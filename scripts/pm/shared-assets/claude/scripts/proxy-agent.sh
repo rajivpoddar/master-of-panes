@@ -2164,6 +2164,12 @@ proxy_agent_pick_tier() {
     else
       last="$id"
     fi
+    # Check Grok pace before a primary spends on a usability probe. Nested aliases are not new launches.
+    if [[ "$nested" != nested && "$id" == grok-4.7 ]] && ! proxy_agent_grok_pace; then
+      skipped="${skipped:+$skipped,}$id:grok_pace"
+      PA_CAPACITY_SEEN=1
+      continue
+    fi
     # Burn policy is checked before the usability probe.
     if proxy_agent_burn_refused "$id"; then
       skipped="${skipped:+$skipped,}$id:burn_refused"
@@ -2207,7 +2213,7 @@ proxy_agent_pick_tier() {
   # Cap enforcement on the fallback path (MoP proxy cap repair 2026-11-19): the best-effort fallback of a non-enforced role is never a way
   # past a pool cap. `last` is recorded before the pool check above, so it can be a pool-capped id (or empty when every id was refused);
   # exporting it would launch (or, for the nested aliases, hand the child) a model the picker had just skipped as pool_cap. Same fail-closed
-  # 75 as the enforced branch. Exempt roles and a valid P0 override still pass proxy_agent_pool_blocked; an unreadable Claude/Grok/Codex count stays fail-open.
+  # 75 as the enforced branch. Grok and Claude caps apply to every role and fail closed on an unreadable count.
   # The fallback also excludes a cooldown recorded DURING the walk (a probe 429/402 writes it after `last` was set).
   if [[ -z "$last" ]]; then _fb_why=no_candidate
   elif proxy_agent_in_cooldown "$last"; then _fb_why=cooldown
@@ -2229,7 +2235,7 @@ proxy_agent_burn_enforced() {
 # Returns 0 when the burn gate refuses the model id, 1 when it allows it or does not apply.
 proxy_agent_burn_refused() {
   proxy_agent_burn_enforced || return 1
-  # Grok has no %/h budget. GROK_PROXY_CAP and a 402 cooldown decide; a weekly "unknown" must not queue it.
+  # Grok has a separate receipt-based meter, not the shadow dial.
   case "$1" in
     grok-4.7|grok) return 1;;
     # Claude team accounts are governed by CLAUDE_PROXY_CAP + the account switch only, not by a %/h pace gate (Rajiv C0ALZJHGE49 thread 1795369444.132999,
@@ -2277,6 +2283,10 @@ proxy_agent_pool_live() {
   if [[ -n "${PROXY_AGENT_STUB_POOL_LIVE:-}" ]]; then
     printf '%s\n' "$PROXY_AGENT_STUB_POOL_LIVE"
     return 0
+  fi
+  if [[ "$1" == grok ]]; then
+    python3 -IB "$HOME/.local/share/master-of-panes/current/scripts/pm/proxy-launcher-v2/grok_meter.py" live
+    return $?
   fi
   proxy_agent_process_policy count "$1"
 }
@@ -2561,7 +2571,7 @@ proxy_agent_run_segment() {
 # (CTO REVISE ts 1795010788.320629). An unreadable OpenCode count is not a free pass: the id is skipped and tier
 # selection tries the next route. The Claude pool also fails CLOSED on an unreadable count (PM 23 Nov: "pool_cap UNAVAILABLE pool=claude" let launches
 # past a cap of 2): a Claude id is skipped by the picker, a Claude primary is refused rc 75 and the state machine queues the CAPACITY_WAIT relaunch row.
-# Grok and Codex stay fail-open on an unreadable count, and every role exemption stays.
+# Grok fails closed on an unreadable count; Codex remains fail-open.
 proxy_agent_pool_blocked() {
   local id pool cap live
   PA_LAST_POOL=""; PA_LAST_CAP=""
@@ -2573,7 +2583,11 @@ proxy_agent_pool_blocked() {
     # Direct DeepSeek (api.deepseek.com) has no pool here: its only admission is deepseek-direct-gate.py. Any stray caller is told "blocked", never "free".
     deepseek-direct/*) return 0;;
     gpt-*) pool=codex; cap="${CODEX_PROXY_CAP:-8}";;
-    grok-4.7|grok) pool=grok; cap="${GROK_PROXY_CAP:-8}";;
+    grok-4.7|grok)
+      pool=grok; cap="${GROK_PROXY_CAP:-}"
+      if [[ -z "$cap" ]]; then
+        cap="$(python3 -IB "$HOME/.local/share/master-of-panes/current/scripts/pm/proxy-launcher-v2/grok_meter.py" cap)" || return 0
+      fi;;
     # hy4-flash-free has its own cap, outside the OpenCode Go cap (Rajiv C0ALZJHGE49 thread 1795416243.378619, ts 1795418976.792619: "yes, exempt it. add a spearate cap for hy4"; free tier keeps running while the Go limit refuses glm/deepseek).
     hy4-flash-free) pool=hy4; cap="${HY4_PROXY_CAP:-3}";;
     deepseek-v4.1-flash|glm-5.3|muse-spark-1.3-contributor) pool=opencode; cap="${OPENCODE_PROXY_CAP:-2}";;
@@ -2585,7 +2599,7 @@ proxy_agent_pool_blocked() {
     # same proxy-caps.env (proxy_agent_load_caps_env), so its refusal names spark_pool_cap and uses the file's cap, not a hard-coded default.
     *) return 1;;
   esac
-  case "$cap" in ''|*[!0-9]*) return 1;; esac
+  case "$cap" in ''|*[!0-9]*) [[ "$pool" == grok ]] && return 0; return 1;; esac
   # Cap 0 switches the pool off for every role, without a count or a model probe.
   if [[ "$cap" =~ ^0+$ ]]; then
     live=off
@@ -2593,7 +2607,7 @@ proxy_agent_pool_blocked() {
     [[ "${2:-}" != off-only ]] || return 1
     # The Sarvam pool, like OpenCode, has no role exemption: paid credits with no meter, so the cap applies to cap-exempt roles and a P0 override too.
     # Team Claude session pacing applies to every launch; total-cap and other role exemptions are unchanged.
-    if [[ "$pool" != claude && "$pool" != opencode && "$pool" != hy4 && "$pool" != sarvam && "$pool" != ultra && "$pool" != spark ]] && proxy_agent_cap_exempt "$TYPE"; then return 1; fi
+    if [[ "$pool" != claude && "$pool" != grok && "$pool" != opencode && "$pool" != hy4 && "$pool" != sarvam && "$pool" != ultra && "$pool" != spark ]] && proxy_agent_cap_exempt "$TYPE"; then return 1; fi
     live="$(proxy_agent_pool_live "$pool")" || live=unknown
     [[ "$live" =~ ^[0-9]+$ ]] || live=unknown
   fi
@@ -2606,7 +2620,7 @@ proxy_agent_pool_blocked() {
   [[ "$live" != off ]] || return 0
   if [[ "$live" == unknown ]]; then
     printf 'proxy-agent: pool_cap UNAVAILABLE pool=%s\n' "$pool" >&2
-    if [[ "$pool" == claude || "$pool" == ultra ]]; then printf 'proxy-agent: pool_cap fail-closed pool=%s (live count unreadable)\n' "$pool" >&2; return 0; fi
+    if [[ "$pool" == claude || "$pool" == ultra || "$pool" == grok ]]; then printf 'proxy-agent: pool_cap fail-closed pool=%s (live count unreadable)\n' "$pool" >&2; return 0; fi
     if [[ "$pool" == opencode || "$pool" == hy4 || "$pool" == sarvam || "$pool" == spark ]]; then return 0; fi
     return 1
   fi
@@ -2624,6 +2638,18 @@ proxy_agent_is_p0_launch() {
   local first=""
   if [[ -r "${ROLE_BRIEF:-}" ]]; then IFS= read -r first < "$ROLE_BRIEF" || true; fi
   [[ "$first" =~ ^[[:space:]]*(PRIORITY|priority)[[:space:]]*:[[:space:]]*P0($|[[:space:]]) ]]
+}
+# Only the daily/weekly pace gate is overrideable. Keep the existing cap and cooldown checks.
+proxy_agent_grok_pace() {
+  local helper="$HOME/.local/share/master-of-panes/current/scripts/pm/proxy-launcher-v2/grok_meter.py"
+  local -a opts=()
+  proxy_agent_is_p0_launch && opts+=(--p0)
+  if [[ -r "$helper" ]]; then
+    python3 -I "$helper" check --lane "${RESUME_NAME:-${PROXY_AGENT_NAME:-}}" --brief "${ROLE_BRIEF:-}" ${opts[@]+"${opts[@]}"} >&2
+  else
+    printf 'proxy-agent: NO_CAPACITY grok_pace unavailable\n' >&2
+    return 75
+  fi
 }
 # P0 at cap (Rajiv C0ALZJHGE49 thread 1795437841.011459, ts 1795439359.022079). Returns 0 ONLY when a slot is free for this launch in $1's pool: proxy-preempt.py
 # --pool-full stopped the lowest-priority live lane there (ties: newest start; never a P0, a lane mid-push or box lease, or a lane in its last ~5 minutes),
@@ -2714,6 +2740,10 @@ proxy_agent_primary_pool_guard() {
     PA_RECORD_POOL=1 proxy_agent_pool_blocked "$model" || true
     PA_POOL_TRIED="${PA_POOL_TRIED:+$PA_POOL_TRIED }cooldown=$id"
     printf 'proxy-agent: REFUSED primary %s (cooldown until=%s)\n' "$model" "${PA_COOLDOWN_UNTIL:-0}" >&2
+    return 77
+  fi
+  if [[ "$id" == grok-4.7 ]] && ! proxy_agent_grok_pace; then
+    PA_POOL_TRIED="${PA_POOL_TRIED:+$PA_POOL_TRIED }grok=pace"
     return 77
   fi
   if PA_RECORD_POOL=1 PA_P0_ARMED=1 proxy_agent_pool_blocked "$model"; then

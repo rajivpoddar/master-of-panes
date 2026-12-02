@@ -38,6 +38,10 @@ def test_default_shim_resume_ownership_and_queue_parity(tmp_path, monkeypatch):
     legacy = installed / 'proxy-agent.sh.v1'
     legacy.write_text('#!/bin/sh\nprintf "v1:%s\\n" "$*"\n')
     legacy.chmod(0o700)
+    release_legacy = scripts.parent / 'shared-assets/claude/scripts/proxy-agent.sh'
+    release_legacy.parent.mkdir(parents=True)
+    release_legacy.write_text('#!/bin/sh\nprintf "v1-current:%s\\n" "$*"\n')
+    release_legacy.chmod(0o700)
     (scripts / 'proxy_launcher.py').write_text('import sys\nprint("v2:" + " ".join(sys.argv[1:]))\n')
     runs = tmp_path / 'runs'
     env = {**os.environ, 'HOME': str(tmp_path), 'PROXY_AGENT_RUN_STATE_DIR': str(runs)}
@@ -51,9 +55,9 @@ def test_default_shim_resume_ownership_and_queue_parity(tmp_path, monkeypatch):
     assert invoke('builder', 'brief').stdout.strip() == 'v2:builder brief'
     manifest('legacy-auto', model='auto')
     manifest('legacy-worktree', cwd='/tmp/legacy-worktree', model='old-model')
-    assert invoke('--resume', 'legacy-auto').stdout.strip() == 'v1:--resume legacy-auto'
+    assert invoke('--resume', 'legacy-auto').stdout.strip() == 'v1-current:--resume legacy-auto'
     assert invoke('builder', 'brief', '--resume', 'legacy-worktree', '--model', 'old-model').stdout.strip() == (
-        'v1:builder brief --resume legacy-worktree --model old-model')
+        'v1-current:builder brief --resume legacy-worktree --model old-model')
     manifest('modern', launcher_v2='/tmp/proxy-agent-v2.sh', model_arg='exact-model')
     assert invoke('--resume', 'modern').stdout.strip() == 'v2:--resume modern --model exact-model'
     result = invoke('--resume', 'missing')
@@ -702,15 +706,18 @@ def replay(tmp_path):
         for d in (home, stubs, scripts):
             d.mkdir()
         for name, text in {'memory_pressure': 'printf "System-wide memory free percentage: 70%%\\n"',
-                           'sysctl': 'printf "used = 0M\\n"', 'ps': 'exit 0',
+                           'sysctl': 'printf "used = 0M\\n"', 'ps': 'printf "1 /sbin/launchd\\n"',
                            'git': 'exit 91', 'tmux': 'exit 91', 'claude': 'exit 91', 'gh': '''printf '%s\\n' '{"closingIssuesReferences":[]}' '''}.items():
             p = stubs / name
             p.write_text('#!/bin/bash\n' + text + '\n')
             p.chmod(0o700)
         for name in ('proxy-agent.sh', 'proxy-agent-v2.sh', 'proxy_dispatch.py', 'proxy_launcher.py', 'proxy_pools.py', 'proxy_burn.py',
-                     'proxy-run-state.py', 'proxy-burn-shadow.py', 'proxy_bans.py'):
+                     'proxy-run-state.py', 'proxy-burn-shadow.py', 'proxy_bans.py', 'grok_meter.py'):
             source = SCRIPT_DIR / name if (SCRIPT_DIR / name).is_file() else LEGACY / name
             shutil.copy2(source, scripts / name)
+        helper_dir = home / '.local/share/master-of-panes/current/scripts/pm/proxy-launcher-v2'
+        helper_dir.parent.mkdir(parents=True)
+        helper_dir.symlink_to(scripts, target_is_directory=True)
         (scripts / 'proxy-review-cap.py').write_text('import sys\nassert sys.argv[1] in {"preview", "check"}\n')
         # Be explicit about controlled conditions; these are not recovered historic meters.
         observed = time.time()
@@ -726,7 +733,7 @@ def replay(tmp_path):
                    PROXY_AGENT_STATE_DIR=str(tmp_path / 'quota'), PROXY_AGENT_DISK_MIN_FREE_KIB='0', PROXY_AGENT_PREEMPT='0',
                    PROXY_BURN_GATE='shadow', PROXY_AGENT_STUB_POOL_LIVE='0', CLIPROXY_API_KEY='fixture-only',
                    PROXY_AGENT_GROK_BASE=base, CLIPROXY_BASE_URL=base, INKLING_HEALTH_URL=base + '/v1/models',
-                   SPARK_MODELS_URL=base + '/v1/models', PROXY_BURN_V2_CACHE=str(cache))
+                   SPARK_MODELS_URL=base + '/v1/models', PROXY_BURN_V2_CACHE=str(cache), GROK_LOG_DIR=str(tmp_path / 'grok-logs'))
 
         def run(version, argv, extra):
             state['version'] = version

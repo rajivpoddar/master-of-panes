@@ -114,16 +114,22 @@ def v2_argv(entry, env):
     owner, argv = dispatch().route(argv, routed)
     routed['PROXY_LAUNCHER_V2'] = '1' if owner == 'v2' else '0'
     # Queue ordering verified the priority through the existing ready-pool policy.
-    if entry.get('priority') == 'P0' and routed.get('PROXY_LAUNCHER_V2') == '1':
+    if entry.get('priority') == 'P0' and not re.fullmatch(r'rajiv:[0-9]+\.[0-9]+', routed.get('PROXY_AGENT_CAP_OVERRIDE', '')):
         ref = next((str(n) for n in (entry.get('issue'), entry.get('pr')) if str(n or '').isdigit()), '')
         if ref:
             routed['PROXY_AGENT_CAP_OVERRIDE'] = 'P0:' + ref
+    routed['PROXY_AGENT_NAME'] = entry['name']
     return routed, argv
 
 
-def v2_request(entry, env, argv):
+def launcher_v2():
     if 'v2' not in _MODS:
         _MODS['v2'] = load(SCRIPTS / 'proxy_launcher.py', 'proxy_launcher')
+    return _MODS['v2']
+
+
+def v2_request(entry, env, argv):
+    launcher_v2()
     from proxy_pools import Request, resolved_type
     option = dispatch().option
     brief_pathname = entry.get('brief') or (argv[1] if len(argv) > 1 and not argv[0].startswith('--') else '')
@@ -479,8 +485,11 @@ class Capacity:
         except (OSError, ValueError) as exc:
             return False, 'launcher_route_refused:' + str(exc)
         if req is not None:
-            v2 = _MODS['v2']
-            decision = v2.evaluate(req, env=env, name=self.exclude, ps_text=self.ps_text, offer=False)
+            v2 = launcher_v2()
+            try:
+                decision = v2.evaluate(req, env=env, name=self.exclude, ps_text=self.ps_text, offer=False)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                return False, 'live_count_unavailable'
             if decision.model:
                 return True, 'burn_headroom:' + decision.model
             if not decision.refused and any(v2.pool_of(model) == 'claude' and not reason.startswith('cooldown_until=')
@@ -491,8 +500,30 @@ class Capacity:
             if decision.preempt:
                 return True, 'v2_launcher_preemption:' + decision.preempt[1]
             return False, 'v2_hold:' + ','.join(f'{model}:{reason}' for model, reason in decision.reasons)
-        pool = pre().pool_of(entry['model']) if entry['model'] else ''
-        if pool:
+        # Legacy resumes normally carry an exact pin; fall back to their manifest when omitted.
+        pin = dispatch().option(argv, '--model') or entry['model']
+        if not pin or pin == 'auto':
+            resume = dispatch().option(argv, '--resume')
+            if resume:
+                pin = (pre().manifest_of(resume) or {}).get('model', '')
+        pool = pre().pool_of(pin) if pin else ''
+        if pool == 'grok':
+            v2 = launcher_v2()
+            pending = []
+            try:
+                live = v2.live_pools(env, exclude=self.exclude, ps_text=self.ps_text, grok_pending=pending).get('grok', 0)
+                cap = v2.grok_meter.pool_cap(env)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                return False, 'grok_live_or_cap_unavailable'
+            if live < 0:
+                return False, 'grok_live_or_cap_unavailable'
+            if live >= cap:
+                return False, f'pool_full:grok:{live}/{cap}'
+            issue = str(entry.get('issue') or '')
+            reason = v2.grok_meter.refusal(env, entry['name'], issue, p0=entry.get('priority') == 'P0', pending=pending)
+            if reason:
+                return False, reason
+        elif pool:
             cap = pre().pool_cap(pool, self.env)
             if cap is not None and self.pool_live.get(pool, 0) >= cap:
                 return False, f"pool_full:{pool}:{self.pool_live.get(pool, 0)}/{cap}"

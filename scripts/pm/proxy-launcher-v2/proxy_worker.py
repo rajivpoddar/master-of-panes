@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Static tmux worker. The job envelope carries data, not executable shell or credentials."""
+from contextlib import ExitStack
 import datetime as dt
 import json
 import os
@@ -21,6 +22,7 @@ from proxy_burn import Burn
 from proxy_launcher import HOME, PM_REPO, PY, atomic, helper, lock, number
 from proxy_pools import INK, ORN, QWEN, pool_of, sizing
 from proxy_settings import settings
+import grok_meter
 import harness_guard
 
 NO_CONTINUE = ('pm-lock-release', 'prod-', 'manual-lease-release', 'customer-artifact-investigator',
@@ -334,9 +336,19 @@ class Lane:
                 self.drain_groups()
                 return
 
-    def log_line(self, log, text):
-        log.write(f'[{dt.datetime.now(dt.timezone.utc).isoformat()}] {text}\n')
-        log.flush()
+    def log_line(self, log, text, mirror=None):
+        line = f'[{dt.datetime.now(dt.timezone.utc).isoformat()}] {text}\n'
+        for stream in (log,) if mirror is None else (log, mirror):
+            stream.write(line)
+            stream.flush()
+
+    def log_usage(self, log, result, segment, mirror):
+        usage = result.get('usage')
+        fields = (*grok_meter.KEYS, 'cache_creation_input_tokens')
+        observed = (isinstance(usage, dict) and any(key in usage for key in grok_meter.KEYS) and
+                    all(type(usage.get(key, 0)) is int and usage.get(key, 0) >= 0 for key in fields))
+        detail = ' '.join(f'{key}={usage.get(key, 0)}' for key in fields) if observed else 'unavailable'
+        self.log_line(log, f'PROXY_AGENT_USAGE model={self.job["model"]} segment={segment} {detail}', mirror)
 
     def _watch_harness(self, events, done):
         def stop():
@@ -449,13 +461,20 @@ class Lane:
         self.env = by_env(j)
         if self.env.get('PROXY_AGENT_DISK_WATCH', '1') != '0':
             threading.Thread(target=self.disk_watch, daemon=True).start()
-        with self.log.open('a', encoding='utf-8') as log:
+        with ExitStack() as stack:
+            log = stack.enter_context(self.log.open('a', encoding='utf-8'))
+            pool, mirror = pool_of(j['model']), None
+            if pool == 'grok':
+                meter_log = grok_meter.receipt_path(self.log, self.env, j['token'][:10])
+                if meter_log != self.log:
+                    meter_log.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    mirror = stack.enter_context(meter_log.open('a', encoding='utf-8'))
             original = Path(j['original_brief'])
             refs = [re.search(r'^\s*' + k + r'\s*:\s*#?(\d+)\b', original.read_text(), re.I | re.M) for k in ('ISSUE', 'PR')]
+            route = 'queue' if self.env.get('PROXY_LAUNCHER_QUEUE_REPLAY') == '1' else 'direct'
             self.log_line(log, f'LAUNCH name={j["name"]} ISSUE:{refs[0][1] if refs[0] else "UNKNOWN"} '
                           f'PR:{refs[1][1] if refs[1] else "UNKNOWN"} model_id={j["model"]} model_alias={j["model"]} '
-                          f'MODE:{"pm" if j["pm_role"] else "dev"}')
-            pool = pool_of(j['model'])
+                          f'MODE:{"pm" if j["pm_role"] else "dev"} route={route}', mirror)
             argv = worker_cmd(j, self.env, original.read_text(), log)
             prompt = make_prompt(j, self.env, original, log)
             started, sid = time.monotonic(), ''
@@ -488,19 +507,17 @@ class Lane:
                     # Fresh estimated credit must include this segment's flushed
                     # usage before spending again (including a continuation).
                     Burn(self.env).record_sarvam_usage()
+                if pool == 'grok':
+                    result = terminal_event(events)
+                    self.log_usage(log, result, idx + 1, mirror)
                 if status:
                     self.rotate_or_cool(status, seconds, prior, log)
                     return rc or 1
                 if rc == 75 or self.stopping.is_set():
                     return 143 if self.stopping.is_set() else 75
-                result = terminal_event(events)
-                usage = result.get('usage')
-                fields = ('input_tokens', 'output_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens')
-                if isinstance(usage, dict) and all(type(usage.get(key, 0)) is int and usage.get(key, 0) >= 0 for key in fields):
-                    self.log_line(log, f'PROXY_AGENT_USAGE model={j["model"]} segment={idx + 1} ' +
-                                  ' '.join(f'{key}={usage.get(key, 0)}' for key in fields))
-                else:
-                    self.log_line(log, f'PROXY_AGENT_USAGE model={j["model"]} segment={idx + 1} unavailable')
+                if pool != 'grok':
+                    result = terminal_event(events)
+                    self.log_usage(log, result, idx + 1, None)
                 if ((rc and result.get('subtype') != 'error_max_turns') or j['type'].startswith(NO_CONTINUE) or
                         self.env.get('PROXY_AGENT_NO_CONTINUE') == '1' or time.monotonic() - started >= wall):
                     return rc

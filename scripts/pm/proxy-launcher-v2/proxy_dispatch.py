@@ -58,7 +58,8 @@ def main():
         return 2
     scripts = Path(__file__).resolve().parent
     if owner == 'v1':
-        legacy = Path.home() / '.claude/scripts/proxy-agent.sh.v1'
+        # Run the release-owned V1 implementation for legacy resumes. Leave the byte-exact .v1 rollback backup alone.
+        legacy = scripts.parent / 'shared-assets/claude/scripts/proxy-agent.sh'
         os.execv(str(legacy), [str(legacy), *argv])
     os.execv(sys.executable, [sys.executable, '-IB', str(scripts / 'proxy_launcher.py'), *argv])
 

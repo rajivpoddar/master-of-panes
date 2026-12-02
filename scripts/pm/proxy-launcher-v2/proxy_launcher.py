@@ -24,6 +24,7 @@ SCRIPTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS))  # -I excludes the script directory; add this trusted directory only.
 from proxy_burn import Burn, sarvam_transcripts
 from proxy_bans import restrictions
+import grok_meter
 from proxy_pools import INK, QWEN, REVIEW_TYPES, Request, decide, identity, model_arg, nested_models, pool_of, resolved_type, sizing
 
 HOME = Path.home()
@@ -275,10 +276,12 @@ def pid_live(pid):
         return False
 
 
-def live_pools(env, *, exclude='', ps_text=None):
+def live_pools(env, *, exclude='', ps_text=None, grok_pending=None):
     """Use the same ownership view for drain previews, launch and continuation."""
     if ps_text is None:
-        ps_text = capture(['ps', '-axo', 'pid=,command='], check=True).stdout
+        ps_text = capture(['ps', '-axww', '-o', 'pid=,command='], check=True).stdout
+        if not ps_text.strip():
+            raise OSError('empty process snapshot')
     lanes = {}
     pm = 0
     for line in ps_text.splitlines():
@@ -290,28 +293,54 @@ def live_pools(env, *, exclude='', ps_text=None):
             if pool:
                 lanes[fields['name']] = pool
     root = run_root(env) / '.v2-admission'
-    for path in root.glob('*.json'):
-        if path.stem == exclude or path.stem in lanes:
+    unreadable = False
+    try:
+        reservations = list(root.iterdir())
+    except FileNotFoundError:
+        reservations = []
+    except OSError:
+        reservations, unreadable = [], True
+    for path in reservations:
+        name = path.stem
+        if path.suffix != '.json' or name == exclude:
             continue
-        value = read_json(path)
-        if value.get('offer_until', 0) > time.time():
-            pm += 1  # a bounded PM offer also consumes the burst estimate
-        if value.get('pool') and (value.get('worker_unconfirmed') or any(
-                pid_live(value.get(key)) for key in ('launcher_pid', 'worker_pid'))):
-            active = root.parent / path.stem / 'active/token'
-            try:
+        try:
+            value = json.loads(path.read_text())
+            if not isinstance(value, dict):
+                raise ValueError('invalid admission reservation')
+            if name not in lanes and value.get('offer_until', 0) > time.time():
+                pm += 1  # a bounded PM offer also consumes the burst estimate
+            if value.get('pool') and (value.get('worker_unconfirmed') or any(
+                    pid_live(value.get(key)) for key in ('launcher_pid', 'worker_pid'))):
+                active = root.parent / name / 'active/token'
                 if active.read_text().strip() == value.get('token'):
-                    lanes[path.stem] = value['pool']
-            except OSError:
-                continue
-    return Counter([*lanes.values(), *(['pm'] * pm)])
+                    lanes.setdefault(name, value['pool'])
+                    if grok_pending is not None and value['pool'] == 'grok' and value.get('grok_receipt'):
+                        start, issue, log = value['grok_receipt']
+                        grok_pending.append((start, name, issue, log))
+        except FileNotFoundError:
+            continue  # a completed or abandoned reservation can disappear during a preview
+        except (OSError, ValueError, TypeError):
+            unreadable = True
+    counts = Counter([*lanes.values(), *(['pm'] * pm)])
+    if unreadable:
+        counts['grok'] = -1  # an unknown reservation may own a Grok slot; other pools keep their prior behavior
+    return counts
 
 
 def evaluate(req, *, env, name='', ps_text=None, offer=True, health=None, rotate=False, continuation=False):
     meter = Burn(env)
-    return decide(req, meter, live_pools(env, exclude=name, ps_text=ps_text), health or spark_health(env),
-                  spark_limit(env), (HOME / '.claude/state/proxy-no-codex').is_file(), offer=offer,
-                  spark_throughput=spark_throughput(env, continuation=continuation), rotate_team=meter.rotate_team if rotate else None)
+    pending = []
+    live = live_pools(env, exclude=name, ps_text=ps_text, grok_pending=pending)
+
+    def pace():
+        return grok_meter.refusal(env, env.get('PROXY_AGENT_NAME') or name, grok_meter.issue_of(req.brief),
+                                  p0=req.p0, pending=pending)
+
+    return decide(req, meter, live, health or spark_health(env), spark_limit(env),
+                  (HOME / '.claude/state/proxy-no-codex').is_file(), offer=offer,
+                  spark_throughput=spark_throughput(env, continuation=continuation), rotate_team=meter.rotate_team if rotate else None,
+                  grok_pace=None if continuation else pace)
 
 
 def team_rotation_preview(env, *, name='', ps_text=None):
@@ -683,6 +712,11 @@ def agent_doc(role, cwd):
     return path
 
 
+def output_path(args, env):
+    outdir = Path(env.get('PROXY_AGENT_OUT_DIR') or env.get('LUNA_OUT_DIR') or '/tmp/proxy-agent')
+    return (args.out or outdir / f'{args.name}-{args.token[:10]}.md').absolute()
+
+
 def choose(args, req, env, reservation, *, allow_preempt=True):
     health = spark_health(env)
 
@@ -691,7 +725,12 @@ def choose(args, req, env, reservation, *, allow_preempt=True):
             d = evaluate(req, env=env, name=args.name, offer=allow_offer, health=health, rotate=not args.dry_run)
             if not args.dry_run:
                 if d.model:
-                    atomic(reservation, {'token': args.token, 'pool': pool_of(d.model), 'launcher_pid': os.getpid()})
+                    pool = pool_of(d.model)
+                    record = {'token': args.token, 'pool': pool, 'launcher_pid': os.getpid()}
+                    if pool == 'grok':
+                        log = grok_meter.receipt_path(output_path(args, env).with_suffix('.log'), env, args.token[:10])
+                        record['grok_receipt'] = [time.time(), grok_meter.issue_of(req.brief), str(log.resolve())]
+                    atomic(reservation, record)
                 elif d.offer:
                     atomic(reservation, {'token': args.token, 'offer_until': time.time() + 300})
             return d
@@ -714,6 +753,7 @@ def stage_job(args, req, model, cwd, out, receipt, launch_env=None):
                'PROXY_AGENT_RUNNING_WAIT_S', 'INKLING_BASE_URL',
                'INKLING_HEALTH_URL', 'SPARK_MODELS_URL', 'SPARK_PROXY_CAP', 'PROXY_PI_BIN', 'PROXY_PI_SERVED_MODEL',
                'PROXY_SPARK_THROUGHPUT_CACHE', 'PROXY_SPARK_MIN_TPS', 'PROXY_BURN_V2_CACHE', 'PROXY_BURN_V2_COOLDOWNS',
+               'GROK_PROXY_CAP', 'GROK_LOG_DIR', 'PROXY_LAUNCHER_QUEUE_REPLAY',
                'PROXY_LANE_STARTED_AT', 'PROXY_PREDECESSOR', 'PROXY_PREDECESSOR_OUT', 'PROXY_INHERITED_HEAD', 'PROXY_ESCALATIONS',
                'PROXY_AGENT_SHADOW'}}
     job_dir = Path(tempfile.mkdtemp(prefix='proxy-agent-job.'))
@@ -897,7 +937,9 @@ def start(args, req, argv, handoff):
         print(f'IN_PROCESS_AVAILABLE type={req.role} {d.offer}')
         return 73
     if not d.model:
-        note('NO_CAPACITY ' + ' '.join(f'{m}:{r}' for m, r in d.reasons))
+        reasons = ' '.join(f'{m}:{r}' for m, r in d.reasons)
+        prefix = 'grok_pace ' if any(r.startswith('grok_pace ') for _, r in d.reasons) else ''
+        note('NO_CAPACITY ' + prefix + reasons)
         if d.preempt:
             note(f'PREEMPT_ELIGIBLE priority={req.priority} pools={",".join(d.preempt_pools)} (queued: no live lane strictly lower, or its custody is held)')
         if args.dry_run:
@@ -907,8 +949,7 @@ def start(args, req, argv, handoff):
                        '--pools', ' '.join(dict.fromkeys(pool_of(m) for m, _ in d.reasons)), *original], check=False)
         return 74 if queued.returncode == 0 else 75
     model = d.model
-    outdir = Path(env.get('PROXY_AGENT_OUT_DIR') or env.get('LUNA_OUT_DIR') or '/tmp/proxy-agent')
-    out = (args.out or outdir / f'{args.name}-{args.token[:10]}.md').absolute()
+    out = output_path(args, env)
     tier = ('LOW', 'MID', 'TOP')[req.tier] if req.model == 'auto' else 'RAW'
     note(f'tier={tier} model={model} reason=first_usable launch_model={model_arg(model)}')
     if pool_of(model) == 'sarvam' and out.resolve().parent != sarvam_transcripts(env):

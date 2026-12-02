@@ -217,7 +217,8 @@ class Decision:
     preempt_pools: tuple[str, ...] = ()  # every full pool the launch could use, in walk order
 
 
-def decide(req, burn, live, spark_health, spark_limit, no_codex=False, *, offer=True, spark_throughput, rotate_team=None):
+def decide(req, burn, live, spark_health, spark_limit, no_codex=False, *, offer=True, spark_throughput, rotate_team=None,
+           grok_pace=None):
     pinned = req.model != 'auto'
     rejections, preempt = [], []
     for model in candidates(req):
@@ -243,6 +244,10 @@ def decide(req, burn, live, spark_health, spark_limit, no_codex=False, *, offer=
         else:
             count = live.get(pool, 0)
             ok, detail = burn.check(pool, count)
+            if ok and pool == 'grok' and grok_pace is not None:
+                pace = grok_pace()
+                if pace:
+                    ok, detail = False, pace
             if not ok and pool == 'claude' and rotate_team is not None:
                 ok, rotated = rotate_team(count)
                 if not ok:

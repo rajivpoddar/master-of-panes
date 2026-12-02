@@ -3351,6 +3351,17 @@ def burn_status(now: datetime, snapshot: Path = USAGE_SNAPSHOTS, config: Path = 
         return f"*Burn:* {UNKNOWN_DENY} ({type(exc).__name__}) → {routes} ({BURN_SCOPE_NOTE})", fail_modes
 
 
+def hourly_burn(now: datetime) -> tuple[str, dict[str, str]]:
+    text, modes = burn_status(now)
+    helper = Path.home() / '.local/share/master-of-panes/current/scripts/pm/proxy-launcher-v2/grok_meter.py'
+    try:
+        grok = subprocess.run([sys.executable, '-IB', str(helper), 'line', '--at', now.isoformat()],
+                              capture_output=True, text=True, check=True, timeout=5).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        grok = ''
+    return text + '\n' + (grok or 'Grok: usage estimate unavailable'), modes
+
+
 # ---------------------------------------------------------------------------
 # Pace line (Rajiv DM D0AMF0XE6TS thread 1794876281.724039, ts 1794877877.202879, 2026-11-17):
 # "every hourly report first state if we are above or below this rate and ETA for these two accounts."
@@ -5161,7 +5172,7 @@ def main() -> int:
     unblockable = None
     tracked = None
     langsmith = None  # LangSmith ingest dropped from the hourly (Rajiv ts 1792806414.519859)
-    burn = burn_status(datetime.now(timezone.utc)) if args.mode == "1h" else None
+    burn = hourly_burn(datetime.now(timezone.utc)) if args.mode == "1h" else None
     pace = (pace_table(datetime.now(timezone.utc), persist=usage_sample_claim_ok(args.sample_usage_claim),
                        sampled=not any(f.startswith("usage:") for f in failures), ultra=True)
             if args.mode == "1h" else None)

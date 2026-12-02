@@ -77,6 +77,7 @@ proxy_agent_is_capped() { return 0; }
 proxy_agent_live_count() { echo 0; }
 proxy_agent_burn_enforced() { return 0; }
 proxy_agent_burn_refused() { return 1; }
+proxy_agent_grok_pace() { return 0; }  # this harness isolates pool routing from the usage meter
 proxy_agent_pool_blocked() { case " $STUB_BLOCKED " in *" $1 "*) return 0;; esac; return 1; }
 proxy_agent_sub_usable() {
   case " $STUB_COOLED " in *" $1 "*) return 1;; esac
@@ -615,6 +616,31 @@ def test_opencode_cap_zero_is_not_lifted_by_exemption(tmp_path):
     claude = _bash('TYPE=mop-main-repair\n' + base + 'proxy_agent_pool_blocked claude-haiku-5-5 && echo blocked || echo free\n',
                    tmp_path, {'PROXY_AGENT_STUB_POOL_LIVE': '9', 'CLAUDE_PROXY_CAP': '0'})
     assert claude.stdout.strip() == 'blocked', claude.stderr
+
+
+def test_grok_cap_applies_to_exempt_roles_and_unreadable_counts(tmp_path):
+    base = 'TYPE=mop-main-repair\nROLE_BRIEF=\nPROXY_AGENT_CAP_OVERRIDE=\n' + CAPS
+    probe = 'proxy_agent_pool_blocked grok-4.7 && echo blocked || echo free\n'
+    for count, expected in [('unknown', 'blocked'), ('2', 'blocked'), ('1', 'free')]:
+        body = base + f'proxy_agent_pool_live() {{ printf "%s\\n" {count}; }}\n' + probe
+        result = _bash(body, tmp_path, {'GROK_PROXY_CAP': '2'})
+        assert result.stdout.strip() == expected, result.stderr
+
+
+def test_grok_raw_primary_pace_refusal_and_override(tmp_path):
+    active = tmp_path / '.local/share/master-of-panes/current/scripts/pm/proxy-launcher-v2'
+    active.parent.mkdir(parents=True)
+    active.symlink_to(SCRIPT.parents[3] / 'proxy-launcher-v2', target_is_directory=True)
+    body = (PICK_STUBS + CAPS + PICKER + FREE_GUARD_OFF + GUARD
+            + 'resolve_model() { echo "$1 200000 32000"; }\n'
+            + 'MODEL=grok-4.7\nproxy_agent_primary_pool_guard && rc=0 || rc=$?\nprintf "rc=%s\\n" "$rc"\n')
+    env = {'GROK_PROXY_CAP': '1', 'PROXY_AGENT_STUB_POOL_LIVE': '0', 'GROK_DAY_SESSION_CAP': '0', 'GROK_LOG_DIR': str(tmp_path / 'logs')}
+    denied = _bash(body, tmp_path, env)
+    assert denied.stdout.strip() == 'rc=77' and 'NO_CAPACITY grok_pace daily' in denied.stderr
+    allowed = _bash(body, tmp_path, {**env, 'PROXY_AGENT_CAP_OVERRIDE': 'rajiv:1234.5678'})
+    assert allowed.stdout.strip() == 'rc=0', allowed.stderr
+    cap_denied = _bash(body, tmp_path, {**env, 'PROXY_AGENT_CAP_OVERRIDE': 'rajiv:1234.5678', 'PROXY_AGENT_STUB_POOL_LIVE': '1'})
+    assert cap_denied.stdout.strip() == 'rc=77' and 'grok pool_cap' in cap_denied.stderr
 
 
 def test_an_exemption_is_not_muse_permission(tmp_path):

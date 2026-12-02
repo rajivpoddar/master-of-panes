@@ -486,12 +486,17 @@ class Burn:
 
     def check(self, pool: str, live: int) -> tuple[bool, str]:
         if pool not in POOLS or isinstance(live, bool) or not isinstance(live, int) or live < 0:
-            return False, 'invalid_pool_or_live'
+            return False, 'grok_live_unavailable' if pool == 'grok' else 'invalid_pool_or_live'
         try:
+            if pool == 'grok':
+                from grok_meter import pool_cap
+                cap = pool_cap(self.env)
+                if live >= cap:
+                    return False, f'grok_pool_cap live={live} cap={cap}'
             now = self._now()
             d, age = self._cached(pool, now)
             if pool == 'grok':
-                # No usage meter: only a cooldown_only cache entry (never a TUI reading) admits.
+                # Preserve the provider cooldown and existing optional stricter ceiling; launch pace is checked separately from this cache.
                 ceiling = d.get('soft_live_ceiling')
                 if (d.get('mode') != 'cooldown_only' or not _fresh(d.get('observed_at'), now, age)
                         or not isinstance(ceiling, int) or isinstance(ceiling, bool) or ceiling < 1):

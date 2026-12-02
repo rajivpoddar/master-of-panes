@@ -56,7 +56,9 @@ def test_refresh_does_not_run_installed_grok_tui_and_cooldown_still_wins(tmp_pat
         'observed_at': NOW, 'mode': 'cooldown_only', 'soft_live_ceiling': 8}
     assert route(burn, GROK).model == GROK
     assert burn.check('grok', 7) == (True, 'grok_cooldown_only live=7 ceiling=8')
-    assert burn.check('grok', 8) == (False, 'grok_soft_ceiling live=8 ceiling=8')
+    assert burn.check('grok', 8) == (False, 'grok_pool_cap live=8 cap=8')
+    assert meter.Burn({**burn.env, 'GROK_PROXY_CAP': '9'}, now=NOW).check('grok', 8) == (
+        False, 'grok_soft_ceiling live=8 ceiling=8')
     burn.record_cooldown('*', 'grok', 30)
     assert route(burn, GROK).reasons == ((GROK, f'cooldown_until={NOW + 30}'),)
     assert burn.check('grok', 0) == (False, 'grok_cooldown')
