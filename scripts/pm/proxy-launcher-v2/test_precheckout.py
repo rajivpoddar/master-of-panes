@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""Focused behavioral tests for V2 branch pre-checkout."""
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import types
+import unittest
+from unittest.mock import patch
+
+import proxy_launcher as launcher
+
+
+def git(path, *args):
+    return subprocess.run(['git', '-C', str(path), *args], check=True, capture_output=True, text=True).stdout.strip()
+
+
+class Precheckout(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix='proxy-precheckout-test-')
+        root = Path(self.tmp.name).resolve()
+        self.origin = root / 'origin.git'
+        self.source = root / 'source'
+        subprocess.run(['git', 'init', '--bare', str(self.origin)], check=True, capture_output=True)
+        subprocess.run(['git', 'init', '-b', 'main', str(self.source)], check=True, capture_output=True)
+        git(self.source, 'config', 'user.email', 'test@example.invalid')
+        git(self.source, 'config', 'user.name', 'Test')
+        (self.source / 'file').write_text('main\n')
+        git(self.source, 'add', 'file')
+        git(self.source, 'commit', '-m', 'main')
+        git(self.source, 'remote', 'add', 'origin', str(self.origin))
+        git(self.source, 'push', 'origin', 'main')
+        git(self.source, 'checkout', '-b', 'feature/example')
+        (self.source / 'file').write_text('feature\n')
+        git(self.source, 'commit', '-am', 'feature')
+        git(self.source, 'push', 'origin', 'feature/example')
+        self.worktrees = root / 'worktrees'
+        self.worktrees.mkdir(mode=0o700)
+        self.patches = [patch.object(launcher, 'PM_REPO', self.source), patch.object(launcher, 'WORKTREES', self.worktrees),
+                        patch.object(launcher, 'MIRROR', self.worktrees / '.source.git')]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in reversed(self.patches):
+            p.stop()
+        self.tmp.cleanup()
+
+    def checkout(self, brief, name='lane-new'):
+        args = types.SimpleNamespace(resume=False, cwd=self.source, name=name)
+        req = types.SimpleNamespace(pm_role=False, brief=brief)
+        return launcher.cwd_for(args, req)
+
+    def fake_ps(self, live=False):
+        real = launcher.capture
+        def run(args, **kwargs):
+            if args[0] == 'ps':
+                rows = [f'{1000+i} harmless' for i in range(100)] + [f'{os.getpid()} current']
+                if live:
+                    rows.append('12345 proxy-agent --name lane-old --model inkling')
+                return subprocess.CompletedProcess(args, 0, '\n'.join(rows), '')
+            return real(args, **kwargs)
+        return run
+
+    def test_plan_branch(self):
+        path = self.checkout('PLAN: docs/plan.md on feature/example\n')
+        self.assertEqual(git(path, 'branch', '--show-current'), 'feature/example')
+        self.assertEqual((path / 'file').read_text(), 'feature\n')
+
+    def test_pr_branch(self):
+        real_git, real_capture = launcher.git, launcher.capture
+        calls = []
+        def fake_git(repo, *args):
+            if tuple(args) == ('remote', 'get-url', 'origin') and repo == self.source and not calls:
+                calls.append(True)
+                return 'https://github.com/test/repo.git'
+            return real_git(repo, *args)
+        def fake_capture(args, **kwargs):
+            if args[0] == 'gh':
+                return subprocess.CompletedProcess(args, 0, 'feature/example\n', '')
+            return real_capture(args, **kwargs)
+        with patch.object(launcher, 'capture', side_effect=fake_capture), patch.object(launcher, 'git', side_effect=fake_git):
+            path = self.checkout('PR: #42\n')
+        self.assertEqual(git(path, 'branch', '--show-current'), 'feature/example')
+
+    def test_missing_branch(self):
+        with self.assertRaises(launcher.Refusal) as e:
+            self.checkout('BRANCH: missing\n')
+        self.assertIn('BRANCH_MISSING', e.exception.reason)
+        self.assertFalse((self.worktrees / 'lane-new').exists())
+
+    def test_locked_live(self):
+        old = self.checkout('BRANCH: feature/example\n', 'lane-old')
+        with patch.object(launcher, 'capture', side_effect=self.fake_ps(live=True)):
+            with self.assertRaises(launcher.Refusal) as e:
+                self.checkout('BRANCH: feature/example\n')
+        self.assertEqual(e.exception.reason, 'BRANCH_LOCKED ' + str(old))
+        self.assertTrue(old.exists())
+
+    def test_locked_dead_clean(self):
+        old = self.checkout('BRANCH: feature/example\n', 'lane-old')
+        with patch.object(launcher, 'capture', side_effect=self.fake_ps()):
+            path = self.checkout('BRANCH: feature/example\n')
+        self.assertFalse(old.exists())
+        self.assertEqual(git(path, 'branch', '--show-current'), 'feature/example')
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)
