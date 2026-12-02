@@ -2520,7 +2520,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-codex-skill-executable",
-      "sha256": "080d785f764e655742aeb8e2df959b9e9c70256c6e86182bc2d55d0a08eb1800",
+      "sha256": "0c0a01515b57d1179bc9d20c6052ceb9c12332e83ce5620085efda8af27bbbd7",
       "source_path": "codex/skills/heydonna-open-pr-status/scripts/merge.py"
     },
     {
