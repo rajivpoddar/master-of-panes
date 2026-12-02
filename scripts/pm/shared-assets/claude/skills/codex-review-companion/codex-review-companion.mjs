@@ -313,10 +313,11 @@ function reviewBudgetCommandArgs(args, { publish = false } = {}) {
 }
 
 const PLAN_REVIEW_CAP = 3;
-// Code review: at most 2 COMPLETED rounds per PR, counted across every head
+// Code review: at most 3 COMPLETED rounds per PR, counted across every head
 // (APPROVE rounds count). Enforced at the real dispatch (runReviewBudget), not
-// at a launcher. CTO C0ALZJHGE49 thread 1796017482.003389, ts 1796017585.455999.
-const CODE_REVIEW_CAP = 2;
+// at a launcher. Rajiv C0ALZJHGE49 thread 1796064272.166239, ts 1796230698.953609
+// ("cap of 3 rounds per stage"; was 2 per CTO ts 1796017585.455999).
+const CODE_REVIEW_CAP = 3;
 const PLAN_HISTORY_DEFAULT_DIR = path.join(
   HOME,
   ".claude",

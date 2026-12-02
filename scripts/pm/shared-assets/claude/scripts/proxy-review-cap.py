@@ -43,6 +43,7 @@ import time
 import uuid
 
 STAGES = {"pm-admission-reviewer": "12b", "hd-proof-qa": "qa"}
+STAGE_CAPS = {"12b": 2, "qa": 3}
 OUT_ACTIVE_S = 15 * 60  # an out file written this recently may still belong to a running lane
 OUT_SCAN_MAX_BYTES = 16 * 1024 * 1024  # a larger out file is not scanned, so its reservation keeps counting
 OUT_VERDICT = re.compile(r"PM 12b(?: delta)?: (?:PASS|REVISE|BLOCK|FAIL)|REVIEW_ROUND_RECEIPT: [0-9a-f]{32}")
@@ -377,11 +378,14 @@ def check(conn, stage, pr, reserve, debug=False, environ=None):
     if released:
         summary += f" released={released}"  # abandoned 12b launches that no longer count; their rows stay in the ledger
     token = ""
-    if occupied >= 2 and stage == "qa" and debug:
+    # Per-stage caps. Rajiv C0ALZJHGE49 thread 1796064272.166239, ts 1796230698.953609: builder stages (plan/code/QA)
+    # get 3 rounds. 12b (PM admission) is not named there and stays 2 (S150) pending Rajiv's confirmation.
+    cap = STAGE_CAPS.get(stage, 2)
+    if occupied >= cap and stage == "qa" and debug:
         # MODE: DEBUG never posts a verdict, so it takes no reservation and gets no receipt token.
         rc, note = 0, f"REVIEW_CAP_DEBUG_ALLOWED {label} revise_rounds={occupied}"
-    elif occupied >= 2:
-        rc, note = 76, f"REVIEW_CAP_2 {summary}"
+    elif occupied >= cap:
+        rc, note = 76, f"REVIEW_CAP_{cap} {summary}"
     else:
         rc = 0
         note = f"REVIEW_CAP_OK {summary} round={occupied + 1}"
