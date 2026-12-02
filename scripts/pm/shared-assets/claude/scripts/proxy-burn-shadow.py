@@ -56,13 +56,21 @@ def burn_for(key, pct, reset):
     p = prev(key)
     if p and (not all(isinstance(p.get(k), (int, float)) and not isinstance(p.get(k), bool) and math.isfinite(p[k]) for k in ('ts', 'pct', 'reset')) or not 0 <= p['pct'] <= 100):
         return None
-    if (not p or p['reset'] <= NOW) and key.startswith('codex:') and key.endswith(':weekly') and pct == 0:
+    # An early/global reset moves the window without the previous reset passing; a fresh 0% sample in the new
+    # window is still known capacity (2 Dec 10:08 IST global reset read UNKNOWN and capacity-stopped live lanes).
+    if (not p or p['reset'] <= NOW or abs(reset - p['reset']) >= 60) and key.startswith('codex:') and key.endswith(':weekly') and pct == 0:
         # A fresh observation in the current week reports no usage. Don't wait for the
         # one-hour anchor to cross the reset before admitting this capacity.
         if reset - CODEX_WEEKLY_SECONDS <= NOW:
             return 0.0
     if p and abs(reset - p['reset']) >= 60:
-        return None
+        # Window moved (early/global reset). Usage was exactly 0 at the window start (reset - 7d), and samples are
+        # whole percents (pct=1 means [0.5, 1.5)), so anchor there with pct as the range midpoint (CTO ts 1796188632.668999) instead
+        # of a 35-minute 0->1 step that reads 1.77 %/h (2 Dec 10:08 IST global reset). Needs 15 min of window.
+        start = reset - CODEX_WEEKLY_SECONDS if key.startswith('codex:') else None
+        if start is None or (NOW - start) < 900 or start > NOW:
+            return None
+        return pct / ((NOW - start) / 3600)
     burn = eta = None
     if p and reset - p["reset"] < 60 and pct >= p["pct"]:  # same window, no reset between
         burn = (pct - p["pct"]) / ((NOW - p["ts"]) / 3600)

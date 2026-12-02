@@ -1188,7 +1188,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-proxy-launcher",
-      "sha256": "1877721d7533989618bc805e8274f6e68aaff0939c5bc6c4ffb4f1023d195f29",
+      "sha256": "a6466880538d1a2b79d8a9414963c0f57525ad07e3485400df9b076b567a05cd",
       "source_path": "claude/scripts/proxy-burn-shadow.py"
     },
     {
