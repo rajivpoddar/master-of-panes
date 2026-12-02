@@ -15,7 +15,8 @@ the lane worktree HEAD. A failed Edit, a commit command whose result is an error
 or a commit that did not move HEAD (for example --dry-run) does not count. One
 turn is one assistant message id: the CLI splits thinking, text and tool_use for
 the same turn across lines.
-PROXY_GUARD_WALL_MIN    default 60 minutes, WATCHED lanes only. Wall clock for the
+PROXY_GUARD_WALL_MIN    default 60 minutes (120 for remote browser QA lanes: agent types remote-qa-runner and
+hd-proof-qa), WATCHED lanes only. An explicit value always wins. Wall clock for the
 whole lane, counted from the manifest lane_started_at, so continuations and
 resumes share one clock. It fires even while a tool is still running.
 """
@@ -76,9 +77,13 @@ def limits(env, model=None):
     return _num(env, 'PROXY_SILENT_TIMEOUT_S', 720), int(_num(env, 'PROXY_ZERO_EDIT_TURNS', zero_edit_default(model)))
 
 
-def wall_limit(env):
-    """Watched-lane wall clock in seconds (PROXY_GUARD_WALL_MIN minutes, default 60)."""
-    return _num(env, 'PROXY_GUARD_WALL_MIN', 60) * 60
+QA_WALL_TYPES = frozenset({'remote-qa-runner', 'hd-proof-qa'})
+
+
+def wall_limit(env, lane_type=None):
+    """Watched-lane wall clock in seconds (PROXY_GUARD_WALL_MIN minutes; default 120 for remote
+    browser QA lane types, 60 for light/planner/admission/triage lanes)."""
+    return _num(env, 'PROXY_GUARD_WALL_MIN', 120 if lane_type in QA_WALL_TYPES else 60) * 60
 
 
 def lane_age_s(name, env, now_epoch=None):
@@ -121,7 +126,7 @@ def make_guard(name, lane_type, env, started=None, lane_age=0.0, head_fn=None, m
     if scope == 'builder':
         return Guard(silent_s=silent_s, zero_turns=zero_turns, started=started, head_fn=head_fn, scope=scope)
     return Guard(silent_s=silent_s, zero_turns=0, started=started, scope=scope,
-                 wall_s=wall_limit(env), wall_origin=started - max(0.0, float(lane_age)))
+                 wall_s=wall_limit(env, lane_type), wall_origin=started - max(0.0, float(lane_age)))
 
 
 def git_commit(command):

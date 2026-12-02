@@ -54,6 +54,14 @@ def test_defaults_and_lane_scope():
     assert hg.wall_limit({}) == 3600
     assert hg.wall_limit({'PROXY_GUARD_WALL_MIN': '5'}) == 300
     assert hg.wall_limit({'PROXY_GUARD_WALL_MIN': '0'}) == 3600 and hg.wall_limit({'PROXY_GUARD_WALL_MIN': 'x'}) == 3600
+    # Remote browser QA lane types default to 120 min; light lanes stay 60; an explicit env still wins.
+    for kind in ('remote-qa-runner', 'hd-proof-qa'):
+        assert hg.wall_limit({}, kind) == 7200
+        assert hg.wall_limit({'PROXY_GUARD_WALL_MIN': '5'}, kind) == 300
+        assert hg.make_guard('proxy-q', kind, {}, started=0).wall_s == 7200
+    for kind in ('hd-planner', 'claude', 'pm-admission-reviewer', 'pm-triage-agent', None):
+        assert hg.wall_limit({}, kind) == 3600
+        assert hg.make_guard('proxy-plan-1', kind, {}, started=0).wall_s == 3600
 
 
 def test_split_turn_lines_count_as_one_turn():
@@ -342,9 +350,9 @@ def test_qa_lane_past_the_wall_cap_hands_off_even_with_a_tool_in_flight(tmp_path
     _write_events(path, [assistant(1, 'Bash', 'sleep 99999')[1]])
     guard = hg.make_guard('proxy-rqa-15194', 'hd-proof-qa', {}, started=0)
     reason, at = _run_watch(path, guard, step=300)
-    assert guard.inflight == 1 and reason == 'wall-clock' and 3600 <= at < 3600 + 300
+    assert guard.inflight == 1 and reason == 'wall-clock' and 7200 <= at < 7200 + 300
     line = guard.handoff_line('/private/tmp/wt')
-    assert line == ('HANDOFF: harness stop wall-clock after 1 turns, lane wall cap 60 min '
+    assert line == ('HANDOFF: harness stop wall-clock after 1 turns, lane wall cap 120 min '
                     '(PROXY_GUARD_WALL_MIN) reached, WIP at /private/tmp/wt\n')
 
     # PROXY_GUARD_WALL_MIN tunes it.
@@ -352,10 +360,10 @@ def test_qa_lane_past_the_wall_cap_hands_off_even_with_a_tool_in_flight(tmp_path
     assert _run_watch(path, tuned, step=60)[0] == 'wall-clock' and tuned.wall_s == 300
 
     # A resume shares the lane clock: 58 min already spent leaves 2 min.
-    resumed = hg.make_guard('proxy-rqa-15194', 'hd-proof-qa', {}, started=0, lane_age=58 * 60)
+    resumed = hg.make_guard('proxy-rqa-15194', 'hd-proof-qa', {}, started=0, lane_age=118 * 60)
     reason, at = _run_watch(path, resumed, step=30)
     assert reason == 'wall-clock' and 120 <= at <= 150
-    expired = hg.make_guard('proxy-rqa-15194', 'hd-proof-qa', {}, started=0, lane_age=2 * 3600)
+    expired = hg.make_guard('proxy-rqa-15194', 'hd-proof-qa', {}, started=0, lane_age=3 * 3600)
     assert expired.check_wall(0) == 'wall-clock'
 
 
@@ -458,7 +466,7 @@ def test_expired_wall_clock_stops_a_continuation_or_resume_before_it_spends_a_se
     with (tmp_path / 'lane.log').open('a') as log:
         lane._record_harness(log)
     text = (tmp_path / 'out.md').read_text()
-    assert text.startswith('HANDOFF: harness stop wall-clock after 0 turns, lane wall cap 60 min') and text.endswith('/private/tmp/wt\n')
+    assert text.startswith('HANDOFF: harness stop wall-clock after 0 turns, lane wall cap 120 min') and text.endswith('/private/tmp/wt\n')
     assert 'HARNESS_STOP HANDOFF: harness stop wall-clock' in (tmp_path / 'lane.log').read_text()
     # The terminal marker the stop path reads is this last line.
     assert pw.terminal_marker(tmp_path / 'out.md') == 'HANDOFF'
