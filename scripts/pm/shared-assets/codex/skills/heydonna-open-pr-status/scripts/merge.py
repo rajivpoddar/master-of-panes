@@ -1674,12 +1674,17 @@ def unit_gate_attested_count(run, jobs, required_set, zero_only=False):
                         and re.fullmatch(r"[a-z][a-z0-9_]*", reason) is not None)
         if count != "0" or not attested:
             return None
-    elif count not in ("1", "2", "3", "4", "5"):
-        return None
+    elif re.fullmatch(r"[1-9][0-9]*", count) is None:
+        return None  # any positive scheduled count; the gate's own attestation is the only bound
     declared = int(count)
+    observed = event.get("observed_jobs")
+    # The gate lists observed jobs in its own (lexicographic) order, so compare as a set. The
+    # expected set is derived from the attested count, never from a fixed shard maximum.
     if (str(event.get("run_id")) != run_id or event.get("head_sha") != head
             or event.get("declared_count") != declared
-            or event.get("observed_jobs") != [f"unit-tests ({n})" for n in range(1, declared + 1)]):
+            or not isinstance(observed, list) or len(observed) != declared
+            or not all(isinstance(name, str) for name in observed)
+            or set(observed) != {f"unit-tests ({n})" for n in range(1, declared + 1)}):
         return None
     return declared
 
@@ -1699,7 +1704,7 @@ def verify_ci_required_jobs(run, jobs, required_set):
                 or job.get("status") != "completed"):
             raise Refusal(f"JOB_NOT_GREEN_OR_UNBOUND job={job['name']} run={run['id']}")
     # Dynamic-selector CI requires THIS attempt's unit-gate attestation: exactly the scheduled
-    # shards (0..5), and an unscheduled matrix is exactly one native skipped placeholder. A
+    # shards (0..N, N from the attestation), and an unscheduled matrix is exactly one native skipped placeholder. A
     # missing, stale (other head/run/attempt) or invalid attestation refuses; it never falls
     # back to the legacy shard set. Only a workflow that proves a legacy static 1..3 matrix
     # keeps the fixed three-shard requirement.

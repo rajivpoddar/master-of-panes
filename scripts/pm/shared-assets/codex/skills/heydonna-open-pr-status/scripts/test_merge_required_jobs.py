@@ -569,7 +569,7 @@ def set_unit_matrix(w, count, gate=True, **log):
         w.jobs.append(dict(template, id=base + 1 + n, name=f"unit-tests ({n})"))
     if not gate:
         return None
-    job = dict(template, id=base + 10, name="unit-gate", conclusion="success",
+    job = dict(template, id=base + count + 10, name="unit-gate", conclusion="success",
                steps=[{"name": GATE_STEP, "status": "completed", "conclusion": "success"}])
     w.jobs.append(job)
     w.job_logs[str(job["id"])] = unit_gate_log(w.run, count, **log)
@@ -597,6 +597,51 @@ def test_attested_scheduled_shards_all_green_allow(count):
     add_ts(w)
     set_unit_matrix(w, count)
     assert w.evaluate()[0]["status"] == "READY_TO_MERGE"
+
+
+def lexicographic(count):
+    """The gate's real observed_jobs order: sorted(expected) as strings, so (10) precedes (2)."""
+    return sorted(f"unit-tests ({n})" for n in range(1, count + 1))
+
+
+@pytest.mark.parametrize("order", ["lexicographic", "numeric"])
+def test_attested_thirteen_shards_allow_in_any_observed_order(order):
+    # Live CI schedules 13 unit shards; the expected set comes from the attestation, not a cap.
+    w = World()
+    add_ts(w)
+    observed = lexicographic(13) if order == "lexicographic" else [f"unit-tests ({n})" for n in range(1, 14)]
+    set_unit_matrix(w, 13, event={"observed_jobs": observed})
+    assert w.evaluate()[0]["status"] == "READY_TO_MERGE"
+
+
+def test_attested_five_shards_with_the_gates_lexicographic_list_allow():
+    w = World()
+    add_ts(w)
+    set_unit_matrix(w, 5, event={"observed_jobs": lexicographic(5)})
+    assert w.evaluate()[0]["status"] == "READY_TO_MERGE"
+
+
+def test_thirteen_shards_with_one_shard_job_missing_refuses():
+    w = World()
+    add_ts(w)
+    set_unit_matrix(w, 13, event={"observed_jobs": lexicographic(13)})
+    w.jobs.remove(w.job("unit-tests (11)"))
+    with pytest.raises(RuntimeError, match="REQUIRED_JOB_NOT_GREEN"):
+        w.evaluate()
+
+
+@pytest.mark.parametrize("observed", [
+    lexicographic(13)[:-1],
+    lexicographic(13)[:-1] + ["unit-tests (1)"],
+    lexicographic(13)[:-1] + ["unit-tests (14)"],
+    lexicographic(13) + ["unit-tests (14)"],
+])
+def test_thirteen_shards_with_an_observed_set_that_differs_from_the_count_refuses(observed):
+    w = World()
+    add_ts(w)
+    set_unit_matrix(w, 13, event={"observed_jobs": observed})
+    with pytest.raises(RuntimeError, match="UNIT_ATTESTATION_REQUIRED"):
+        w.evaluate()
 
 
 @pytest.mark.parametrize("count,shard", [(3, 1), (3, 3), (5, 5)])
