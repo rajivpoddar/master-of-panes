@@ -25,7 +25,7 @@ sys.path.insert(0, str(SCRIPTS))  # -I excludes the script directory; add this t
 from proxy_burn import Burn, sarvam_transcripts
 from proxy_bans import restrictions
 import grok_meter
-from proxy_pools import INK, QWEN, REVIEW_TYPES, Request, decide, identity, model_arg, nested_models, pool_of, resolved_type, sizing
+from proxy_pools import INK, REVIEW_TYPES, Request, decide, identity, model_arg, nested_models, pool_of, resolved_type, sizing
 
 HOME = Path.home()
 INSTALLED = HOME / '.claude/scripts'
@@ -139,7 +139,7 @@ def spark_health(env):
             except (OSError, ValueError, KeyError, TypeError):
                 checks[url] = set()
         want = env.get('PROXY_PI_SERVED_MODEL', INK) if model == 'pi/' + INK else model
-        return want in checks[url] or model == QWEN and 'ornith-1.5-35b-a3b' in checks[url]
+        return want in checks[url]
     return served
 
 

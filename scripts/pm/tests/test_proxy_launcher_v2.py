@@ -153,9 +153,9 @@ def test_inkling_is_the_first_pool_for_every_auto_launch(role, brief):
 @pytest.mark.parametrize('role, brief', ANY_AUTO_BRIEFS)
 def test_cloud_walk_after_spark_is_the_tier_order_for_every_auto_launch(role, brief):
     # A full or unavailable Spark falls to the same tier walk whatever the brief says: a protected builder is not steered
-    # to a different pool list. (MID: opencode, claude, ultra, codex, grok, sarvam; TOP: claude, ultra, codex, grok.)
+    # to a different pool list. (Tier 1 and Tier 2 both reach Claude Sonnet first; Tier 2 skips Opus unless P0/P1 lockout authorizes it.)
     ok = dict.fromkeys(('opencode', 'claude', 'ultra', 'codex', 'grok', 'sarvam'), (True, 'ok'))
-    expected = OC[0] if Request(role, 'auto', 1, brief, {}).tier == 1 else SONNET  # TOP skips unauthorized Opus
+    expected = OPUS if policy_reason(Request(role, 'auto', 1, brief, {}), OPUS) == '' else SONNET  # authorized P0/P1 lockout only
     d = pick(role, brief=brief, meter=Meter(**ok), spark=False)
     assert d.model == expected and not d.offer and not d.preempt
 
@@ -176,14 +176,14 @@ def test_eligible_rework_ci_and_qa_route_to_inkling_first(role, brief):
 @pytest.mark.parametrize('spark, live, reason', [(True, 10, 'spark_full'), (False, 0, 'spark_unavailable')])
 def test_ci_repair_falls_through_to_existing_tier_order(spark, live, reason):
     d = pick('ci-repair-agent', spark=spark, live={'spark': live},
-             meter=Meter(opencode=(True, 'ok'), codex=(True, 'ok')))
-    assert (d.model, d.reasons) == (OC[0], ((INK, reason),))
+             meter=Meter(claude=(True, 'ok'), codex=(True, 'ok')))
+    assert (d.model, d.reasons) == (SONNET, ((INK, reason),))
 
 
 def test_mid_walk_order_from_eligible_local_through_paid_spillover():
     models = {
-        'opencode': OC[0], 'claude': SONNET, 'ultra': ULTRA[1],
-        'codex': TERRA, 'grok': GROK, 'sarvam': 'sarvam-glm-5.3',
+        'claude': SONNET, 'ultra': ULTRA[1], 'codex': TERRA,
+        'grok': GROK, 'opencode': OC[0], 'sarvam': 'sarvam-glm-5.3',
     }
     usable = dict.fromkeys(models, (True, 'burn=1 ceiling=2'))
     brief = 'WORK_SHAPE: small-rework'
@@ -415,12 +415,12 @@ def test_spark_gate_drives_fallthrough_without_overriding_physical_limit(tmp_pat
     path.write_text(json.dumps({**dict(observed_at=1000, active_requests=4, queued_requests=0, per_request_tps=9), **overrides}))
     throughput = launcher.spark_throughput({'PROXY_SPARK_THROUGHPUT_CACHE': str(path), 'PROXY_SPARK_DASHBOARD_WS': ''}, now=1000)
     decision = pick('hd-builder', brief='WORK_SHAPE: small-rework', live={'spark': live},
-                    throughput=throughput, meter=Meter(opencode=(True, 'ok')))
+                    throughput=throughput, meter=Meter(claude=(True, 'ok')))
     if reason in ('spark_idle', 'spark_throughput_ok'):
         assert decision.model == INK
         assert throughput(live) == (True, reason)
     else:
-        assert decision.model == OC[0]
+        assert decision.model == SONNET
         assert decision.reasons == ((INK, reason),)
 
 

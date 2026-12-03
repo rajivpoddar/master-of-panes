@@ -13,8 +13,6 @@ class Pool:
 
 
 INK = 'inkling-2-mini'
-ORN = 'ornith-1.5-35b-a3b'
-QWEN = 'qwen3.8-flash-next'
 HAIKU, SONNET, OPUS, FABLE = ('claude-haiku-5-5', 'claude-sonnet-5-5', 'claude-opus-5-5', 'claude-fable-5-2')
 LUNA, TERRA, SOL, ASTRA = ('gpt-6-luna', 'gpt-6.1-terra', 'gpt-6.2-sol', 'gpt-6-astra')
 GROK = 'grok-4.7'
@@ -27,7 +25,7 @@ KIMI = 'sarvam-kimi-k3'
 TEAM = (HAIKU, SONNET, OPUS)
 ULTRA = tuple('ultra/' + model for model in TEAM)
 POOLS = (
-    Pool('spark', (INK, 'pi/' + INK, ORN, QWEN), ('', '', ''), 262_144),
+    Pool('spark', (INK, 'pi/' + INK), ('', '', ''), 262_144),
     Pool('claude', (*TEAM, FABLE), TEAM, output=64_000),
     Pool('ultra', ULTRA, ULTRA, output=64_000),
     Pool('codex', (LUNA, TERRA, SOL, ASTRA, 'gpt-6.1-sol'), (LUNA, TERRA, SOL), 1_050_000, 128_000),
@@ -38,14 +36,22 @@ POOLS = (
 BY_MODEL = {model: pool for pool in POOLS for model in pool.models}
 ALIASES = dict(zip(('haiku', 'sonnet', 'opus', 'fable', 'luna', 'terra', 'sol', 'astra', 'grok'),
                    (HAIKU, SONNET, OPUS, FABLE, LUNA, TERRA, SOL, ASTRA, GROK)))
+# Tier 0 Light/Ops, Tier 1 Standard full-workflow, Tier 2 Frontier/high-risk (CTO C0ALZJHGE49 thread 1796262301.674619, ts 1796267067.081959;
+# Rajiv ts 1796266986.532909: Spark serves only the fine-tuned Inkling). The handoff and save-v2 bans skip Inkling in candidates().
 TIERS = (
-    (INK, ORN, *SAR, LUNA, HAIKU),
-    (INK, *OC, SONNET, ULTRA[1], TERRA, GROK, *SAR),
+    (INK, *OC, *SAR, LUNA, HAIKU),
+    (INK, SONNET, ULTRA[1], TERRA, GROK, *OC, *SAR),
     (INK, OPUS, SONNET, ULTRA[1], FABLE, SOL, GROK),
 )
 LOW_TYPES = frozenset({'cleanup-pr-runner', 'pm-triage-agent', 'pm-backlog-promoter'})
+# Tier 0 also takes the ops lanes that run no builder workflow (CI-status/log checks, box-only proof runs, main-red-skip). LOW_TYPES
+# stays the P3/housekeeping set, so priority and preemption are unchanged.
+LIGHT_TYPES = LOW_TYPES | frozenset({'main-red-skip', 'ci-status-investigator', 'remote-qa-runner', 'remote-test-runner'})
+# Tier 2 roles. Reviewers are Tier 2 too, except pm-admission-reviewer (Tier 1); see Request.tier.
 TOP_TYPES = frozenset({'hd-planner', 'hd-investigator', 'explore-issue-agent', 'growth', 'donna-influencer',
-                       'marketing-site-builder', 'blog-post-builder', 'spark-lab'})
+                       'marketing-site-builder', 'blog-post-builder', 'spark-lab', 'pm-arch-reviewer'})
+# A builder whose brief names the save/sync or billing path is Tier 2 whatever its priority.
+SENSITIVE_BUILD = re.compile(r'^\s*(?:WORKSTREAM|WORK_FLAVOR|SPECIALIST)\s*:.*\b(?:save|sync|lockout|billing|metering|m88)', re.I | re.M)
 PM_TYPES = LOW_TYPES | frozenset({'growth', 'pm-ops-tooling', 'customer-artifact-investigator', 'pm-admission-reviewer',
     'donna-influencer', 'explore-issue-agent', 'pm-arch-reviewer', 'e2e-failure-investigator', 'ci-status-investigator',
     'mop-main-repair', 'autoscaler-main-repair', 'explee-outreach', 'superproofer', 'spark-lab', 'main-red-skip',
@@ -112,8 +118,19 @@ class Request:
         return self.role in LOW_TYPES or (self.role == 'claude' and self.mode in {'heartbeat', 'digest'})
 
     @property
+    def light(self):
+        return self.role in LIGHT_TYPES or (self.role == 'claude' and self.mode in {'heartbeat', 'digest'})
+
+    @property
+    def frontier(self):
+        if self.role == 'hd-builder':
+            return (self.priority in {'P0', 'P1'} or self.ban_source == 'save-v2' or
+                    bool(SENSITIVE_BUILD.search(self.brief[:4096])))
+        return self.role in TOP_TYPES or (self.role.endswith('-reviewer') and self.role != 'pm-admission-reviewer')
+
+    @property
     def tier(self):
-        level = 0 if self.low else 2 if self.role in TOP_TYPES or self.role.endswith('-reviewer') else 1
+        level = 0 if self.light else 2 if self.frontier else 1
         return min(2, level + self.rung - 1)
 
     @property
@@ -162,8 +179,6 @@ def policy_reason(req, model, no_codex=False):
     if pool == 'spark':
         if model != name:
             return 'local_suffix_unsupported'
-        if name in (ORN, QWEN) and (not req.low or req.p0):
-            return 'ornith_ineligible'
     if name in (OPUS, ULTRA[2]):
         if req.role != 'hd-builder' or not re.search(r'^PRIORITY:\s*P[01]\b', req.brief, re.M | re.I) or not re.search(
                 r'^(?:WORKSTREAM|WORK_FLAVOR):\s*(?:(?:save|sync)-)?lockout\s*$', req.brief, re.M | re.I):
@@ -193,8 +208,7 @@ def model_arg(model):
 
 def sizing(model):
     model = identity(model)
-    overrides = {ASTRA: (200_000, 32_000), ORN: (240_000, 16_384), QWEN: (240_000, 16_384),
-                 SAR[2]: (128_000, 16_000), SAR[3]: (262_144, 32_000)}
+    overrides = {ASTRA: (200_000, 32_000), SAR[2]: (128_000, 16_000), SAR[3]: (262_144, 32_000)}
     pool = BY_MODEL[model]
     return overrides.get(model, (pool.window, pool.output))
 

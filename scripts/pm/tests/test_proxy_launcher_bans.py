@@ -43,8 +43,10 @@ def test_save_issue_and_workstream(sources):
     for brief in ('ISSUE: #123\n', 'WORKSTREAM: save-v2\n'):
         req = request(brief, env)
         assert req.ban_source == 'save-v2'
-        assert all(pool_of(m) in {'claude', 'ultra'} or m == TERRA for m in candidates(req))
-        assert TERRA in candidates(req)
+        # A save-v2 builder is Tier 2: no Inkling, no Grok, Claude/Ultra/Codex only, Sol still reachable.
+        assert req.tier == 2
+        assert all(pool_of(m) in {'claude', 'ultra', 'codex'} for m in candidates(req))
+        assert INK not in candidates(req) and SOL in candidates(req)
 
 
 def test_pr_without_issue_does_not_call_gh(sources, monkeypatch, capsys):

@@ -20,7 +20,7 @@ SCRIPTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS))
 from proxy_burn import Burn
 from proxy_launcher import HOME, PM_REPO, PY, atomic, helper, lock, number
-from proxy_pools import INK, ORN, QWEN, pool_of, sizing
+from proxy_pools import INK, pool_of, sizing
 from proxy_settings import settings
 import grok_meter
 import harness_guard
@@ -152,8 +152,6 @@ def by_env(job):
     if ink:
         env.update(CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC='1', CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS='1', DISABLE_AUTOUPDATER='1',
                    PROXY_PI_BASE_URL=base)
-    if model in (ORN, QWEN):
-        env.setdefault('MAX_THINKING_TOKENS', '2048')
     if job['type'].endswith('-reviewer') or job['type'] in {'hd-planner', 'hd-investigator', 'customer-artifact-investigator'}:
         env['BULK_READ_EXEMPT'] = '1'
     # Fetch credentials outside the optional write fence; never serialize them.

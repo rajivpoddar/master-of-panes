@@ -13,12 +13,12 @@ Admission = burn pace + provider cooldown + physical limits (memory/disk/Spark);
 
 On rc 73 `IN_PROCESS_AVAILABLE type=… burn=… ceiling=…`, launch the same eligible brief once as an in-process Agent. On rc 74, use the existing queue receipt. Start at `Skill(launch-agent)`.
 
-## [HIGH] Model routing = THREE levels (deployed 2026-11-22 22:30 IST; Rajiv C0ALZJHGE49 thread 1795351517.305319, ts 1795354409.166279 / 1795355545.905379; "grok can be used for top whenever it's available")
-Supersedes the PLAN/TOP/REVIEW/MID/LIGHT/BUILD1-3/PROOF1-2 lists below (kept for history).
-- TOP: grok-4.7 → claude-opus-5-5 → gpt-6.2-sol. Types: hd-planner, hd-investigator, pm-admission-reviewer (12b) and every *-reviewer, explore-issue-agent, growth, donna-influencer, marketing-site-builder, blog-post-builder.
-- MID (default for any unlisted type): ornith-1.5-35b-a3b → OpenCode (round-robin start over deepseek-v4.1-flash / glm-5.3 / hy4-flash-free) → claude-sonnet-5-5 → gpt-6.1-terra. Includes hd-builder, hd-proof-qa, claude (heartbeat/ops/drain), pm-triage-agent, ci-repair-agent, investigators, mop/autoscaler repair, pm-ops-tooling.
-- LOW: ornith → gpt-6-luna → claude-haiku-5-5. Types: cleanup-pr-runner.
-- A MID role reaches TOP only by explicit escalation (--rung ≥2, S131 stall, or exact --model); an unavailable MID level REFUSES rc 75 (queue it), never silently falls to TOP. Exact --model override and the unfenced-model guard unchanged. SPARK_PROXY_CAP is read from proxy-caps.env.
+## [HIGH] Model routing = THREE tiers (v2 launcher, proxy_pools.py; CTO C0ALZJHGE49 thread 1796262301.674619, ts 1796267067.081959; Rajiv ts 1796266986.532909 "ornith can be dropped. we are going to use our fine tuned inklings exclusively on spark")
+Supersedes the earlier THREE-levels text and the PLAN/TOP/REVIEW/MID/LIGHT/BUILD1-3/PROOF1-2 lists below (kept for history). Spark = Inkling only (inkling-2-mini, pi/inkling-2-mini); ornith and qwen3.8-flash-next are removed and refused as pins.
+- Tier 0 Light/Ops (cleanup, triage, backlog, CI-status/log checks, box-only proof runs, main-red-skip, heartbeats): Inkling → OpenCode (deepseek-v4.1-flash, glm-5.3) → Sarvam → gpt-6-luna → claude-haiku-5-5.
+- Tier 1 Standard full-workflow (P2/P3 hd-builder, hd-proof-qa, pm-admission-reviewer, mop-main-repair, pm-ops-tooling, default for any unlisted type): Inkling → claude-sonnet-5-5 → ultra/claude-sonnet-5-5 → gpt-6.1-terra → grok-4.7 → OpenCode → Sarvam.
+- Tier 2 Frontier/high-risk (P0/P1 hd-builder, save/sync and billing builders, hd-investigator, explore-issue-agent, pm-arch-reviewer, standalone hd-planner, growth/blog and other *-reviewer types): Inkling (skipped on save-v2 and handoff bans) → claude-opus-5-5 (P0/P1 lockout only) → claude-sonnet-5-5 → ultra/claude-sonnet-5-5 → claude-fable-5-2 → gpt-6.2-sol → grok-4.7.
+- `--rung 2` moves Tier 1 into Tier 2; `ban_source=handoff` skips Inkling. SPARK_PROXY_CAP is read from proxy-caps.env and is unchanged.
 
 ## Why
 The PM runs on direct Claude because PM quality degrades behind cliproxy. In-process subagents always share the PM's endpoint, so they bill Claude. A proxy agent is a separate `claude -p` process pointed at CLIProxyAPI (127.0.0.1:8317), which routes to Claude, Codex, Grok and OpenCode Go accounts. Prompt caching works there because session-affinity was turned on 2026-11-08.
