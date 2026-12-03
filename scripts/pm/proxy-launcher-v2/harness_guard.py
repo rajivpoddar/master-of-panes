@@ -21,8 +21,10 @@ whole lane, counted from the manifest lane_started_at, so continuations and
 resumes share one clock. It fires even while a tool is still running.
 """
 import json
+import os
 import re
 import time
+from pathlib import Path
 
 EDIT_TOOLS = frozenset({'edit', 'write'})
 _GIT_COMMIT = re.compile(
@@ -111,7 +113,7 @@ def lane_age_s(name, env, now_epoch=None):
     return 0.0
 
 
-def make_guard(name, lane_type, env, started=None, lane_age=0.0, head_fn=None, model=None):
+def make_guard(name, lane_type, env, started=None, lane_age=0.0, head_fn=None, model=None, diff_fn=None):
     """The Guard for this lane, or None when the lane is unguarded.
 
     `started` is the guard clock now (time.monotonic by default); `lane_age` is how
@@ -125,7 +127,8 @@ def make_guard(name, lane_type, env, started=None, lane_age=0.0, head_fn=None, m
     if scope == 'builder':
         return Guard(silent_s=silent_s, zero_turns=zero_turns, started=started, head_fn=head_fn, scope=scope,
                      wall_s=wall_limit(env, lane_type) if lane_type == 'hd-builder' else None,
-                     wall_origin=started - max(0.0, float(lane_age)))
+                     wall_origin=started - max(0.0, float(lane_age)), diff_fn=diff_fn,
+                     nudge=(name, env) if str(model or '').startswith('pi/') else None)
     return Guard(silent_s=silent_s, zero_turns=0, started=started, scope=scope,
                  wall_s=wall_limit(env, lane_type), wall_origin=started - max(0.0, float(lane_age)))
 
@@ -194,8 +197,28 @@ def with_result_footer(body, name, lane_type):
     return body.rstrip() + '\n\n' + footer
 
 
+def nudge_pi(name, env, reads):
+    """Append the pm-steer inbox format; the pi shim handles delivery."""
+    slug = re.sub(r'[^A-Za-z0-9._-]', '_', name or 'pi-lane')
+    if slug.startswith('.'):
+        slug = '_' + slug
+    root = Path(env.get('PROXY_PI_STATE_DIR') or Path.home() / '.claude/state/pi-lane')
+    inbox = root / 'inbox'
+    inbox.mkdir(mode=0o700, parents=True, exist_ok=True)
+    text = (f'You have read {reads} files. Make the first edit now with an old_string copied verbatim '
+            'from your latest Read (or a python/sed patch), or state the blocker and stop.')
+    record = {'ts': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'from': 'harness', 'text': text}
+    line = (json.dumps(record, ensure_ascii=False, separators=(',', ':')) + '\n').encode('utf-8')
+    fd = os.open(inbox / (slug + '.jsonl'), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    try:
+        os.write(fd, line)
+    finally:
+        os.close(fd)
+
+
 class Guard:
-    def __init__(self, silent_s, zero_turns, started=None, wall_s=None, wall_origin=None, head_fn=None, scope='builder'):
+    def __init__(self, silent_s, zero_turns, started=None, wall_s=None, wall_origin=None, head_fn=None, scope='builder',
+                 diff_fn=None, nudge=None):
         self.silent_s = float(silent_s)
         # 0 or None disables the zero-edit cap (watched lanes).
         self.zero_turns = int(zero_turns or 0)
@@ -211,6 +234,9 @@ class Guard:
         # A commit counts as progress only when the lane worktree HEAD moved. The
         # command text and its output are never evidence.
         self.head_fn = head_fn
+        self.diff_fn = diff_fn
+        self.nudge = nudge
+        self.reads = 0
         self.last_head = self._head()
         self.inflight = 0
         self.edited = False
@@ -230,6 +256,9 @@ class Guard:
             return self.reason
         self.last_event_at = float(now)
         kind = event.get('type')
+        if self.nudge:
+            self._pi_event(event, float(now))
+            return self.reason
         if kind == 'assistant':
             self._assistant(event, float(now))
         elif kind in ('user', 'result'):
@@ -237,6 +266,22 @@ class Guard:
                 self._release_results(event, float(now))
             self._close()
         return self.reason
+
+    def _pi_event(self, event, now):
+        kind = event.get('type')
+        message = event.get('message') or {}
+        if kind == 'message_end' and isinstance(message, dict) and message.get('role') == 'assistant':
+            self._begin(None)
+        elif kind == 'tool_execution_start':
+            self._tool({'name': event.get('toolName'), 'id': event.get('toolCallId'),
+                        'input': event.get('args')}, now)
+        elif kind == 'tool_execution_end':
+            result = event.get('result') or {}
+            self._release_results({'message': {'content': [{'type': 'tool_result',
+                'tool_use_id': event.get('toolCallId'), 'is_error': event.get('isError', False),
+                'content': result.get('content') if isinstance(result, dict) else result}]}}, now)
+        elif kind == 'turn_end':
+            self._close()
 
     def _head(self):
         if not self.head_fn:
@@ -319,11 +364,18 @@ class Guard:
         # The result for this turn already arrived (feed applies it before close).
         # Anything still pending was not confirmed, so it must not arm a later turn.
         self.pending.clear()
+        if self.closed == 12 and not self.edited and self.nudge:
+            try:
+                nudge_pi(*self.nudge, self.reads)
+            except OSError:
+                pass  # A failed nudge never changes the existing stop policy.
         if self.zero_turns and not self.edited and self.closed >= self.zero_turns and not self.reason:
             self.reason = 'zero-edit'
 
     def _tool(self, block, now):
         name = str(block.get('name') or '')
+        if name.lower() == 'read':
+            self.reads += 1
         self.last_tool_at = now
         self.inflight += 1
         self.call_n += 1
@@ -333,6 +385,8 @@ class Guard:
             kind = 'edit'
         elif isinstance(command, str) and git_commit(command):
             kind = 'commit'
+        elif name.lower() == 'bash' and self.diff_fn:
+            kind = 'bash'
         else:
             return
         tool_id = block.get('id')
@@ -369,9 +423,14 @@ class Guard:
         solo = len(results) == 1
         for block in results:
             spec = self._take_pending(block, solo)
-            if spec and _result_counts(spec['kind'], block):
-                if spec['kind'] == 'edit' or self._commit_moved_head():
+            if spec and not _result_failed(block):
+                if spec['kind'] == 'edit' or (spec['kind'] == 'commit' and self._commit_moved_head()):
                     self.edited = True
+                elif spec['kind'] == 'bash':
+                    try:
+                        self.edited = bool(self.diff_fn()) or self.edited
+                    except Exception:
+                        pass
         if results:
             self.inflight = max(0, self.inflight - len(results))
             # An in-flight call does not count as silence. The clock starts

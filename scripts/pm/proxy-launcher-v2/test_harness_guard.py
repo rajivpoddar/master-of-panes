@@ -73,6 +73,84 @@ def test_builder_wall_default_and_override_preserve_lane_age():
         assert guard.wall_expired(1000 + seconds - 100)
 
 
+def test_pi_turn_12_nudges_once_and_preserves_cap(tmp_path):
+    guard = hg.make_guard('proxy-build-1', 'hd-builder', {'PROXY_PI_STATE_DIR': str(tmp_path)},
+                          started=0, model='pi/inkling-2-mini')
+    for n in range(1, 26):
+        guard.feed({'type': 'message_end', 'message': {'role': 'assistant'}}, 0)
+        guard.feed({'type': 'tool_execution_start', 'toolName': 'read', 'toolCallId': str(n), 'args': {}}, 0)
+        guard.feed({'type': 'tool_execution_end', 'toolName': 'read', 'toolCallId': str(n), 'isError': False,
+                    'result': {'content': []}}, 0)
+        guard.feed({'type': 'turn_end'}, 0)
+        if n == 11:
+            assert not (tmp_path / 'inbox').exists()
+        if n == 12:
+            row = json.loads((tmp_path / 'inbox/proxy-build-1.jsonl').read_text())
+            assert row['text'] == ('You have read 12 files. Make the first edit now with an old_string copied verbatim '
+                                   'from your latest Read (or a python/sed patch), or state the blocker and stop.')
+    assert guard.reason == 'zero-edit' and guard.closed == 25
+    assert len((tmp_path / 'inbox/proxy-build-1.jsonl').read_text().splitlines()) == 1
+
+
+def test_pi_bash_credit_requires_success_and_tracked_diff(tmp_path):
+    for failed, diff, expected in ((False, True, True), (True, True, False), (False, False, False)):
+        guard = hg.make_guard('proxy-build-1', 'hd-builder', {'PROXY_PI_STATE_DIR': str(tmp_path)}, started=0,
+                              model='pi/inkling-2-mini', diff_fn=lambda: diff)
+        guard.feed({'type': 'message_end', 'message': {'role': 'assistant'}}, 0)
+        guard.feed({'type': 'tool_execution_start', 'toolName': 'bash', 'toolCallId': '1', 'args': {'command': 'python patch.py'}}, 0)
+        guard.feed({'type': 'tool_execution_end', 'toolCallId': '1', 'isError': failed, 'result': {'content': []}}, 0)
+        guard.feed({'type': 'turn_end'}, 0)
+        assert guard.edited is expected
+    guard = hg.make_guard('proxy-build-2', 'hd-builder', {'PROXY_PI_STATE_DIR': str(tmp_path)}, started=0,
+                          model='pi/inkling-2-mini', diff_fn=lambda: True)
+    guard.edited = True
+    for n in range(12):
+        guard.feed({'type': 'message_end', 'message': {'role': 'assistant'}}, 0)
+        guard.feed({'type': 'turn_end'}, 0)
+    assert not (tmp_path / 'inbox/proxy-build-2.jsonl').exists()
+
+
+def test_pi_write_result_still_counts_and_non_pi_never_nudges(tmp_path):
+    for failed in (False, True):
+        guard = hg.make_guard('proxy-build-3', 'hd-builder', {'PROXY_PI_STATE_DIR': str(tmp_path)}, started=0,
+                              model='pi/inkling-2-mini')
+        guard.feed({'type': 'message_end', 'message': {'role': 'assistant'}}, 0)
+        guard.feed({'type': 'tool_execution_start', 'toolName': 'write', 'toolCallId': 'x', 'args': {}}, 0)
+        guard.feed({'type': 'tool_execution_end', 'toolCallId': 'x', 'isError': failed, 'result': {'content': []}}, 0)
+        guard.feed({'type': 'turn_end'}, 0)
+        assert guard.edited is not failed
+    other = hg.make_guard('proxy-build-other', 'hd-builder', {'PROXY_PI_STATE_DIR': str(tmp_path)}, started=0,
+                          model='inkling-2-mini')
+    for event in _reads(1, 13):
+        other.feed(event, 0)
+    assert not (tmp_path / 'inbox').exists()
+
+
+def test_worker_tracked_diff_excludes_untracked_and_detects_staged_and_unstaged(tmp_path):
+    import proxy_worker
+    repo = tmp_path / 'repo'
+    repo.mkdir()
+    env = {**os.environ, 'GIT_AUTHOR_NAME': 't', 'GIT_AUTHOR_EMAIL': 't@t',
+           'GIT_COMMITTER_NAME': 't', 'GIT_COMMITTER_EMAIL': 't@t',
+           'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_SYSTEM': os.devnull}
+    def git(*args):
+        return subprocess.run(['git', '-C', str(repo), *args], env=env, capture_output=True, check=True)
+    git('init', '-q')
+    (repo / 'tracked').write_text('first')
+    git('add', 'tracked')
+    git('commit', '-qm', 'initial')
+    lane = proxy_worker.Lane.__new__(proxy_worker.Lane)
+    lane.job = {'cwd': str(repo)}
+    (repo / 'untracked').write_text('ignored')
+    assert not lane.lane_tracked_diff()
+    (repo / 'tracked').write_text('second')
+    assert lane.lane_tracked_diff()
+    git('add', 'tracked')
+    assert lane.lane_tracked_diff()
+    git('checkout', 'HEAD', '--', 'tracked')
+    assert not lane.lane_tracked_diff()
+
+
 def test_split_turn_lines_count_as_one_turn():
     # thinking, text and tool_use for one message id are one turn, not three.
     events = assistant(1, 'Read')

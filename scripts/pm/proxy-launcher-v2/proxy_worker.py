@@ -388,6 +388,16 @@ class Lane:
             return ''
         return done.stdout.strip() if done.returncode == 0 else ''
 
+    def lane_tracked_diff(self):
+        """Only tracked staged or unstaged differences in this lane's checkout count."""
+        try:
+            done = subprocess.run(['git', '-C', str(self.job.get('cwd', '')), 'diff', '--quiet', 'HEAD', '--'],
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
+                                  stdin=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError):
+            return False
+        return done.returncode == 1
+
     def segment(self, argv, prompt, target, events, log):
         if self.stopping.is_set():
             return 143, 0
@@ -482,7 +492,7 @@ class Lane:
             continuation.write_text('Continue the existing task. End with the required RESULT block and DONE:, BLOCKED:, or HANDOFF:.\n')
             # Builders: silent + zero-edit. Every other lane: silent + whole-lane wall clock (lane_started_at spans resumes).
             self.harness = harness_guard.make_guard(j['name'], j['type'], self.env, lane_age=harness_guard.lane_age_s(j['name'], self.env),
-                                                    head_fn=self.lane_head, model=j['model'])
+                                                    head_fn=self.lane_head, model=j['model'], diff_fn=self.lane_tracked_diff)
             for idx in range(min(limit + 1, 6) if j['type'] == 'hd-builder' else limit + 1):
                 segment_dir = Path(j['dir'])
                 out, events = (self.out, self.jsonl) if not idx else (segment_dir / f'result-{idx}.md', segment_dir / f'events-{idx}.jsonl')
