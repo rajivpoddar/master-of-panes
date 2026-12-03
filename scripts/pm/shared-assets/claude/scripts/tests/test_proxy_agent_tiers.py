@@ -9,7 +9,7 @@ principle ts 1795353913.416459 "stronger models should drive weaker ones"; 24 No
 
 Drives the REAL functions, extracted by NAME from the script under test (PROXY_AGENT_TEST_SCRIPT overrides the path), one bash process per
 launch. Environment-touching helpers are stubbed: curl (Spark health), sleep, the live Claude count, the cooldown probe (proxy_agent_sub_usable),
-the burn gate and the primary guards. The real cap/exemption logic (proxy_agent_pool_blocked, proxy_agent_cap_exempt) runs against
+the burn gate and the primary guards. The physical Spark cap (proxy_agent_pool_blocked) runs against
 PROXY_AGENT_STUB_POOL_LIVE. HOME is a scratch dir per launch, so no proxy-no-codex flag, caps file or rotation cursor can leak in.
 """
 import json
@@ -48,7 +48,8 @@ FUNCS = [
     'proxy_agent_sarvam_kimi_mark_unavailable', 'proxy_agent_sarvam_rotation_file', 'proxy_agent_sarvam_rotate', 'proxy_agent_sarvam_record',
     'proxy_agent_pick_tier',
     'proxy_agent_select', 'proxy_agent_resolve_type', 'proxy_agent_canonical_id', 'proxy_agent_alias_for_id', 'resolve_model',
-    'proxy_agent_is_capped', 'proxy_agent_cap_exempt', 'proxy_agent_pool_live', 'proxy_agent_pool_blocked',
+    'proxy_agent_is_capped', 'proxy_agent_spark_cap', 'proxy_agent_pool_live', 'proxy_agent_pool_blocked',
+    'proxy_agent_is_opus_id', 'proxy_agent_opus_eligible', 'proxy_agent_is_local_model',
     'proxy_agent_route_exhausted', 'proxy_agent_emergency_open',
 ]
 

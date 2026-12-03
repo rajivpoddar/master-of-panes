@@ -12,7 +12,7 @@ policy (per_lane_rate is illustrative, not a default, in percentage points/h):
     "claude": {"model": "<bound model>", "per_lane_rate": 0.1},
     "ultra": {"weekly_key": "<snapshot key>", "session_key": "<snapshot key>", "per_lane_rate": 0.1},
     "pm": {"session_key": "<snapshot key>", "per_lane_rate": 0.1},
-    "grok": {"soft_live_ceiling": 8},
+    "grok": {},
     "opencode": {"per_lane_rate": 0.1},
     "sarvam": {"credit_seed": null, "est_lane_cost_inr": null, "reserve_inr": 0,
                "kimi_k3_capacity_cost": null}}}
@@ -23,9 +23,9 @@ Sarvam admits concurrently while remaining - (live+1)*cost > reserve_inr; unset
 keeps it serial. Kimi's slot is reserved;
 setting it has no effect until a separate capacity-cost rule is implemented.
 
-Grok has no usage meter (its weekly helper opens a TUI): it is admitted on 402/429
-cooldown plus soft_live_ceiling concurrent lanes (default 8). Ultra and PM session
-meters treat a missing 5h row as an idle window when the weekly row is fresh, because
+Grok uses the receipt-based empirical weekly meter in grok_meter, plus provider
+cooldowns; it does not use the retired TUI or a static concurrency ceiling.
+Ultra and PM session meters treat a missing 5h row as an idle window when the weekly row is fresh, because
 the usage endpoint omits windows that are not open.
 
 Damping projects measured burn + (live + 1) * per_lane_rate. It does not
@@ -224,7 +224,10 @@ def _team(config, mod, dial, rows, now, age, refreshed, env):
     accounts = {a['email'] for a in inventory if a['email']}
     reserves = helper.reserved()
     keys = {a: f'claude:{a}:session' for a in accounts if a not in reserves}
-    history = _history(mod.LOG, keys.values())
+    try:
+        history = _history(mod.LOG, keys.values())
+    except FileNotFoundError:
+        history = {key: [] for key in keys.values()}
     meters = {}
     for email, key in keys.items():
         try:
@@ -238,10 +241,24 @@ def _team(config, mod, dial, rows, now, age, refreshed, env):
                 raise MeterUnavailable('team_weekly_sample_unknown')
             if weekly['pct'] >= 100:
                 raise MeterUnavailable('team_weekly_exhausted')
-            if not session or not _fresh(session.get('ts'), now, age) or session['ts'] < refreshed:
+            if session is None:
+                # Provider omits a 5h row for an idle account. A freshly
+                # observed weekly row proves a current zero-use session.
+                session = {'ts': weekly['ts'], 'pct': 0,
+                           'reset': min(weekly['reset'], now + 5 * 3600)}
+            elif not _fresh(session.get('ts'), now, age) or session['ts'] < refreshed:
                 raise MeterUnavailable('team_5h_sample_unknown')
             ts, pct, reset = (session.get(k) for k in ('ts', 'pct', 'reset'))
             burn = _measured(history[key], session, 900) if all(_number(v) for v in (ts, pct, reset)) else None
+            comparable_history = (all(_number(v) for v in (ts, pct, reset)) and
+                                  any(abs(row['reset'] - reset) < 60 and ts - row['ts'] >= 900
+                                      for row in history[key]))
+            if burn is None and not comparable_history and all(_number(v) for v in (ts, pct, reset)):
+                # With less than 15 minutes of same-reset history, use the
+                # observed 5h window average, floored at 15 minutes elapsed.
+                elapsed = ts - (reset - 5 * 3600)
+                if 0 <= elapsed <= 5 * 3600:
+                    burn = pct * 3600 / max(elapsed, 900)
             pace = _pace(ts, pct, reset, burn, now, age)
             pace.update(observed_at=min(ts, weekly['ts']), valid_until=min(reset, weekly['reset']))
             meters[_team_key(email)] = pace
@@ -375,14 +392,8 @@ def refresh(env=None):
     for pool in POOLS:
         try:
             if pool == 'grok':
-                # The installed weekly helper opens a TUI, so no usage meter exists. Grok is
-                # admitted on 402/429 cooldown plus a soft concurrency ceiling until it is fixed.
-                item = configs.get('grok')
-                ceiling = item.get('soft_live_ceiling', 8) if isinstance(item, dict) else None
-                if not isinstance(ceiling, int) or isinstance(ceiling, bool) or ceiling < 1:
-                    raise MeterUnavailable(GROK_UNAVAILABLE)
-                cache['pools'][pool] = {'observed_at': time.time(), 'mode': 'cooldown_only',
-                                        'soft_live_ceiling': ceiling}
+                # Admission computes the current receipt estimate under its lock.
+                cache['pools'][pool] = {'observed_at': time.time(), 'mode': 'receipt_meter'}
                 continue
             item = configs.get(pool)
             if not isinstance(item, dict):
@@ -416,9 +427,11 @@ def refresh(env=None):
 
 
 class Burn:
-    def __init__(self, env, *, now=None):
+    def __init__(self, env, *, now=None, grok_pending=(), grok_names=()):
         self.env = dict(env)
         self.now = now
+        self.grok_pending = grok_pending
+        self.grok_names = grok_names
         self.cache = _path(self.env, "PROXY_BURN_V2_CACHE", "~/.claude/state/proxy-burn-v2-cache.json")
         self.state = _path(self.env, "PROXY_AGENT_STATE_DIR", "~/.cache/proxy-agent")
         self.cooldowns = _path(self.env, "PROXY_BURN_V2_COOLDOWNS", str(self.state / "burn-v2-cooldowns.json"))
@@ -488,24 +501,18 @@ class Burn:
         if pool not in POOLS or isinstance(live, bool) or not isinstance(live, int) or live < 0:
             return False, 'grok_live_unavailable' if pool == 'grok' else 'invalid_pool_or_live'
         try:
-            if pool == 'grok':
-                from grok_meter import pool_cap
-                cap = pool_cap(self.env)
-                if live >= cap:
-                    return False, f'grok_pool_cap live={live} cap={cap}'
             now = self._now()
-            d, age = self._cached(pool, now)
             if pool == 'grok':
-                # Preserve the provider cooldown and existing optional stricter ceiling; launch pace is checked separately from this cache.
-                ceiling = d.get('soft_live_ceiling')
-                if (d.get('mode') != 'cooldown_only' or not _fresh(d.get('observed_at'), now, age)
-                        or not isinstance(ceiling, int) or isinstance(ceiling, bool) or ceiling < 1):
-                    return False, GROK_UNAVAILABLE
+                import grok_meter
                 if any(v > now for v in self._marks(pool).values()):
                     return False, 'grok_cooldown'
-                if live >= ceiling:
-                    return False, f'grok_soft_ceiling live={live} ceiling={ceiling}'
-                return True, f'grok_cooldown_only live={live} ceiling={ceiling}'
+                sample = grok_meter.snapshot(self.env, now, self.grok_pending, self.grok_names)
+                reason = sample.refusal(live)
+                if reason:
+                    return False, reason
+                return True, (f'grok_pace projected={sample.burn + (live + 1) * sample.per_lane_rate:.4f} '
+                              f'budget={sample.budget:.4f}')
+            d, age = self._cached(pool, now)
             if pool == 'sarvam':
                 marks = self._marks(pool)
                 seeded, credit, observed = (d.get(k) for k in ('seeded_at', 'remaining_inr', 'observed_at'))

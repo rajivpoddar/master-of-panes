@@ -378,7 +378,7 @@ def test_continuation_idle_sample_does_not_trigger_new_launch_burst_guard(tmp_pa
                                      per_request_tps=None, warming_up=False)))
     env = {'PROXY_SPARK_THROUGHPUT_CACHE': str(cache), 'PROXY_AGENT_RUN_STATE_DIR': str(tmp_path / 'runs')}
     monkeypatch.setattr(launcher, 'host_gate', lambda _: None)
-    monkeypatch.setattr(launcher, 'Burn', lambda _: Meter())
+    monkeypatch.setattr(launcher, 'Burn', lambda _, **kw: Meter())
     monkeypatch.setattr(launcher, 'live_pools', lambda *a, **k: {'spark': 1})
     monkeypatch.setattr(launcher, 'spark_health', lambda _: lambda _model: True)
     monkeypatch.setattr(launcher, 'spark_limit', lambda _: 10)

@@ -4,8 +4,9 @@ Rajiv C0ALZJHGE49 thread 1794746097.575959 (P0-ONLY gate) and thread 1794851199.
 per-pool horizon; list per-account headroom; P0-ONLY only when the pool burn exceeds the pool budget).
 Rajiv C0ALZJHGE49 ts 1795323839.696369, 2026-11-22: "change the claude team and opencode burn section to tables" (the
 section is now a pipe table; the pool decision and the per-account figures are unchanged).
-Uses the same pool rule as the launcher burn gate (proxy-burn-shadow.py). Not executed by the MoP repair run.
+Shadow pool display and the V2 weekly sample alert are reported alongside each other; V2 owns admission.
 """
+import hashlib
 import importlib.util
 import json
 import tempfile
@@ -92,6 +93,36 @@ def parse(section):
     return rows[0], header, rows[2], [r[0] for r in body], {r[0]: dict(zip(header, r)) for r in body}
 
 
+def test_hourly_alert_reports_only_non_exhausted_accounts_with_weekly_sample_errors(tmp_path, monkeypatch):
+    hc = _composer()
+    accounts = ['old@example.test', 'missing@example.test', 'exhausted@example.test', 'other@example.test']
+    keys = {email: hashlib.sha256(email.encode()).hexdigest() for email in accounts}
+    cache = tmp_path / 'v2.json'
+    cache.write_text(json.dumps({'version': 1, 'generated_at': TS - 90, 'pools': {'claude': {'team_accounts': {
+        keys[email]: {'error': 'team_weekly_sample_unknown' if email != accounts[-1] else 'team_5h_sample_unknown'}
+        for email in accounts}}}}))
+    monkeypatch.setenv('PROXY_BURN_V2_CACHE', str(cache))
+    monkeypatch.setattr(hc, 'claude_account_roster', lambda _: dict.fromkeys(accounts, True))
+    rows = {'claude:old@example.test:weekly': {'pct': 12, 'ts': TS - 720, 'reset': TS + 3600},
+            'claude:exhausted@example.test:weekly': {'pct': 100, 'ts': TS - 720, 'reset': TS + 3600}}
+    text, _ = hc.burn_status(NOW, shadow=FakeShadow(rows=rows))
+    alerts = [line for line in text.splitlines() if line.startswith('Claude team pace alert:')]
+    assert len(alerts) == 2
+    assert 'old@example.test — team_weekly_sample_unknown (weekly sample 12 min old)' in alerts[1]
+    assert 'missing@example.test — team_weekly_sample_unknown (weekly sample missing)' in alerts[0]
+
+
+def test_hourly_alert_ignores_expired_cache_and_never_invents_an_age(tmp_path):
+    hc = _composer()
+    cache = tmp_path / 'v2.json'
+    email = 'old@example.test'
+    key = hashlib.sha256(email.encode()).hexdigest()
+    cache.write_text(json.dumps({'version': 1, 'generated_at': TS - 3601, 'pools': {
+        'claude': {'team_accounts': {key: {'error': 'team_weekly_sample_unknown'}}}}}))
+    assert hc.claude_team_weekly_alerts(TS, {email: True}, {}, cache) == []
+    assert hc.claude_team_weekly_alerts(TS, {email: True}, {}, cache.with_name('missing')) == []
+
+
 class BurnSectionTests(unittest.TestCase):
     def setUp(self):
         self.hc = _composer()
@@ -114,20 +145,20 @@ class BurnSectionTests(unittest.TestCase):
         self.assertEqual(modes, {"Claude": "NORMAL", "Codex": "NORMAL"})
         self.assertEqual(by["Claude pool"]["State"], "OK · routes NORMAL")
         self.assertEqual(by["Codex pool"]["State"], "OK · routes NORMAL")
-        self.assertIn("Claude and Codex only; Grok not metered", head)
+        self.assertIn("Claude and Codex snapshots; Grok estimated from receipts", head)
 
-    def test_claude_pool_over_budget_is_scoped_to_claude(self):
+    def test_claude_shadow_report_shows_over_without_claiming_the_v2_launch_verdict(self):
         over = pool("over_budget", [("a@example.test", detail("over_budget", burn=2.0, budget=1.0))])
         ((_, _, _, _, by), modes) = self._table(claude=over)
-        self.assertEqual(modes, {"Claude": "P0-ONLY", "Codex": "NORMAL"})
-        self.assertEqual(by["Claude pool"]["State"], "OVER · routes P0-ONLY")
+        self.assertEqual(modes, {"Claude": "NORMAL", "Codex": "NORMAL"})
+        self.assertEqual(by["Claude pool"]["State"], "OVER · routes NORMAL")
         self.assertEqual(by["Codex pool"]["State"], "OK · routes NORMAL")
 
-    def test_unknown_pool_is_p0_only_for_its_family(self):
+    def test_unknown_claude_shadow_sample_is_visible(self):
         unknown = pool("unknown", [("a@example.test", detail("unknown", burn=None))])
         ((_, _, _, _, by), modes) = self._table(claude=unknown)
-        self.assertEqual(modes, {"Claude": "P0-ONLY", "Codex": "NORMAL"})
-        self.assertEqual(by["Claude pool"]["State"], "UNKNOWN (deny) · routes P0-ONLY")
+        self.assertEqual(modes, {"Claude": "NORMAL", "Codex": "NORMAL"})
+        self.assertEqual(by["Claude pool"]["State"], "UNKNOWN (deny) · routes NORMAL")
         self.assertIn("UNKNOWN (deny)", by["Claude a@example.test"]["Note"])
 
     def test_pool_with_no_measured_account_shows_n_a_never_zero(self):
@@ -150,28 +181,28 @@ class BurnSectionTests(unittest.TestCase):
         _, modes = self._status(codex=dead)
         self.assertEqual(modes, {"Claude": "NORMAL", "Codex": "P0-ONLY"})
 
-    def test_unbound_pool_is_unknown_and_p0_only(self):
+    def test_unbound_pool_is_unknown_and_codex_is_p0_only(self):
         class NoAccounts(FakeShadow):
             def bindings(self, model, config):
                 raise ValueError("no_accounts")
 
         line, modes = self.hc.burn_status(NOW, snapshot=Path("/x"), config=Path("/x"), shadow=NoAccounts())
-        self.assertEqual(modes, {"Claude": "P0-ONLY", "Codex": "P0-ONLY"})
+        self.assertEqual(modes, {"Claude": "NORMAL", "Codex": "P0-ONLY"})
         _, _, _, names, by = parse(line)
         self.assertEqual(names, ["Claude pool", "Codex pool"])
-        self.assertEqual(by["Claude pool"]["State"], "UNKNOWN (deny) · routes P0-ONLY")
+        self.assertEqual(by["Claude pool"]["State"], "UNKNOWN (deny) · routes NORMAL")
         self.assertEqual(by["Claude pool"]["Note"], "accounts UNKNOWN")
         self.assertEqual(by["Claude pool"]["Burn %/h"], "n/a")
 
-    def test_both_families_denied_names_both(self):
+    def test_shadow_p0_only_action_does_not_claim_to_gate_claude(self):
         over = pool("over_budget", [("a@example.test", detail("over_budget", burn=2.0, budget=1.0))])
         unknown = pool("unknown", [("acct-1", detail("unknown", burn=None))])
         line, modes = self._status(claude=over, codex=unknown)
-        self.assertEqual(modes, {"Claude": "P0-ONLY", "Codex": "P0-ONLY"})
+        self.assertEqual(modes, {"Claude": "NORMAL", "Codex": "P0-ONLY"})
         out = self.hc.compose("1h", NOW, None, {}, [], failures=[], burn=(line, modes))
-        self.assertIn("*ACTIONS (PM):* burn P0-only for Claude and Codex routes", out)
+        self.assertIn("*ACTIONS (PM):* burn P0-only for Codex routes", out)
 
-    def test_check_failure_is_p0_only_for_every_family(self):
+    def test_check_failure_reports_unknown(self):
         class Broken:
             LOG = ""
 
@@ -179,7 +210,7 @@ class BurnSectionTests(unittest.TestCase):
                 raise RuntimeError("boom")
 
         line, modes = self.hc.burn_status(NOW, shadow=Broken())
-        self.assertEqual(modes, {"Claude": "P0-ONLY", "Codex": "P0-ONLY"})
+        self.assertEqual(modes, {"Claude": "NORMAL", "Codex": "P0-ONLY"})
         self.assertIn("UNKNOWN", line)
         # The failure path stays ONE plain line: a half-rendered table would mislead more than it helps.
         self.assertEqual(len(line.splitlines()), 1)
@@ -187,11 +218,11 @@ class BurnSectionTests(unittest.TestCase):
 
     def test_mixed_pool_action_names_only_denied_route(self):
         over = pool("over_budget", [("a@example.test", detail("over_budget", burn=2.0, budget=1.0))])
-        line, modes = self._status(claude=over)
+        line, modes = self._status(codex=over)
         out = self.hc.compose("1h", NOW, None, {}, [], failures=[], burn=(line, modes))
         actions = [l for l in out.splitlines() if l.startswith("*ACTIONS (PM):*")][0]
-        self.assertIn("burn P0-only for Claude routes", actions)
-        self.assertNotIn("Codex routes", actions)
+        self.assertIn("burn P0-only for Codex routes", actions)
+        self.assertNotIn("Claude routes", actions)
         self.assertIn("P0 and scoped rajiv:<ts> overrides and CI/admin exemptions continue", actions)
         # With no Pace table above it, Burn is the post's first (native) table and every row survives unchanged.
         for row in line.splitlines():
@@ -206,15 +237,15 @@ class BurnSectionTests(unittest.TestCase):
         # Display rounds to 2 dp; the decision the helper returned must stand as-is.
         over = pool("over_budget", [("a@example.test", detail("over_budget", burn=1.00001, budget=1.0))])
         ((_, _, _, _, by), modes) = self._table(claude=over)
-        self.assertEqual(modes["Claude"], "P0-ONLY")
+        self.assertEqual(modes["Claude"], "NORMAL")
         self.assertEqual((by["Claude pool"]["Burn %/h"], by["Claude pool"]["Budget %/h"]), ("1.00", "1.00"))
 
-    def test_pool_over_budget_stays_p0_only_even_when_one_account_has_free_headroom(self):
+    def test_over_budget_pool_keeps_each_accounts_headroom_visible(self):
         # The launcher cannot pin a NORMAL launch to the account with headroom, so the POOL decides.
         accounts = [("free@example.test", detail("allow", burn=1.41, budget=2.23)),
                     ("hot@example.test", detail("over_budget", burn=3.53, budget=1.10))]
         ((_, _, _, _, by), modes) = self._table(claude=pool("over_budget", accounts))
-        self.assertEqual(modes["Claude"], "P0-ONLY")
+        self.assertEqual(modes["Claude"], "NORMAL")
         free, hot = by["Claude free@example.test"], by["Claude hot@example.test"]
         self.assertEqual((free["Weekly used"], free["Burn %/h"], free["Budget %/h"], free["Headroom %/h"]),
                          ("10%", "1.41", "2.23", "+0.82"))

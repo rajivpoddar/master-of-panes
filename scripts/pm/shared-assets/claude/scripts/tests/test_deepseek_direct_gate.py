@@ -7,7 +7,7 @@ CTO REVISE of 248ae25b (C0ALZJHGE49 thread 1795597777.761599, ts 1795600640.2614
                lane with a smaller grant; the grant becomes the claude --max-budget-usd (cumulative for a resumed session).
   held       : a started lane that ends with no readable result keeps its reservation HELD (never settled at 0, never at an estimate) until reconcile;
                a lane that never reached its claude spawn is released.
-  cap        : the cap is re-read from proxy-caps.env on every admission; parallel starts cannot exceed it (flock + reservations).
+  admission  : retired count caps do not override available signed-off budget; live exposure is reserved under flock.
 Each case drives the REAL script in a temp state dir (PROXY_AGENT_DSD_STATE_DIR), with the launcher's own process-table stub (PROXY_AGENT_STUB_POOL_LIVE).
 Run: /opt/homebrew/bin/pytest -q -p no:cacheprovider tests/test_deepseek_direct_gate.py
 """
@@ -121,28 +121,28 @@ def test_a_start_and_a_continuation_both_read_the_stop_flag_now(lab):
         launcher.kill()
 
 
-def test_a_continuation_sees_a_cap_lowered_after_the_lane_started(lab):
+def test_a_continuation_ignores_a_retired_count_cap(lab):
     init(lab)
     procs = [fake_launcher(lab[0]) for _ in range(3)]
     try:
         files = [lane_files(lab[0], 'L%d' % i, RESULT) for i in range(3)]
         for i, p in enumerate(procs):
             assert admit(lab, 'L%d' % i, '--pid', str(p.pid), *files[i]).returncode == 0
-        (lab[1] / 'proxy-caps.env').write_text('DEEPSEEK_DIRECT_PROXY_CAP=2\n')  # edited while the lanes run: 2 others already fill it
+        (lab[1] / 'proxy-caps.env').write_text('DEEPSEEK_DIRECT_PROXY_CAP=0\n')
         cont = admit(lab, 'L0', '--continue', '--pid', str(procs[0].pid), *files[0])
-        assert cont.returncode == 75 and 'reason=deepseek_direct_cap' in cont.stdout and '(2 live >= 2)' in cont.stdout
+        assert cont.returncode == 0 and 'others=2' in cont.stdout
     finally:
         for p in procs:
             p.kill()
 
 
-def test_parallel_starts_cannot_exceed_the_cap(lab):
+def test_parallel_starts_reserve_budget_without_a_static_count_cap(lab):
     init(lab)
-    env = {'DEEPSEEK_DIRECT_PROXY_CAP': '8'}
+    env = {'DEEPSEEK_DIRECT_PROXY_CAP': '0'}
     procs = [subprocess.Popen([sys.executable, '-I', str(GATE), 'admit', '--name', 'n%d' % i, '--model', FLASH, '--dry-run', '--hold', '4'],
                               env={**lab[2], **env}, stdout=subprocess.PIPE, text=True) for i in range(10)]
     outs = [(p.communicate()[0], p.returncode) for p in procs]
-    assert sorted(rc for _o, rc in outs) == [0] * 8 + [75] * 2, outs
+    assert sorted(rc for _o, rc in outs) == [0] * 10, outs
     assert ledger_of(lab)['lanes'] == {}  # every hold was released
 
 

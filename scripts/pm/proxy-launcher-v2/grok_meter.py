@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Estimate Grok usage from retained launcher receipts, not the retired TUI."""
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import os
 from pathlib import Path
@@ -16,7 +16,7 @@ WINDOW_START = '2026-12-02T08:46:00Z'
 DEFAULT_TOKENS = 6_000_000
 PLAN = {'premium': 1, 'super': 3.75, 'ultra': 12.5}
 KEYS = ('input_tokens', 'output_tokens', 'cache_read_input_tokens')
-RECEIPT = re.compile(r'^\[([^\]]+)\] (LAUNCH|PROXY_AGENT_USAGE) (.+)$')
+RECEIPT = re.compile(r'^\[([^\]]+)\] (LAUNCH|PROXY_AGENT_USAGE|PROXY_STOP) (.+)$')
 ISSUE = re.compile(r'^\s*ISSUE\s*:\s*#?(\d+)\b', re.I | re.M)
 OVERRIDE = re.compile(r'(?:P0:[0-9]+|rajiv:[0-9]+\.[0-9]+)')
 
@@ -30,7 +30,7 @@ def timestamp(value):
 
 def config(env):
     """Explicit env wins; first file assignment wins. Never source operator data."""
-    keys = {'GROK_PROXY_CAP', 'GROK_WINDOW_START', 'GROK_WEEK_ALLOWANCE_TOKENS', 'GROK_PLAN', 'GROK_DAY_SESSION_CAP'}
+    keys = {'GROK_WINDOW_START', 'GROK_WEEK_ALLOWANCE_TOKENS', 'GROK_PLAN'}
     values = {}
     try:
         path = Path(env.get('HOME') or Path.home()) / '.claude/state/proxy-caps.env'
@@ -48,10 +48,6 @@ def integer(values, key, default, minimum=0):
     if not re.fullmatch(r'[0-9]+', value) or int(value) < minimum:
         raise ValueError(key)
     return int(value)
-
-
-def pool_cap(env):
-    return integer(config(env), 'GROK_PROXY_CAP', 8)
 
 
 def log_dir(env):
@@ -77,6 +73,16 @@ class Session:
     measured: int = 0
     valid: int = 0
     missing: bool = False
+    last_receipt: float = 0
+    stopped: float = 0
+    events: list = field(default_factory=list)
+
+    def tokens_since(self, since):
+        if self.start >= since:
+            return self.tokens
+        later = [value for ts, value in self.events if ts >= since]
+        measured = sum(value for value in later if value is not None)
+        return max(measured, DEFAULT_TOKENS if None in later else 0)
 
     @property
     def tokens(self):
@@ -106,6 +112,15 @@ def sessions(root, since, now, pending):
                     raw_ts, kind, body = match.groups()
                     if kind == 'LAUNCH':
                         active = None
+                    if kind == 'PROXY_STOP':
+                        if active is not None and re.search(r'(?:^|\s)name=' + re.escape(active.lane) + r'(?:\s|$)', body):
+                            try:
+                                ts = timestamp(raw_ts)
+                                if active.start < ts <= now:
+                                    active.stopped = ts
+                            except ValueError:
+                                pass
+                        continue
                     if 'grok' not in body:
                         continue
                     fields = dict(item.split('=', 1) for item in body.split() if '=' in item)
@@ -126,14 +141,19 @@ def sessions(root, since, now, pending):
                         keys = (*KEYS, 'cache_read_tokens') if 'cache_read_tokens' in fields else KEYS
                         if 'unavailable' in body or not any(k in fields for k in keys):
                             active.missing = True
+                            active.events.append((ts, None))
                             continue
                         try:
                             # The V1 and V2 receipts spell cache-read differently. Cache creation is not counted.
                             cache = 'cache_read_input_tokens' if KEYS[2] in fields else 'cache_read_tokens'
-                            active.measured += sum(integer(fields, key, 0) for key in (*KEYS[:2], cache))
+                            value = sum(integer(fields, key, 0) for key in (*KEYS[:2], cache))
+                            active.measured += value
+                            active.events.append((ts, value))
                             active.valid += 1
+                            active.last_receipt = max(active.last_receipt, ts)
                         except ValueError:
                             active.missing = True
+                            active.events.append((ts, None))
         except FileNotFoundError:
             continue  # a retained log was rotated during enumeration
     for start, lane, issue, path in pending:
@@ -149,9 +169,7 @@ class Meter:
     allowance: float
     tokens: int
     sessions: int
-    today: int
-    day_cap: int
-    recent: tuple
+    per_lane_rate: float | None
 
     @property
     def used(self):
@@ -170,15 +188,12 @@ class Meter:
     def budget(self):
         return 100 * HOUR / WEEK
 
-    def cost(self, lane, issue):
-        return 2 if any((lane and lane == old.lane) or (issue and issue == old.issue) for old in self.recent) else 1
-
-    def refusal(self, lane, issue):
-        if self.used > self.linear + 10:
-            return 'grok_pace weekly'
-        if self.today >= self.day_cap or self.today + self.cost(lane, issue) > self.day_cap:
-            return 'grok_pace daily'
-        return ''
+    def refusal(self, live):
+        if self.per_lane_rate is None or self.now <= self.start:
+            return 'grok_pace unavailable: empirical duration missing'
+        projected = self.burn + (live + 1) * self.per_lane_rate
+        return (f'grok_pace over_budget burn={self.burn:.4f} projected={projected:.4f} budget={self.budget:.4f}'
+                if projected > self.budget else '')
 
     def line(self):
         if self.used >= 100:
@@ -193,33 +208,47 @@ class Meter:
                 f'vs budget {self.budget:.2f} %/h, ETA {eta}')
 
 
-def snapshot(env, now=None, pending=()):
+def snapshot(env, now=None, pending=(), live_names=()):
     now = time.time() if now is None else now
     values = config(env)
     start = timestamp(values.get('GROK_WINDOW_START', WINDOW_START))
-    if now >= start:
-        start += int((now - start) // WEEK) * WEEK
-    midnight = datetime.fromtimestamp(now, IST).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    if now < start:
+        raise ValueError('Grok window has not started')
+    start += int((now - start) // WEEK) * WEEK
     allowance = integer(values, 'GROK_WEEK_ALLOWANCE_TOKENS', 520_000_000, 1) * PLAN[values.get('GROK_PLAN', 'premium')]
-    rows = sessions(log_dir(env), min(start, midnight - DAY), now, pending)
+    # Retain the previous week so a long-running session crossing reset keeps
+    # its post-reset receipts, and prior durations seed the first launch.
+    rows = sessions(log_dir(env), start - WEEK, now, pending)
     week = [row for row in rows if row.start >= start]
-    last_lane, last_issue, today = {}, {}, 0
-    for row in rows:
-        previous = max(last_lane.get(row.lane, -float('inf')), last_issue.get(row.issue, -float('inf')))
-        if row.start >= midnight:
-            today += 2 if row.start - previous < DAY else 1
-        last_lane[row.lane] = row.start
-        if row.issue:
-            last_issue[row.issue] = row.start
-    return Meter(now, start, allowance, sum(row.tokens for row in week), len(week), today,
-                 integer(values, 'GROK_DAY_SESSION_CAP', 12), tuple(row for row in rows if now - row.start < DAY))
+    # Recent live sessions provide the primary observed per-lane rate. If no
+    # live lane has usable receipts, convert the 6M/session default using the
+    # mean observed recent session duration (stop or last receipt). Without any
+    # observed duration there is no defensible hourly projection: refuse as
+    # unavailable instead of silently inventing a one-hour session.
+    live_names = set(live_names)
+    recent = [row for row in rows if now - row.start <= DAY]
+    rates = [row.tokens * HOUR / (now - row.start) for row in recent
+             if row.lane in live_names and row.valid and not row.missing and now > row.start]
+    durations = [max(row.stopped, row.last_receipt) - row.start for row in recent
+                 if max(row.stopped, row.last_receipt) > row.start]
+    if not durations:
+        durations = [max(row.stopped, row.last_receipt) - row.start for row in rows
+                     if max(row.stopped, row.last_receipt) > row.start]
+    if rates:
+        tokens_per_hour = sum(rates) / len(rates)
+    elif durations:
+        tokens_per_hour = DEFAULT_TOKENS * HOUR / (sum(durations) / len(durations))
+    else:
+        tokens_per_hour = None
+    return Meter(now, start, allowance, sum(row.tokens_since(start) for row in rows), len(week),
+                 100 * tokens_per_hour / allowance if tokens_per_hour is not None else None)
 
 
-def refusal(env, lane='', issue='', *, p0=False, now=None, pending=()):
-    if p0 or OVERRIDE.fullmatch(env.get('PROXY_AGENT_CAP_OVERRIDE', '')):
-        return ''
+def refusal(env, lane='', issue='', *, p0=False, now=None, pending=(), live=0, live_names=()):
     try:
-        return snapshot(env, now, pending).refusal(lane, issue)
+        if live < 0:
+            raise ValueError('unknown live count')
+        return snapshot(env, now, pending, live_names).refusal(live)
     except (OSError, ValueError, KeyError, OverflowError):
         return 'grok_pace unavailable'
 
@@ -233,7 +262,7 @@ def pace_line(env, now=None):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('command', choices=('line', 'check', 'live', 'cap'))
+    parser.add_argument('command', choices=('line', 'check', 'live'))
     parser.add_argument('--lane', default='')
     parser.add_argument('--brief', default='')
     parser.add_argument('--p0', action='store_true')
@@ -241,28 +270,21 @@ def main():
     args = parser.parse_args()
     if args.command == 'line':
         print(pace_line(os.environ, args.at))
-    elif args.command == 'cap':
-        try:
-            print(pool_cap(os.environ))
-        except (OSError, ValueError):
-            return 75
     else:
         import subprocess
         import sys
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         from proxy_launcher import live_pools
-        if args.command == 'check' and (args.p0 or OVERRIDE.fullmatch(os.environ.get('PROXY_AGENT_CAP_OVERRIDE', ''))):
-            return 0  # the caller still checks hard capacity and cooldown
         try:
-            pending = []
-            live = live_pools(os.environ, grok_pending=pending).get('grok', 0)
+            pending, live_names = [], set()
+            live = live_pools(os.environ, grok_pending=pending, grok_names=live_names).get('grok', 0)
             if live < 0:
                 raise ValueError('unknown Grok reservations')
             if args.command == 'live':
                 print(live)
                 return 0
             brief = Path(args.brief).read_text(errors='replace') if args.brief else ''
-            reason = refusal(os.environ, args.lane, issue_of(brief), pending=pending)
+            reason = refusal(os.environ, args.lane, issue_of(brief), pending=pending, live=live, live_names=live_names)
         except (OSError, ValueError, subprocess.SubprocessError):
             reason = 'grok_pace unavailable'
         if reason:

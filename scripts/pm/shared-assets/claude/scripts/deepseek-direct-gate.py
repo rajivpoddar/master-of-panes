@@ -3,10 +3,10 @@
 
 Why: Rajiv C0ALZJHGE49 thread 1795597777.761599, ts 1795597998.571509 wired direct DeepSeek ("use direct deepseek for this so that we don't hit
 caps"); the $25 bench cap is ts 1795598139.238639. CTO REVISE of 248ae25b (ts 1795600640.261439): paid launches AND continuations are bench-only, behind
-one admission check that reads the CURRENT cap, stop flag and budget. CTO REVISE of a5c85804 (ts 1795603176.516159): budgeting only the spend observed so
+one admission check that reads the CURRENT stop flag and budget. CTO REVISE of a5c85804 (ts 1795603176.516159): budgeting only the spend observed so
 far lets a lane admitted at $24.70 overshoot $25 before the gate runs again, and a killed lane with unreadable usage must never settle at $0.
 
-Everything here runs under ONE flock, so simultaneous starts cannot exceed the cap or the budget.
+Everything here runs under ONE flock, so simultaneous starts cannot exceed the budget.
 
 Every paid SEGMENT (a start, or one continuation) reserves an enforceable maximum at admission:
     worst   the dearest single request a lane can make: a full context window of cache-miss prompt plus the max output, at the peak DeepSeek rate
@@ -31,8 +31,6 @@ Every paid SEGMENT (a start, or one continuation) reserves an enforceable maximu
                budget  no segment of at least the minimum fits in the headroom (above),
                segment_unreconciled  a continuation of a lane whose previous segment ended with no result event (its spend is unknown, so its cumulative cost,
                        and therefore a correct cap for the next segment, is unknown),
-               cap     the OTHER live deepseek-direct lanes already fill the cap. Cap = DEEPSEEK_DIRECT_PROXY_CAP in proxy-caps.env (re-read now),
-                       else the env var of the caller, else 8. A lane that holds a reservation counts from the moment it is admitted. cap 0 = route off.
              On success it prints PROXY_AGENT_DSD_GRANT ... max_budget_usd=<N> and writes N to --grant-file; the launcher fails closed if it cannot read it.
   started    The runner calls it right before it spawns claude. A lane that never got there (a later refusal, a tmux failure) spent nothing and is RELEASED when
              it ends; only a started lane can be held.
@@ -46,12 +44,12 @@ Every paid SEGMENT (a start, or one continuation) reserves an enforceable maximu
              every request): one worst request per such segment is held until reconcile.
   reconcile  Releases a held lane with evidence: --usd <spent> (e.g. from the provider balance), or --charge-reservation (charge the reserve in full); --all
              applies --charge-reservation to every held lane; --clear-cost-basis clears a cost_basis_violation after the table was re-measured.
-  status     JSON: state, cap, lanes with upper bounds, held lanes, exposure.
+  status     JSON: state, lanes with upper bounds, held lanes, exposure.
   init-state Create the state file; --adopt-running records the deepseek-direct lanes already running (unenforced: counted at their stream estimate plus a full
              segment); --ended-jsonl seeds spent_usd with lanes that already ended (exact usage, else held).
   set-stop   Flip the stop flag.
 
-Exit codes: 0 admitted; 75 refused for the cap (capacity: queue/resume later is meaningful); 2 refused for anything else, or a gate failure (fail closed).
+Exit codes: 0 admitted; 75 if live exposure is unreadable (retry later); 2 for other refusals (fail closed).
 
 State dir: ~/.claude/state (PROXY_AGENT_DSD_STATE_DIR overrides, for hermetic runs):
   deepseek-direct-bench.json   {run_id, budget_usd, spent_usd, stop}  (the control file; edit stop by hand or with set-stop)
@@ -82,7 +80,6 @@ import time
 from pathlib import Path
 
 PREFIX = 'deepseek-direct/'
-DEFAULT_CAP = 8
 LOCK_WAIT_S = 30
 # USD per 1M tokens at the PEAK rate (see the docstring): in = cache miss, cache_read = cache hit, out = output.
 RATES = {
@@ -165,20 +162,6 @@ def grace_s():
 
 def floor4(x):
     return math.floor(x * 10000 + 1e-9) / 10000
-
-
-def current_cap():
-    """Read NOW: the caps file first (the daily dial / PM edit it), then the caller's env, then 8. Never a value captured at launch time."""
-    try:
-        with open(state_dir() / 'proxy-caps.env') as fh:
-            for raw in fh:
-                key, _, val = raw.strip().partition('=')
-                if key == 'DEEPSEEK_DIRECT_PROXY_CAP' and val.isdigit():
-                    return int(val)
-    except OSError:
-        pass
-    env = os.environ.get('DEEPSEEK_DIRECT_PROXY_CAP', '')
-    return int(env) if env.isdigit() else DEFAULT_CAP
 
 
 def rate_of(model):
@@ -301,11 +284,11 @@ LANE_CMD = re.compile(r'(?:^|\s)\S*/claude\s+-p\s+--name\s+(\S+)\s+--model\s+(\S
 
 def ps_rows():
     if os.environ.get('PROXY_AGENT_STUB_POOL_LIVE', '') == 'unreadable':
-        raise GateError('cap', '(live count unreadable: fail closed)', rc=75)
+        raise GateError('exposure_unavailable', '(live lane exposure unreadable: fail closed)', rc=75)
     try:
         out = subprocess.check_output(['/bin/ps', '-axo', 'pid=,ppid=,command='], encoding='utf-8', errors='replace', timeout=10)
     except (OSError, subprocess.SubprocessError):
-        raise GateError('cap', '(live count unreadable: fail closed)', rc=75)
+        raise GateError('exposure_unavailable', '(live lane exposure unreadable: fail closed)', rc=75)
     rows = []
     for line in out.splitlines():
         m = PS_LINE.match(line)
@@ -748,9 +731,6 @@ def cmd_admit(a):
                     return refuse('budget', '(headroom %.4f = budget %.2f - spent %.4f - held %.4f - other lanes %.4f - this lane %.4f; a segment needs one worst-case '
                                   'request %.4f + at least %.2f)' % (headroom, budget, spent, held, others, committed, worst, floor_seg))
                 others_n = len([n for n in alive if n != name])
-                cap = current_cap()
-                if others_n >= cap:
-                    return refuse('cap', '(%d live >= %d)' % (others_n, cap), rc=75)
                 reserve = round(grant + worst, 6)
                 k = cc_per_usd(model)
                 cc_budget = floor4(cum_cc + grant * k)
@@ -773,8 +753,8 @@ def cmd_admit(a):
                     existing['reserves'] = list(existing.get('reserves') or []) + [reserve]
                     existing['budgets'] = list(existing.get('budgets') or []) + [cc_budget]
                     existing['started'] = True  # the runner spawns claude right after a continuation admission
-                line = ('PROXY_AGENT_DSD_GATE admitted %s run=%s others=%d cap=%d spent_usd=%.4f held_usd=%.4f other_lanes_usd=%.4f budget_usd=%.2f'
-                        % (base, state['run_id'], others_n, cap, spent, held, others, budget))
+                line = ('PROXY_AGENT_DSD_GATE admitted %s run=%s others=%d spent_usd=%.4f held_usd=%.4f other_lanes_usd=%.4f budget_usd=%.2f'
+                        % (base, state['run_id'], others_n, spent, held, others, budget))
                 grant_line = ('PROXY_AGENT_DSD_GRANT %s segment=%d grant_usd=%.4f reserve_usd=%.4f worst_request_usd=%.4f cc_per_usd=%.4f cum_cc_usd=%.4f max_budget_usd=%.4f'
                               % (base, len((ledger['lanes'].get(name) or {}).get('reserves') or [reserve]), grant, reserve, worst, k, cum_cc, cc_budget))
                 print(line)
@@ -867,7 +847,7 @@ def cmd_status(_a):
             save(state, before, ledger)
         frac = cache_hit_fraction(ledger)
         lanes = [lane_report(n, ln, frac) for n, ln in sorted(alive.items())]
-    print(json.dumps({'state': state, 'cap': current_cap(), 'live_lanes': len(alive), 'lanes_upper_bound_usd': round(reserved, 6), 'held_usd': round(held, 6),
+    print(json.dumps({'state': state, 'live_lanes': len(alive), 'lanes_upper_bound_usd': round(reserved, 6), 'held_usd': round(held, 6),
                       'exposure_usd': round(spent + held + reserved, 6), 'held': ledger.get('held') or {}, 'cost_basis_violation': ledger.get('cost_basis_violation'),
                       'min_cc_ratio_observed': ledger.get('min_cc_ratio'), 'cache_hit_fraction_observed': round(frac, 4), 'lanes': lanes,
                       'settled_recent': (ledger.get('settled') or [])[-8:]}, indent=2, sort_keys=True))

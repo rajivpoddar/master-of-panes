@@ -61,13 +61,13 @@ def test_p0_checks_memory_before_preempting(tmp_path, free, expect_preemption):
     brief = tmp_path / "brief.md"
     brief.write_text("PRIORITY: P0\n")
     run = subprocess.run(
-        ["/bin/bash", str(LAUNCHER), "hd-builder", str(brief), "--cwd", str(tmp_path), "--model", "gpt-6.1-terra"],
-        env={**probe_env(tmp_path, free, "0.00M"), "HOME": str(tmp_path), "CODEX_PROXY_CAP": "1",
+        ["/bin/bash", str(LAUNCHER), "hd-builder", str(brief), "--cwd", str(tmp_path), "--model", "ornith-1.5-35b-a3b"],
+        env={**probe_env(tmp_path, free, "0.00M"), "HOME": str(tmp_path), "SPARK_PROXY_CAP": "1",
              "PROXY_AGENT_STUB_POOL_LIVE": "1", "PROXY_AGENT_PREEMPT": "1", "PROXY_AGENT_SANDBOX": "0",
              "PROXY_AGENT_DISK_MIN_FREE_KIB": "0"},
         capture_output=True, text=True, check=False, timeout=10,
     )
     assert run.returncode == 75, run.stderr
     assert calls.exists() == expect_preemption, run.stderr
-    expected_reason = "(codex pool_cap)" if expect_preemption else "REFUSED reason=MEMORY_PRESSURE free=19 swap_used=0"
+    expected_reason = "(spark pool_cap)" if expect_preemption else "REFUSED reason=MEMORY_PRESSURE free=19 swap_used=0"
     assert expected_reason in run.stderr

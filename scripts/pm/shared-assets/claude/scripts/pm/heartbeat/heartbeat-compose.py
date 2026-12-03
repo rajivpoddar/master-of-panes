@@ -3091,13 +3091,11 @@ def composer_release_sha(current: Path | None = None, source: Path | None = None
 # the hourly shows per-account Claude and Codex burn, budget and signed headroom against a per-pool pacing
 # horizon, then one pool decision. Same snapshot file, horizon config and formulas as the launcher burn gate
 # and the burn dial (proxy-burn-shadow.py). Read-only: no paid calls.
-BURN_SCOPE_NOTE = "Claude and Codex only; Grok not metered"
+BURN_SCOPE_NOTE = "Claude and Codex snapshots; Grok estimated from receipts"
 
 
 def _burn_mode(pool: str, allowed: bool) -> str:
-    """Route mode shown per family. The Claude pool has no burn/pace gate (Rajiv C0ALZJHGE49 thread 1795369444.132999,
-    ts 1795372352.279289, 23 Nov: "drop the P0 gate ... we don't have to track the burn rate for calude proxy accounts"):
-    its routes are always NORMAL; CLAUDE_PROXY_CAP=4 and cliproxy-claude-switch.py --auto govern it. Codex keeps its gate."""
+    """Legacy shadow report mode; V2 independently evaluates live launch pacing."""
     if pool == "claude":
         return "NORMAL"
     return "NORMAL" if allowed else "P0-ONLY"
@@ -3262,6 +3260,35 @@ def _burn_account_cells(name: str, state: str, d: dict, session: str, ts_now: fl
     return [name, state, used, "n/a", "n/a", "n/a", session, resets, f"{age} · {UNKNOWN_DENY}"]
 
 
+def claude_team_weekly_alerts(now: float, roster: dict, rows: dict, cache_path: Path) -> list[str]:
+    """Report named team accounts with a recent, recorded V2 sample failure."""
+    try:
+        cache = json.loads(cache_path.read_text())
+        generated = cache['generated_at']
+        if cache['version'] != 1 or not 0 <= now - generated <= 3600:
+            return []
+        accounts = cache['pools']['claude']['team_accounts']
+        if not isinstance(accounts, dict):
+            return []
+    except (OSError, ValueError, KeyError, TypeError):
+        return []
+
+    alerts = []
+    for email in sorted(roster):
+        key = hashlib.sha256(email.encode()).hexdigest()
+        error = accounts.get(key)
+        if not isinstance(error, dict) or error.get('error') != 'team_weekly_sample_unknown':
+            continue
+        row = rows.get(f'claude:{email}:weekly') or {}
+        pct, reset, ts = row.get('pct'), row.get('reset'), row.get('ts')
+        if isinstance(pct, (int, float)) and pct >= 100 and isinstance(reset, (int, float)) and reset > now:
+            continue  # the account has a known active exhaustion window, not unexplained lost headroom
+        age = (f'{max(0, round((now - ts) / 60))} min old'
+               if isinstance(ts, (int, float)) and not isinstance(ts, bool) and math.isfinite(ts) else 'missing')
+        alerts.append(f'Claude team pace alert: {email} — team_weekly_sample_unknown (weekly sample {age}).')
+    return alerts
+
+
 def burn_status(now: datetime, snapshot: Path = USAGE_SNAPSHOTS, config: Path = PROXY_CONFIG, shadow=None) -> tuple[str, dict[str, str]]:
     """Return (section, modes). section is multi-line; modes maps each route family label to 'NORMAL' or 'P0-ONLY'.
 
@@ -3269,9 +3296,8 @@ def burn_status(now: datetime, snapshot: Path = USAGE_SNAPSHOTS, config: Path = 
     headroom against a per-pool pacing horizon, then ONE pool decision. A family is P0-ONLY only when its
     POOL burn exceeds its USABLE POOL budget (or the pool is exhausted/unmeasurable/has no usable account);
     an exhausted account contributes neither burn nor budget, and a Claude account whose session is capped, stale
-    or unknown keeps its theoretical weekly row but adds nothing to the usable budget (CTO REVISE of 35df934,
-    ts 1794854782.620999). Failure of the check itself sets every family except Claude to P0-ONLY; the Claude pool has no
-    burn gate (23 Nov, Rajiv ts 1795372352.279289) and is always NORMAL.
+    or unknown keeps its theoretical weekly row but adds nothing to the usable budget. Route modes here
+    describe the shadow report; V2 applies its own current launch pacing.
     """
     fail_modes = {label: _burn_mode(pool, False) for label, pool, _ in BURN_MODELS}
     try:
@@ -3345,7 +3371,9 @@ def burn_status(now: datetime, snapshot: Path = USAGE_SNAPSHOTS, config: Path = 
                                       "n/a", "n/a", "n/a", "not in the pool" if not enabled else "enabled, not bound to the pool"])
         head = (f"*Burn:* pace to {' · '.join(pace)}; headroom = budget - burn, %/h; "
                 f"mode is per pool ({BURN_SCOPE_NOTE})")
-        return "\n".join([head, *_pipe_table(BURN_TABLE_HEADER, table)]), modes
+        cache_path = Path(os.environ.get('PROXY_BURN_V2_CACHE') or Path.home() / '.claude/state/proxy-burn-v2-cache.json').expanduser()
+        alerts = claude_team_weekly_alerts(ts_now, roster or {}, rows, cache_path)
+        return "\n".join([head, *_pipe_table(BURN_TABLE_HEADER, table), *alerts]), modes
     except Exception as exc:
         routes = " | ".join(f"{label} routes: {fail_modes[label]}" for label, _, _ in BURN_MODELS)
         return f"*Burn:* {UNKNOWN_DENY} ({type(exc).__name__}) → {routes} ({BURN_SCOPE_NOTE})", fail_modes
@@ -3796,17 +3824,6 @@ ULTRA_THIN_HOURS = 3.0
 ULTRA_RECENT_HOURS = 3.0
 
 
-def _ultra_cap_text(caps_file: Path) -> str:
-    try:
-        for line in caps_file.read_text().splitlines():
-            name, _, value = line.partition("=")
-            if name.strip() == "ULTRA_PROXY_CAP":
-                return value.strip() if re.fullmatch(r"[0-9]+", value.strip()) else "UNKNOWN"
-    except OSError:
-        return "UNKNOWN"
-    return "UNKNOWN"
-
-
 def _ultra_target(used: float, rate: float | None, sampled: float, reset: float | None) -> dict:
     """Target %/h, burn-vs-target verdict and runs-out time for the Ultra route. Same basis as _pace_clause: the horizon is the
     weekly reset and every figure runs from the sample time. Missing input reads UNKNOWN, never a number.
@@ -3843,7 +3860,7 @@ def _ultra_pace_read(now: datetime, snapshot: Path = USAGE_SNAPSHOTS, caps_file:
     Keys: head; unavailable (None, or the reason: no fresh weekly sample / the read failed); else five_hour, weekly_part,
     burn (the prose burn clause), target (the prose target clause), age_hours, used, rate (None = UNKNOWN), hours (baseline
     age), thin, sampled, reset, plus the _ultra_target keys under t."""
-    head = f"Ultra route (dev-scribie, cap {_ultra_cap_text(caps_file or PROXY_CAPS_FILE)})"
+    head = "Ultra route (dev-scribie)"
     try:
         ts_now = now.timestamp()
         latest: dict[str, tuple] = {}
@@ -4003,7 +4020,6 @@ def claude_memory_line(arm: bool, now: datetime) -> str:
 # The launcher's pool (proxy-agent.sh proxy_agent_is_opencode_model): glm-5.3 is explicit --model only, but an explicit GLM run
 # takes a pool slot and shares the cap, so it is counted here (CTO C0ALZJHGE49 thread 1794941233.245629, ts 1794949061.287419).
 OPENCODE_MODELS = ("hy4-flash-free", "deepseek-v4.1-flash", "glm-5.3", "muse-spark-1.3-contributor")
-OPENCODE_CAP_DEFAULT = 2
 OPENCODE_WINDOW_S = 3600
 OPENCODE_FUTURE_SKEW_S = 60  # a stamp this far past "now" is malformed, not a record inside the reporting window
 PROXY_CAPS_FILE = Path.home() / ".claude/state/proxy-caps.env"
@@ -4080,44 +4096,6 @@ def sarvam_line(record: bool = False, py: str = sys.executable or "python3",
         return f"*Sarvam TF:* UNAVAILABLE (unexpected output)"
     body = line[len("Sarvam TF:"):].strip()
     return f"*Sarvam TF:* {body if body else 'UNAVAILABLE (empty line)'}"
-
-
-def opencode_cap(path: Path = PROXY_CAPS_FILE, environ: dict | None = None) -> tuple[int | None, str]:
-    """(effective cap or None, source label), following proxy-agent.sh exactly:
-    1. a NONEMPTY inherited OPENCODE_PROXY_CAP wins over the file. If it is not all digits the launcher enforces no OpenCode cap
-       (proxy_agent_pool_blocked returns "not blocked"), so the effective cap is unestablished: (None, label), never a number;
-    2. otherwise the first terminated `OPENCODE_PROXY_CAP=<digits>` line of the caps file wins (an unterminated final line is
-       skipped by the launcher's `while read` loop, so it is skipped here too);
-    3. otherwise the launcher uses 2. The label says why: key absent, file unreadable, or only invalid values in the file."""
-    env = os.environ if environ is None else environ
-    inherited = env.get("OPENCODE_PROXY_CAP", "")
-    if inherited:
-        if re.fullmatch(r"[0-9]+", inherited):
-            try:
-                return int(inherited), "inherited env OPENCODE_PROXY_CAP"
-            except ValueError:
-                pass
-        return None, "inherited env OPENCODE_PROXY_CAP invalid; launcher enforces no OpenCode cap"
-    try:
-        text = path.read_text(errors="replace")
-    except FileNotFoundError:
-        return OPENCODE_CAP_DEFAULT, "default: key absent, no cap file"
-    except OSError:
-        return OPENCODE_CAP_DEFAULT, "fallback: cap file unreadable"
-    invalid = False
-    for raw in text.split("\n")[:-1]:
-        key, sep, value = raw.partition("=")
-        if not sep or key != "OPENCODE_PROXY_CAP":
-            continue
-        if re.fullmatch(r"[0-9]+", value):
-            try:
-                return int(value), "cap file"
-            except ValueError:
-                pass
-        invalid = True
-    if invalid:
-        return OPENCODE_CAP_DEFAULT, "fallback: cap file value invalid"
-    return OPENCODE_CAP_DEFAULT, "default: key absent"
 
 
 def opencode_live(ps_text: str | None = None) -> dict[str, int]:
@@ -4299,12 +4277,8 @@ def opencode_line(now: datetime, caps: Path = PROXY_CAPS_FILE, root: Path = PROX
                   log: Path = MUSE_EMERGENCY_LOG, ps_text: str | None = None, environ: dict | None = None,
                   snapshot: Path = USAGE_SNAPSHOTS) -> str:
     """The hourly *OpenCode Go:* section: one legend line, then a pipe table (OPENCODE_TABLE_HEADER) with a pool row and one
-    row per OpenCode model. Never raises: each source (cap, live, registrations, Muse log, usage windows) fails independently
+    row per OpenCode model. Never raises: each source (live, registrations, Muse log, usage windows) fails independently
     and reads UNAVAILABLE / UNVERIFIED / PARTIAL for its own cell only, never a confirmed-looking 0."""
-    try:
-        cap, cap_label = opencode_cap(caps, environ)
-    except Exception:
-        cap, cap_label = None, "cap source failed"
     try:
         live = opencode_live(ps_text)
     except (OSError, subprocess.SubprocessError):
@@ -4336,7 +4310,7 @@ def opencode_line(now: datetime, caps: Path = PROXY_CAPS_FILE, root: Path = PROX
         # A manifest that could hide a registration makes every count a lower bound, never a confirmed figure.
         return f"≥{count}" if partial else str(count)
 
-    pool_note = [f"cap {cap} ({cap_label})" if cap is not None else f"cap UNVERIFIED ({cap_label})"]
+    pool_note = []
     if registered is not None and partial:
         pool_note.append(f"registrations PARTIAL, observed minimum ({partial} manifest{'' if partial == 1 else 's'} "
                          "unreadable, undecodable, malformed or missing model/start time)")
@@ -4355,7 +4329,7 @@ def opencode_line(now: datetime, caps: Path = PROXY_CAPS_FILE, root: Path = PROX
         prefix = f"PARTIAL, observed minimum {total}" if malformed else str(total)
         muse_note = (f"Muse selection records logged last 1h: {prefix} ({' · '.join(detail)}; "
                      "selection log only, not proof of use or of no use)")
-    table = [["OpenCode Go pool", live_cell(None), registered_cell(None), used, "; ".join(pool_note)]]
+    table = [["OpenCode Go pool", live_cell(None), registered_cell(None), used, "; ".join(pool_note) or "—"]]
     for model in OPENCODE_MODELS:
         table.append([model, live_cell(model), registered_cell(model), "—",
                       muse_note if model == OPENCODE_MUSE_MODEL else "—"])

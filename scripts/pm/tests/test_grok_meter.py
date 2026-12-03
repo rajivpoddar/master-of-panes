@@ -64,7 +64,7 @@ def test_receipts_sum_tokens_and_default_missing_once_per_session(env):
     write_log(root, 'not-grok', launch(start + 1, 'not-grok', model='gpt-6.2-sol'), start + 1)
     write_log(root, 'old', launch(start - 1, 'old') + usage(start + 1, 'input_tokens=99'), start + 1)
     m = meter.snapshot(env, start + 10)
-    assert (m.tokens, m.sessions) == (12_000_210, 3)
+    assert (m.tokens, m.sessions) == (12_000_309, 3)  # includes post-reset receipt from an older session
 
 
 @pytest.mark.parametrize('plan,multiplier', [('premium', 1), ('super', 3.75), ('ultra', 12.5)])
@@ -82,46 +82,65 @@ def test_plan_pace_eta_and_week_rollover(env, plan, multiplier):
     assert (reset.start, reset.sessions, reset.used, reset.burn) == (start + meter.WEEK, 0, 0, 0)
 
 
-def test_weekly_gate_has_strict_ten_point_slack(env):
-    now = ANCHOR + 84 * H  # exactly 50% of the week
-    env = {**env, 'GROK_WEEK_ALLOWANCE_TOKENS': '1000'}
+def test_empirical_projection_uses_live_receipts_and_linear_budget(env):
+    now, root = ANCHOR + 84 * H, meter.log_dir(env)
+    env = {**env, 'GROK_WEEK_ALLOWANCE_TOKENS': '1000000000'}
+    write_log(root, 'one', launch(now - 2 * H, 'one') +
+              usage(now - H, 'input_tokens=1000000 output_tokens=0 cache_read_input_tokens=0'), now - H)
+    sample = meter.snapshot(env, now, live_names={'one'})
+    assert sample.used == pytest.approx(.1)
+    assert sample.burn == pytest.approx(.1 / 84)
+    assert sample.per_lane_rate == pytest.approx(.05)
+    assert sample.refusal(1) == ''
+    assert 'over_budget' in sample.refusal(12)
+
+
+def test_fallback_uses_observed_session_duration_not_a_fixed_hour(env):
+    now, root = ANCHOR + 12 * H, meter.log_dir(env)
+    write_log(root, 'done', launch(now - 3 * H, 'done') +
+              usage(now - H, 'input_tokens=1') +
+              f'[{stamp(now - H)}] PROXY_STOP name=done rc=0\n', now - H)
+    sample = meter.snapshot(env, now)
+    assert sample.per_lane_rate == pytest.approx(100 * 3_000_000 / sample.allowance)
+    assert meter.snapshot({**env, 'GROK_DAY_SESSION_CAP': '0'}, now).per_lane_rate == sample.per_lane_rate
+    empty = {**env, 'GROK_LOG_DIR': str(root / 'missing')}
+    assert 'duration missing' in meter.refusal(empty, now=now)
+
+
+def test_first_launch_after_weekly_reset_uses_prior_session_duration_only_for_rate(env):
+    reset = ANCHOR + meter.WEEK
     root = meter.log_dir(env)
-    for tokens, expected in ((600, ''), (601, 'grok_pace weekly')):
-        write_log(root, 'one', launch(now - 60, 'one') + usage(now - 1, f'input_tokens={tokens}'), now - 1)
-        assert meter.refusal(env, 'new', now=now) == expected
-
-
-def test_daily_gate_counts_only_today_ist_and_charges_relaunch_twice(env):
-    midnight = meter.timestamp('2026-12-03T00:00:00+05:30')
-    now, root = midnight + H, meter.log_dir(env)
-    write_log(root, 'yesterday', launch(midnight - 1, 'yesterday', '23456'), midnight - 1)
-    write_log(root, 'retry', launch(midnight + 1, 'different-lane', '23456'), midnight + 1)
-    for n in range(9):
-        ts = midnight + 3 + n
-        write_log(root, f'fresh-{n}', launch(ts, f'fresh-{n}') + usage(ts, 'input_tokens=1'), ts)
-    m = meter.snapshot(env, now)
-    assert m.today == 11
-    assert m.cost('fresh-0', '') == m.cost('new-lane', '23456') == 2
-    assert m.cost('new-lane', '') == 1
-    assert m.refusal('new-lane', '') == ''
-    assert m.refusal('fresh-0', '') == 'grok_pace daily'
-    assert meter.refusal({**env, 'GROK_DAY_SESSION_CAP': '11'}, 'new-lane', now=now) == 'grok_pace daily'
+    write_log(root, 'previous-week', launch(reset - 3 * H, 'previous-week') +
+              usage(reset - H, 'input_tokens=12345'), reset - H)
+    env = {**env, 'GROK_WEEK_ALLOWANCE_TOKENS': '1000000000000'}
+    sample = meter.snapshot(env, reset + 60)
+    assert (sample.sessions, sample.tokens, sample.used) == (0, 0, 0)
+    assert sample.per_lane_rate == pytest.approx(100 * 3_000_000 / sample.allowance)
+    assert sample.refusal(0) == ''
+    # A lane launched before reset can issue another receipt after reset.
+    write_log(root, 'cross-reset', launch(reset - 2 * H, 'cross-reset') +
+              usage(reset - H, 'input_tokens=100') + usage(reset + 30, 'input_tokens=200'), reset + 30)
+    sample = meter.snapshot(env, reset + 60)
+    assert sample.tokens == 200
 
 
 def test_pending_admission_counts_once_before_and_after_worker_receipt(env):
     now, root = ANCHOR + H, meter.log_dir(env)
     log = root / 'first.log'
     pending = [(now - 2, 'first', '', log)]
-    assert meter.snapshot(env, now, pending).today == 1
+    assert meter.snapshot(env, now, pending).sessions == 1
     write_log(root, 'first', launch(now - 1, 'first'), now - 1)
-    assert meter.snapshot(env, now, pending).today == 1
+    assert meter.snapshot(env, now, pending).sessions == 1
 
 
 def fresh_cache(env):
     now = time.time()
+    env['GROK_WEEK_ALLOWANCE_TOKENS'] = '1000000000000'
+    write_log(meter.log_dir(env), 'historical', launch(now - 2 * H, 'historical') +
+              usage(now - H, 'input_tokens=1'), now - H)
     Path(env['PROXY_BURN_V2_CACHE']).write_text(json.dumps({
         'version': 1, 'generated_at': now, 'max_age_seconds': 600,
-        'pools': {'grok': {'observed_at': now, 'mode': 'cooldown_only', 'soft_live_ceiling': 8}}}))
+        'pools': {'grok': {'observed_at': now, 'mode': 'receipt_meter'}}}))
 
 
 def evaluate(env, ps='', brief='', continuation=False):
@@ -129,26 +148,24 @@ def evaluate(env, ps='', brief='', continuation=False):
                              ps_text=ps, continuation=continuation)
 
 
-def test_v2_direct_applies_dialed_cap_to_exempt_roles_even_with_override(env):
+def test_v2_grok_ignores_static_caps_for_direct_admission(env):
     fresh_cache(env)
     ps = '314 /usr/bin/claude -p --name other --model grok-4.7(high)\n'
-    assert evaluate(env).model == 'grok-4.7'
-    for override in ('', 'P0:1', 'rajiv:123.456'):
-        d = evaluate({**env, 'PROXY_AGENT_CAP_OVERRIDE': override}, ps)
-        assert d.reasons == (('grok-4.7', 'grok_pool_cap live=1 cap=1'),)
-    assert evaluate({**env, 'GROK_PROXY_CAP': '0'}).model is None
-    assert evaluate({**env, 'GROK_PROXY_CAP': 'unreadable'}).model is None
+    for cap in ('0', '1', 'unreadable'):
+        assert evaluate({**env, 'GROK_PROXY_CAP': cap, 'GROK_DAY_SESSION_CAP': '0',
+                         'PROXY_AGENT_TOTAL_CAP': '0'}, ps).model == 'grok-4.7'
 
 
-def test_v2_day_gate_and_overrides_and_continuation(env):
+def test_v2_direct_and_continuation_both_obey_burn_and_cooldown(env):
     fresh_cache(env)
-    stop = {**env, 'GROK_DAY_SESSION_CAP': '0'}
-    assert evaluate(stop).reasons == (('grok-4.7', 'grok_pace daily'),)
-    assert evaluate(stop, brief='PRIORITY: P0\n').model == 'grok-4.7'
-    assert evaluate({**stop, 'PROXY_AGENT_CAP_OVERRIDE': 'P0:123'}).model == 'grok-4.7'
-    assert evaluate({**stop, 'PROXY_AGENT_CAP_OVERRIDE': 'rajiv:123.456'}).model == 'grok-4.7'
-    assert evaluate({**stop, 'PROXY_AGENT_CAP_OVERRIDE': 'rajiv:invalid'}).model is None
-    assert evaluate(stop, continuation=True).model == 'grok-4.7'
+    stop = {**env, 'GROK_WEEK_ALLOWANCE_TOKENS': '1000'}
+    for continuation in (False, True):
+        result = evaluate(stop, brief='PRIORITY: P0\n', continuation=continuation)
+        assert result.model is None and 'over_budget' in result.reasons[0][1]
+    burn = launcher.Burn(env)
+    burn.record_cooldown('*', 'grok', 30)
+    for continuation in (False, True):
+        assert evaluate(env, continuation=continuation).model is None
 
 
 def test_v2_unreadable_live_count_refuses_admission(env, monkeypatch):
@@ -160,9 +177,9 @@ def test_v2_unreadable_live_count_refuses_admission(env, monkeypatch):
         evaluate(env, None)
 
 
-def test_v2_pending_reservation_enforces_daily_cap_under_admission_lock(env, tmp_path):
+def test_v2_pending_reservation_projects_in_flight_burn(env, tmp_path):
     fresh_cache(env)
-    env = {**env, 'GROK_PROXY_CAP': '8', 'GROK_DAY_SESSION_CAP': '1'}
+    env = {**env, 'GROK_WEEK_ALLOWANCE_TOKENS': '1500000000', 'GROK_PROXY_CAP': '0'}
     root = Path(env['PROXY_AGENT_RUN_STATE_DIR'])
     first = root / 'first/active/token'
     first.parent.mkdir(parents=True)
@@ -173,7 +190,7 @@ def test_v2_pending_reservation_enforces_daily_cap_under_admission_lock(env, tmp
         args = SimpleNamespace(dry_run=False, name=name, token=f'{name}token', out=tmp_path / f'{name}.md')
         return launcher.choose(args, req, env, state / f'{name}.json', allow_preempt=False)
     assert choose('first').model == 'grok-4.7'
-    assert choose('second').reasons == (('grok-4.7', 'grok_pace daily'),)
+    assert 'over_budget' in choose('second').reasons[0][1]
 
 
 def load(name, path, monkeypatch):
@@ -184,7 +201,7 @@ def load(name, path, monkeypatch):
     return mod
 
 
-def test_drain_applies_same_concurrency_and_pace_to_v2_and_legacy_resumes(env, monkeypatch, tmp_path):
+def test_drain_applies_same_pace_to_v2_and_legacy_resumes(env, monkeypatch, tmp_path):
     fresh_cache(env)
     drain = load('grok_test_drain', V2 / 'proxy-queue-drain.py', monkeypatch)
     monkeypatch.setitem(drain._MODS, 'v2', launcher)
@@ -196,13 +213,13 @@ def test_drain_applies_same_concurrency_and_pace_to_v2_and_legacy_resumes(env, m
     ps = '314 1 /usr/bin/claude -p --name other --model grok-4.7(high)\n'
     for owner in ({}, {'launcher_v2': 'shim', 'model_arg': 'grok-4.7'}):
         run.write_text(json.dumps({'name': 'queued', 'model': 'grok-4.7', **owner}))
-        ok, reason = drain.Capacity(ps, env).headroom(entry)
-        assert not ok and ('pool_full:grok' in reason or 'grok_pool_cap' in reason), reason
-        assert drain.Capacity('', env).headroom(entry)[0]
-        daily = {**env, 'GROK_DAY_SESSION_CAP': '0'}
-        ok, reason = drain.Capacity('', daily).headroom(entry)
-        assert not ok and 'grok_pace daily' in reason, reason
-        assert drain.Capacity('', daily).headroom({**entry, 'priority': 'P0', 'issue': 42})[0]
+        caps_zero = {**env, 'GROK_PROXY_CAP': '0', 'PROXY_AGENT_TOTAL_CAP': '0'}
+        assert drain.Capacity(ps, caps_zero).headroom(entry)[0]
+        assert drain.Capacity('', caps_zero).headroom(entry)[0]
+        over = {**caps_zero, 'GROK_WEEK_ALLOWANCE_TOKENS': '1000'}
+        ok, reason = drain.Capacity('', over).headroom(entry)
+        assert not ok and 'grok_pace over_budget' in reason, reason
+        assert not drain.Capacity('', over).headroom({**entry, 'priority': 'P0', 'issue': 42})[0]
     assert drain.Capacity(None, env).headroom(entry) == (False, 'ps_unavailable')
 
 

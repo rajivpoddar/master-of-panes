@@ -1,4 +1,4 @@
-"""Hourly *OpenCode Go:* section: a pipe table with a pool row (cap with its source, plan usage windows) and one row per
+"""Hourly *OpenCode Go:* section: a pipe table with a pool row (plan usage windows and live registrations) and one row per
 OpenCode model (live primary procs, latest-per-name run registrations, Muse selection records).
 
 Rajiv C0ALZJHGE49 ts 1795323839.696369, 2026-11-22: "change the claude team and opencode burn section to tables". The sources
@@ -105,46 +105,6 @@ def usage_row(window, pct=20, ago=600, reset_in=3600, status="ok"):
     return {"key": f"opencode:go:{window}", "status": status, "pct": pct, "ts": NOW.timestamp() - ago,
             "reset": NOW.timestamp() + reset_in}
 
-
-# ---- cap: launcher precedence and source label ----
-
-def test_cap_inherited_env_beats_the_file_and_names_its_source(tmp_path):
-    caps = tmp_path / "caps"
-    caps.write_text("OPENCODE_PROXY_CAP=3\n")
-    assert composer.opencode_cap(caps, {"OPENCODE_PROXY_CAP": "5"}) == (5, "inherited env OPENCODE_PROXY_CAP")
-    # An EMPTY inherited value is not an override: the launcher's `-z "${!_k:-}"` test falls through to the file.
-    assert composer.opencode_cap(caps, {"OPENCODE_PROXY_CAP": ""}) == (3, "cap file")
-
-
-def test_cap_invalid_inherited_value_is_unestablished_not_a_number(tmp_path):
-    caps = tmp_path / "caps"
-    caps.write_text("OPENCODE_PROXY_CAP=3\n")
-    cap, label = composer.opencode_cap(caps, {"OPENCODE_PROXY_CAP": "abc"})
-    assert cap is None and "invalid" in label and "enforces no OpenCode cap" in label
-    assert "abc" not in label  # never echo an inherited value into the report
-
-
-def test_cap_file_is_the_first_valid_line_and_skips_an_unterminated_final_line(tmp_path):
-    caps = tmp_path / "caps"
-    caps.write_text("CODEX_PROXY_CAP=10\nOPENCODE_PROXY_CAP=x\nOPENCODE_PROXY_CAP=4\nOPENCODE_PROXY_CAP=9\n")
-    assert composer.opencode_cap(caps, {}) == (4, "cap file")
-    caps.write_text("OPENCODE_PROXY_CAP=7")  # no trailing newline: the launcher's `while read` loop never processes it
-    assert composer.opencode_cap(caps, {}) == (2, "default: key absent")
-
-
-def test_cap_default_and_fallback_labels(tmp_path):
-    assert composer.opencode_cap(tmp_path / "missing", {}) == (2, "default: key absent, no cap file")
-    caps = tmp_path / "caps"
-    caps.write_text("GROK_PROXY_CAP=6\n")
-    assert composer.opencode_cap(caps, {}) == (2, "default: key absent")
-    caps.write_text("OPENCODE_PROXY_CAP=abc\nOPENCODE_PROXY_CAP=\n")
-    assert composer.opencode_cap(caps, {}) == (2, "fallback: cap file value invalid")
-    unreadable = tmp_path / "caps-dir"
-    unreadable.mkdir()
-    assert composer.opencode_cap(unreadable, {}) == (2, "fallback: cap file unreadable")
-
-
-# ---- live ----
 
 def test_live_counts_only_real_primary_claude_processes_per_opencode_model():
     live = composer.opencode_live(ps(HY4, DEEP, DEEP, GLM, "claude-sonnet-5-5", "grok-4.7", MUSE))
@@ -261,22 +221,9 @@ def test_live_reader_tolerates_invalid_utf8_in_the_process_table(monkeypatch):
 # ---- fixture table (static/stub inputs; one row per CTO-named case) ----
 # Row keys: env (inherited environment), caps (None = no file, "dir" = unreadable path, else file text), runs (ordered manifest
 # writes; a repeated name overwrites, like a later start/resume), log (None = no file, else Muse log lines), ps (live primaries).
-# Expected cells: cap, live, reg, muse.
+# Expected cells: live, reg, muse.
 FIXTURES = [
-    dict(id="inherited-cap-override-beats-file", env={"OPENCODE_PROXY_CAP": "5"}, caps="OPENCODE_PROXY_CAP=3\n",
-         cap="cap 5 (inherited env OPENCODE_PROXY_CAP)"),
-    dict(id="inherited-cap-invalid-is-unverified", env={"OPENCODE_PROXY_CAP": "abc"}, caps="OPENCODE_PROXY_CAP=3\n",
-         cap="cap UNVERIFIED (inherited env OPENCODE_PROXY_CAP invalid; launcher enforces no OpenCode cap)"),
-    dict(id="empty-inherited-cap-falls-through-to-file", env={"OPENCODE_PROXY_CAP": ""}, caps="OPENCODE_PROXY_CAP=4\n",
-         cap="cap 4 (cap file)"),
-    dict(id="unreadable-cap-file-falls-back-to-2", env={}, caps="dir", cap="cap 2 (fallback: cap file unreadable)"),
-    dict(id="inherited-override-wins-over-unreadable-file", env={"OPENCODE_PROXY_CAP": "6"}, caps="dir",
-         cap="cap 6 (inherited env OPENCODE_PROXY_CAP)"),
-    dict(id="absent-key-is-default", env={}, caps="GROK_PROXY_CAP=6\n", cap="cap 2 (default: key absent)"),
-    dict(id="missing-cap-file-is-default", env={}, caps=None, cap="cap 2 (default: key absent, no cap file)"),
-    dict(id="invalid-file-value-is-fallback", env={}, caps="OPENCODE_PROXY_CAP=abc\n",
-         cap="cap 2 (fallback: cap file value invalid)"),
-    dict(id="unterminated-final-cap-line-is-skipped", env={}, caps="OPENCODE_PROXY_CAP=7", cap="cap 2 (default: key absent)"),
+    dict(id="retired-count-cap-is-not-reported", env={"OPENCODE_PROXY_CAP": "0"}, caps="OPENCODE_PROXY_CAP=0\n"),
     dict(id="bad-registrations-are-partial-with-observed-minimum", env={}, caps=None,
          runs=[("px-bad", "{not json"), ("px-nomodel", {"started_at": stamp(60)}),
                ("px-future", {"model": DEEP, "started_at": stamp(-3600)}),
@@ -345,10 +292,10 @@ def test_fixture_table(tmp_path, case):
     live, reg = case.get("live", counts(0)), case.get("reg", counts(0))
     for name in names:
         assert (by[name]["Live now"], by[name]["Registered last 1h"]) == (live[name], reg[name]), name
-    expected_pool_note = case.get("cap", "cap 2 (default: key absent, no cap file)")
+    expected_pool_note = "—"
     if case.get("reg_partial"):
         n = case["reg_partial"]
-        expected_pool_note += (f"; registrations PARTIAL, observed minimum ({n} manifest{'' if n == 1 else 's'} "
+        expected_pool_note = (f"registrations PARTIAL, observed minimum ({n} manifest{'' if n == 1 else 's'} "
                                "unreadable, undecodable, malformed or missing model/start time)")
     assert by[POOL]["Note"] == expected_pool_note
     assert by[MUSE]["Note"] == MUSE_LABEL + case.get("muse", muse_cell(0, 0, 0, "log file absent"))
@@ -381,7 +328,7 @@ def test_section_is_a_pipe_table_with_one_pool_row_then_one_row_per_model(tmp_pa
     live, reg = counts(2, deep=1, muse=1), counts(3, hy4=1, deep=2)
     for name in names:
         assert (by[name]["Live now"], by[name]["Registered last 1h"]) == (live[name], reg[name])
-    assert by[POOL]["Note"] == "cap 3 (cap file)"
+    assert by[POOL]["Note"] == "—"
     assert by[MUSE]["Note"] == MUSE_LABEL + muse_cell(1, 1, 0)
     for banned in BANNED:
         assert banned not in section.lower()
@@ -400,7 +347,7 @@ def test_each_unreadable_source_fails_independently_and_never_reads_zero(monkeyp
     for name in names:
         assert (by[name]["Live now"], by[name]["Registered last 1h"]) == ("UNAVAILABLE", "UNAVAILABLE"), name
     assert by[POOL]["Used"] == "UNAVAILABLE"
-    assert by[POOL]["Note"] == "cap 2 (default: key absent, no cap file)"
+    assert by[POOL]["Note"] == "—"
     assert by[MUSE]["Note"] == MUSE_LABEL + "UNAVAILABLE"
 
 
@@ -417,19 +364,6 @@ def test_a_live_failure_does_not_hide_the_registration_counts(monkeypatch, tmp_p
     assert by[POOL]["Live now"] == by[HY4]["Live now"] == "UNAVAILABLE"
     assert (by[POOL]["Registered last 1h"], by[HY4]["Registered last 1h"], by[DEEP]["Registered last 1h"]) == ("1", "1", "0")
     assert by[MUSE]["Note"] == MUSE_LABEL + muse_cell(0, 0, 0, "log file absent")
-
-
-def test_a_cap_source_failure_reads_unverified_and_leaves_the_other_fields(monkeypatch, tmp_path):
-    def broken_cap(*args, **kwargs):
-        raise RuntimeError("cap source broke")
-
-    monkeypatch.setattr(composer, "opencode_cap", broken_cap)
-    runs = tmp_path / "runs"
-    runs.mkdir()
-    section = render(NOW, caps=tmp_path / "caps", root=runs, log=tmp_path / "muse.log", ps_text=ps(), environ={})
-    _, _, _, by, _ = parse(section)
-    assert by[POOL]["Note"] == "cap UNVERIFIED (cap source failed)"
-    assert (by[POOL]["Live now"], by[POOL]["Registered last 1h"]) == ("0", "0")
 
 
 def test_a_source_failure_in_the_usage_reader_reads_unavailable_not_an_exception(monkeypatch, tmp_path):

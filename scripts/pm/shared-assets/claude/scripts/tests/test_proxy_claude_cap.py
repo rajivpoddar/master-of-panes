@@ -306,14 +306,12 @@ def test_a_dry_run_goes_through_the_same_gate(lab):
     assert admitted.returncode == 0 and 'PROXY_AGENT_DSD_GATE admitted' in admitted.stderr and 'kind=dry-run' in admitted.stderr, admitted.stderr
 
 
-def test_an_explicit_deepseek_direct_model_at_its_cap_is_refused_75_with_its_own_reason(lab):
-    _tmp, home, _ = lab
+def test_an_explicit_deepseek_direct_model_at_the_old_count_limit_can_use_headroom(lab):
     prepare(lab, 'hd-builder')
     env = dsd_lab(lab)
-    done = run(lab, 'hd-builder', 'proxy-test-dsd-cap', DSD, live=0, PROXY_AGENT_STUB_POOL_LIVE='8', **env)
-    assert done.returncode == 75 and 'PROXY_AGENT_REFUSED reason=deepseek_direct_cap' in done.stderr and '(8 live >= 8)' in done.stderr, done.stderr
-    assert 'reason=claude_cap' not in done.stderr and 'reason=ultra_cap' not in done.stderr  # not the team or Ultra pool that refused
-    assert not (home / 'prompt-seen.txt').exists()
+    done = run(lab, 'hd-builder', 'proxy-test-dsd-cap', DSD, live=0,
+               PROXY_AGENT_STUB_POOL_LIVE='8', PROXY_AGENT_DRY_RUN='1', **env)
+    assert done.returncode == 0 and 'PROXY_AGENT_DSD_GATE admitted' in done.stderr, done.stderr
 
 
 VALID_USAGE = {'input_tokens': 1000, 'output_tokens': 200, 'cache_read_input_tokens': 50000, 'cache_creation_input_tokens': 0}
@@ -439,13 +437,11 @@ def test_near_the_ceiling_a_launch_gets_a_smaller_enforced_cap_and_at_the_ceilin
     assert not (home / 'claude-argv.json').exists()
 
 
-def test_deepseek_direct_cap_zero_in_the_caps_file_refuses_an_explicit_deepseek_direct_model(lab):
-    _tmp, home, _ = lab
+def test_deepseek_direct_ignores_the_retired_zero_count_file(lab):
     prepare(lab, 'hd-builder')
     env = dsd_lab(lab, cap_line='DEEPSEEK_DIRECT_PROXY_CAP=0')
-    done = run(lab, 'hd-builder', 'proxy-test-dsd-off', 'deepseek-direct/deepseek-v4-pro', live=0, **env)
-    assert done.returncode == 75 and 'reason=deepseek_direct_cap' in done.stderr and '(0 live >= 0)' in done.stderr, done.stderr
-    assert not (home / 'prompt-seen.txt').exists()
+    done = run(lab, 'hd-builder', 'proxy-test-dsd-off', DSD, live=0, PROXY_AGENT_DRY_RUN='1', **env)
+    assert done.returncode == 0 and 'PROXY_AGENT_DSD_GATE admitted' in done.stderr, done.stderr
 
 
 def test_the_stop_flag_and_a_spent_budget_each_refuse_a_start_2(lab):
@@ -464,7 +460,7 @@ def test_the_launcher_has_one_admission_captures_no_cap_and_enforces_the_grant_o
     src = (SCRIPTS / 'proxy-agent.sh').read_text()
     assert 'DEEPSEEK_DIRECT_PROXY_CAP=%q' not in src and 'proxy_agent_live_count deepseek_direct' not in src  # no cap baked into run.sh, no second counter
     assert 'admit --continue' in src and src.count('python3 -I "$DSD_GATE"') == 2  # start (and dry run) + lane-end settle; run.sh calls the same script for continuations
-    assert re.search(r'deepseek-direct/\*\) return 0;;', src)  # the pool guard and pool_blocked never admit it themselves
+    assert 'if proxy_agent_is_deepseek_direct_id "$id"; then return 0; fi' in src  # only the dedicated bench gate admits the route
     # CTO a5c85804: the reserved maximum is enforced: the start command and the resume command both carry --max-budget-usd, and no grant means no launch.
     assert "printf -- '--max-budget-usd %q ' \"$PA_DSD_BUDGET\"" in src and '$' + '{pa_dsd_budget:+--max-budget-usd "$pa_dsd_budget"} --resume' in src
     assert src.count('--grant-file') == 2 and 'reason=deepseek_direct_no_grant' in src and ' started --name ' in src

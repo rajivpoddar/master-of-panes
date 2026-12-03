@@ -13,4 +13,12 @@ def test_cto_reminder_is_anchored_to_posted_parent_ts():
     assert 'd.datetime.now(d.timezone.utc)+d.timedelta(minutes=5)' not in text
     # Scheduled only through the existing alerts scheduler, with --at derived from the anchor.
     assert '--at "$_AT"' in text
-    assert text.count('alerts-schedule.py') == 1
+    cto_schedule = next(line for line in text.splitlines() if '--at "$_AT"' in line)
+    assert 'alerts-schedule.py' in cto_schedule
+
+
+def test_processing_prompt_requests_pace_not_legacy_count_caps():
+    text = WRAPPER.read_text()
+    reminder = next(line for line in text.splitlines() if '--at "$_PM_AT"' in line)
+    assert 'burn pace, provider cooldowns, physical limits + account switch' in reminder
+    assert '11/11a caps' not in reminder

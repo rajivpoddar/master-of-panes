@@ -993,6 +993,15 @@ def test_ultra_burn_uses_trailing_3h_not_weekly_average(tmp_path):
     assert data['t']['verdict'] == 'ABOVE' and 'runs out' in data['t']['detail']
 
 
+def test_ultra_pace_does_not_report_the_retired_count_cap(tmp_path):
+    now = BASE + 2 * H
+    caps = tmp_path / 'caps.env'
+    caps.write_text('ULTRA_PROXY_CAP=0\n')
+    data = _ultra(tmp_path, [(BASE, ULTRA, 10.0), (now, ULTRA, 12.0)], now)
+    assert data['head'] == 'Ultra route (dev-scribie)'
+    assert data['used'] == 12.0
+
+
 def test_ultra_short_history_uses_oldest_row_and_flags_thin(tmp_path):
     now = BASE + 2 * H
     data = _ultra(tmp_path, [(BASE, ULTRA, 10.0), (now, ULTRA, 12.0)], now)

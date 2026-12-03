@@ -422,24 +422,6 @@ def memory_gate(env, probe=memory_probe):
     return True, detail
 
 
-def caps_file_value(name):
-    try:
-        for line in pre().CAPS_ENV.read_text().splitlines():
-            k, _, v = line.partition('=')
-            if k == name and re.fullmatch(r'[0-9]+', v.strip()):
-                return int(v.strip())
-    except OSError:
-        pass
-    return None
-
-
-def total_cap(env):
-    v = env.get('PROXY_AGENT_TOTAL_CAP', '')
-    if re.fullmatch(r'[0-9]+', v):
-        return int(v)
-    return caps_file_value('PROXY_AGENT_TOTAL_CAP') if caps_file_value('PROXY_AGENT_TOTAL_CAP') is not None else 8
-
-
 def distinct_lanes(lanes):
     """One record per lane name.
 
@@ -458,7 +440,7 @@ def distinct_lanes(lanes):
 
 
 class Capacity:
-    """Live-lane view. headroom() mirrors the launcher's own pool and total checks; the launcher still decides at launch."""
+    """Live-lane view for pacing and physical capacity; launcher decides at launch."""
 
     def __init__(self, ps_text, env, exclude=''):
         self.env, self.ps_text, self.exclude = env, ps_text, exclude
@@ -509,26 +491,23 @@ class Capacity:
         pool = pre().pool_of(pin) if pin else ''
         if pool == 'grok':
             v2 = launcher_v2()
-            pending = []
+            pending, live_names = [], set()
             try:
-                live = v2.live_pools(env, exclude=self.exclude, ps_text=self.ps_text, grok_pending=pending).get('grok', 0)
-                cap = v2.grok_meter.pool_cap(env)
+                live = v2.live_pools(env, exclude=self.exclude, ps_text=self.ps_text,
+                                     grok_pending=pending, grok_names=live_names).get('grok', 0)
             except (OSError, ValueError, subprocess.SubprocessError):
-                return False, 'grok_live_or_cap_unavailable'
+                return False, 'grok_live_unavailable'
             if live < 0:
-                return False, 'grok_live_or_cap_unavailable'
-            if live >= cap:
-                return False, f'pool_full:grok:{live}/{cap}'
+                return False, 'grok_live_unavailable'
             issue = str(entry.get('issue') or '')
-            reason = v2.grok_meter.refusal(env, entry['name'], issue, p0=entry.get('priority') == 'P0', pending=pending)
+            reason = v2.grok_meter.refusal(env, entry['name'], issue, p0=entry.get('priority') == 'P0',
+                                           pending=pending, live=live, live_names=live_names)
             if reason:
                 return False, reason
-        elif pool:
-            cap = pre().pool_cap(pool, self.env)
-            if cap is not None and self.pool_live.get(pool, 0) >= cap:
+        elif pool == 'spark':
+            cap = launcher_v2().spark_limit(env)
+            if self.pool_live.get(pool, 0) >= cap:
                 return False, f"pool_full:{pool}:{self.pool_live.get(pool, 0)}/{cap}"
-        if entry['type'] in CAPPED and self.total_live >= total_cap(self.env):
-            return False, f"total_full:{self.total_live}/{total_cap(self.env)}"
         return True, ('pool:' + pool) if pool else 'unknown_pool'
 
     def took(self, entry):
@@ -1226,7 +1205,7 @@ def drain_feed(trigger, only_name='', dry=False, env=None, ps_text=None, probe=m
     if prs is None or prs >= PR_CAP:
         note(0, 'held', 'pr_cap_unavailable' if prs is None else f'pr_cap {prs}/{PR_CAP}')
         return results
-    say(f"PROXY_QUEUE_FEED trigger={trigger} live={cap.total_live}/{total_cap(env)} prs={prs}/{PR_CAP} memory: {mem_detail}{' DRY' if dry else ''}")
+    say(f"PROXY_QUEUE_FEED trigger={trigger} live={cap.total_live} prs={prs}/{PR_CAP} memory: {mem_detail}{' DRY' if dry else ''}")
     data, why = run_selector(['--limit', str(FEED_CONSIDER)], env, runner)
     if data is None or data.get('status') == 'UNAVAILABLE':
         note(0, 'unavailable', why or str(data.get('reason') or 'selector UNAVAILABLE')[:160])
@@ -1452,9 +1431,9 @@ def live_summary(ps_text, env):
     parts = []
     for pool in sorted(set(cap.pool_live) | {'spark'}):
         n = cap.pool_live.get(pool, 0)
-        c = pre().pool_cap(pool, env)
-        parts.append(f"{pool}={n}/{c if c is not None else '?'}")
-    parts.append(f"total={cap.total_live}/{total_cap(env)}")
+        c = launcher_v2().spark_limit(env) if pool == 'spark' else None
+        parts.append(f"{pool}={n}/{c}" if c is not None else f"{pool}={n}")
+    parts.append(f"total={cap.total_live}")
     return ' '.join(parts)
 
 

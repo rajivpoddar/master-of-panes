@@ -265,7 +265,7 @@ if [ "$_REM" = "disabled" ]; then echo "CTO_REVIEW_REMINDER disabled (Rajiv ts 1
 if [ -n "${TS:-}" ]; then
   _PM_AT=$(python3 -c 'import math,sys,datetime; print(datetime.datetime.fromtimestamp(math.ceil(float(sys.argv[1]))+300, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))' "$TS" 2>/dev/null)
   if [ -n "$_PM_AT" ]; then
-    _PM_REM=$(python3 /Users/rajiv/Downloads/projects/heydonna-app/.claude/skills/alerts-reminder/scripts/alerts-schedule.py --channel C0ALZJHGE49 --thread "$TS" --at "$_PM_AT" --text "<@U0ALEAYCAUT> PM: run Skill(hourly-report-processing) for THIS thread now. Load the skill (don't hand-roll from memory) and work its checklist line by line, incl. 0 pace, 3a review-cap sweep, 3b tooling-blocked dual greens, 7 lane steering, 11/11a caps + account switch. Reply here with every line." 2>&1 | tail -1)
+    _PM_REM=$(python3 /Users/rajiv/Downloads/projects/heydonna-app/.claude/skills/alerts-reminder/scripts/alerts-schedule.py --channel C0ALZJHGE49 --thread "$TS" --at "$_PM_AT" --text "<@U0ALEAYCAUT> PM: run Skill(hourly-report-processing) for THIS thread now. Load the skill (don't hand-roll from memory) and work its checklist line by line, incl. 0 pace, 3a review-cap sweep, 3b tooling-blocked dual greens, 7 lane steering, burn pace, provider cooldowns, physical limits + account switch. Reply here with every line." 2>&1 | tail -1)
     echo "PM_PROCESSING_REMINDER ${_PM_REM:-UNKNOWN} at=$_PM_AT anchor_ts=$TS"
   else
     echo "PM_PROCESSING_REMINDER FAILED: could not compute anchor from ts=$TS"

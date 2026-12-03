@@ -28,57 +28,76 @@ def route(burn, pin):
                   spark_throughput=lambda _: (False, 'disabled'))
 
 
-def test_refresh_does_not_run_installed_grok_tui_and_cooldown_still_wins(tmp_path, monkeypatch):
+def test_refresh_uses_receipt_meter_and_direct_gate_obeys_pace_and_cooldown(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+    import grok_meter
     monkeypatch.setenv('HOME', str(tmp_path))
     monkeypatch.setattr(meter.time, 'time', lambda: NOW)
-    log = tmp_path / 'usage.jsonl'
-    log.touch()
-    probe = tmp_path / '.claude/scripts/grok-weekly-usage.sh'
-    probe.parent.mkdir(parents=True)
-    probe.write_text('#!/bin/bash\nprintf called > "$HOME/grok-tui-started"\n')
-    probe.chmod(0o755)
+    logdir = tmp_path / 'logs'
+    logdir.mkdir()
+    stamp = lambda t: datetime.fromtimestamp(t, timezone.utc).isoformat()
+    receipt = logdir / 'one.log'
+    receipt.write_text(f'[{stamp(NOW-7200)}] LAUNCH name=one model_id=grok-4.7\n'
+                       f'[{stamp(NOW-3600)}] PROXY_AGENT_USAGE model=grok-4.7 input_tokens=1\n')
+    os.utime(receipt, (NOW, NOW))
+    config = tmp_path / 'policy.json'
+    config.write_text(json.dumps({'pools': {'grok': {}}}))
+    burn = fixture_burn(tmp_path)
+    burn.env.update({'HOME': str(tmp_path), 'GROK_LOG_DIR': str(logdir),
+                     'GROK_WEEK_ALLOWANCE_TOKENS': '1000000000000'})
     snapshotter = tmp_path / 'snapshot.py'
     snapshotter.write_text('raise SystemExit(0)\n')
-    config = tmp_path / 'policy.json'
-    config.write_text(json.dumps({'pools': {'grok': {'per_lane_rate': .02}}}))
-    # An otherwise admissible reading from the retired TUI may still be fresh.
-    burn = fixture_burn(tmp_path, grok={'observed_at': NOW, 'valid_until': NOW + 3600,
-                                       'pct': 42, 'burn': .5, 'budget': 58, 'per_lane_rate': .02})
-    unavailable = ((GROK, 'grok_weekly_usage_unavailable'),)
-    assert route(burn, GROK).reasons == unavailable
-    meter.refresh({**burn.env, 'HOME': str(tmp_path), 'PROXY_BURN_V2_CONFIG': str(config),
-                   'PM_BURN_SNAPSHOTTER': str(snapshotter), 'PROXY_BURN_DIAL': str(tmp_path / 'no-dial.py'),
-                   'PROXY_BURN_SNAPSHOT': str(log)})
-    assert not (tmp_path / 'grok-tui-started').exists()
-    assert log.read_text() == ''
-    # Without a usable meter Grok is admitted on cooldown plus a soft concurrency ceiling (default 8).
-    assert json.loads(burn.cache.read_text())['pools']['grok'] == {
-        'observed_at': NOW, 'mode': 'cooldown_only', 'soft_live_ceiling': 8}
+    meter.refresh({**burn.env, 'PROXY_BURN_V2_CONFIG': str(config),
+                   'PM_BURN_SNAPSHOTTER': str(snapshotter), 'PROXY_BURN_DIAL': str(tmp_path / 'none')})
+    assert json.loads(burn.cache.read_text())['pools']['grok']['mode'] == 'receipt_meter'
     assert route(burn, GROK).model == GROK
-    assert burn.check('grok', 7) == (True, 'grok_cooldown_only live=7 ceiling=8')
-    assert burn.check('grok', 8) == (False, 'grok_pool_cap live=8 cap=8')
-    assert meter.Burn({**burn.env, 'GROK_PROXY_CAP': '9'}, now=NOW).check('grok', 8) == (
-        False, 'grok_soft_ceiling live=8 ceiling=8')
+    assert burn.check('grok', 8)[0]  # no static ceiling
+    burn.env['GROK_WEEK_ALLOWANCE_TOKENS'] = '1000'
+    assert 'over_budget' in burn.check('grok', 0)[1]
     burn.record_cooldown('*', 'grok', 30)
-    assert route(burn, GROK).reasons == ((GROK, f'cooldown_until={NOW + 30}'),)
     assert burn.check('grok', 0) == (False, 'grok_cooldown')
 
 
-def test_grok_ceiling_must_be_a_positive_int(tmp_path, monkeypatch):
-    monkeypatch.setenv('HOME', str(tmp_path))
-    monkeypatch.setattr(meter.time, 'time', lambda: NOW)
-    log = tmp_path / 'usage.jsonl'
-    log.touch()
-    snapshotter = tmp_path / 'snapshot.py'
-    snapshotter.write_text('raise SystemExit(0)\n')
-    config = tmp_path / 'policy.json'
-    config.write_text(json.dumps({'pools': {'grok': {'soft_live_ceiling': 0}}}))
+def test_grok_missing_duration_is_unavailable(tmp_path):
     burn = fixture_burn(tmp_path)
-    meter.refresh({**burn.env, 'HOME': str(tmp_path), 'PROXY_BURN_V2_CONFIG': str(config),
-                   'PM_BURN_SNAPSHOTTER': str(snapshotter), 'PROXY_BURN_DIAL': str(tmp_path / 'no-dial.py'),
-                   'PROXY_BURN_SNAPSHOT': str(log)})
-    assert json.loads(burn.cache.read_text())['pools']['grok'] == {'error': 'grok_weekly_usage_unavailable'}
-    assert burn.check('grok', 0) == (False, 'grok_weekly_usage_unavailable')
+    burn.env.update({'HOME': str(tmp_path), 'GROK_LOG_DIR': str(tmp_path / 'empty')})
+    assert 'duration missing' in burn.check('grok', 0)[1]
+
+
+def test_zero_cloud_caps_do_not_gate_any_v2_pool_but_cooldowns_and_spark_do(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+    monkeypatch.setenv('HOME', str(tmp_path))
+    monkeypatch.setattr(meter, '_team_pin', lambda: 'fixture')
+    monkeypatch.setattr(meter.Burn, '_team_exhausted', lambda *_: set())
+    sample = {'observed_at': NOW, 'valid_until': NOW + 600, 'budget': 10, 'burn': .1}
+    simple = {**sample, 'per_lane_rate': .1}
+    windows = {key: sample for key in meter.OC_WINDOWS}
+    team = {**simple, 'team_accounts': {meter._team_key('fixture'): sample}}
+    burn = fixture_burn(tmp_path, codex=simple, ultra=simple, claude=team,
+                        opencode={**simple, 'windows': windows},
+                        sarvam={'observed_at': NOW, 'seeded_at': NOW - 1, 'remaining_inr': 100,
+                                'est_lane_cost_inr': 1, 'reserve_inr': 0})
+    logdir = tmp_path / 'grok'; logdir.mkdir()
+    stamp = lambda t: datetime.fromtimestamp(t, timezone.utc).isoformat()
+    receipt = logdir / 'one.log'
+    receipt.write_text(f'[{stamp(NOW-7200)}] LAUNCH name=one model_id=grok-4.7\n'
+                       f'[{stamp(NOW-3600)}] PROXY_AGENT_USAGE model=grok-4.7 input_tokens=1\n')
+    os.utime(receipt, (NOW, NOW))
+    burn.env.update({'HOME': str(tmp_path), 'GROK_LOG_DIR': str(logdir),
+                     'GROK_WEEK_ALLOWANCE_TOKENS': '1000000000000',
+                     **{k: '0' for k in ('CODEX_PROXY_CAP', 'CLAUDE_PROXY_CAP', 'OPENCODE_PROXY_CAP',
+                                         'GROK_PROXY_CAP', 'SARVAM_PROXY_CAP', 'ULTRA_PROXY_CAP',
+                                         'PROXY_AGENT_TOTAL_CAP')}})
+    models = {'codex': 'gpt-6.1-terra', 'claude': SONNET, 'opencode': OC[0],
+              'grok': GROK, 'sarvam': 'sarvam-glm-5.3', 'ultra': 'ultra/claude-sonnet-5-5'}
+    for pool, model in models.items():
+        assert route(burn, model).model == model, pool
+        burn.record_cooldown('*', pool, 30)
+        assert route(burn, model).model is None, pool
+    spark = Request('claude', 'inkling-2-mini', 1, '', {})
+    decision = decide(spark, burn, {'spark': 1}, lambda _: True, 1,
+                      spark_throughput=lambda _: (True, 'ok'))
+    assert decision.model is None and decision.reasons[0][1] == 'spark_full'
 
 
 def test_refresh_unseeded_sarvam_is_disabled_not_failure(tmp_path, monkeypatch):
@@ -175,7 +194,55 @@ def test_team_measures_5h_not_weekly_then_switches_to_max_verified_headroom(tmp_
     for pin in ('best', 'fits'):
         burn.record_team_cooldown(pin, 60)
     assert burn.check('claude', 0) == (False, 'team_account_exhausted')
+    assert burn.team_rotation_preview(0) == (True, 'team_rotation_available')  # recent window estimate
+    burn.record_team_cooldown('unknown', 60)
     assert burn.team_rotation_preview(0) == (False, 'no_team_account_with_measured_headroom')
+
+
+def test_team_uses_session_average_and_idle_weekly_sample_without_history(tmp_path, monkeypatch):
+    monkeypatch.setenv('HOME', str(tmp_path))
+    pin = tmp_path / '.claude/state/proxy-claude-account-pin'
+    pin.parent.mkdir(parents=True)
+    pin.write_text('fixture')
+    helper = SimpleNamespace(claude_files=lambda **_: [{'email': 'fixture', 'disabled': False}],
+                             reserved=lambda: set(), readback_account=lambda _: True)
+    monkeypatch.setattr(meter, '_switcher', lambda _: helper)
+    mod = SimpleNamespace(LOG=str(tmp_path / 'no-history'), model_pool=lambda _: 'claude',
+                          read_config=lambda _: {}, bindings=lambda *_: ('claude', ['fixture']))
+    rows = {'claude:fixture:weekly': {'ts': NOW, 'pct': 12, 'reset': NOW + 3 * 86400},
+            'claude:fixture:session': {'ts': NOW, 'pct': 8, 'reset': NOW + 2 * 3600}}
+    def sample():
+        return meter._team({'model': 'sonnet'}, mod, SimpleNamespace(CONFIG='unused'), rows, NOW, 600, NOW, {})
+    data = sample()['team_accounts'][meter._team_key('fixture')]
+    assert data['burn'] == pytest.approx(8 / 3)
+    burn = fixture_burn(tmp_path, claude={'per_lane_rate': .1, **sample()})
+    assert burn.check('claude', 0)[0]
+    session = rows.pop('claude:fixture:session')
+    assert sample()['team_accounts'][meter._team_key('fixture')]['burn'] == 0
+    rows['claude:fixture:session'] = session
+    session['reset'] = NOW + 4 * 3600 + 55 * 60
+    assert sample()['team_accounts'][meter._team_key('fixture')]['burn'] == pytest.approx(8 / .25)
+    early = fixture_burn(tmp_path, claude={'per_lane_rate': .1, **sample()})
+    assert early.check('claude', 0)[1].startswith('over_budget ')
+    session['reset'] = NOW + 2 * 3600
+    Path(mod.LOG).write_text(json.dumps({'key': 'claude:fixture:session', 'ts': NOW - 300,
+                                         'pct': 7, 'reset': session['reset']}) + '\n')
+    older = fixture_burn(tmp_path, claude={'per_lane_rate': .1, **sample()})
+    assert older.check('claude', 0)[0]  # five minutes of history in an older window
+    rows['claude:fixture:weekly']['pct'] = 100
+    assert sample()['team_accounts'][meter._team_key('fixture')]['error'] == 'team_weekly_exhausted'
+    rows['claude:fixture:weekly'].update(pct=12, ts=NOW - 601)
+    assert sample()['team_accounts'][meter._team_key('fixture')]['error'] == 'team_weekly_sample_unknown'
+    rows['claude:fixture:weekly'].update(ts=NOW, reset=NOW + 3 * 86400)
+    rows['claude:fixture:session']['reset'] = NOW + 6 * 3600
+    assert sample()['team_accounts'][meter._team_key('fixture')]['error'] == 'pace_history_unavailable'
+    rows['claude:fixture:session']['reset'] = NOW + 2 * 3600
+    rows['claude:fixture:session']['pct'] = 100
+    assert sample()['team_accounts'][meter._team_key('fixture')]['error'] == 'window_exhausted'
+    rows['claude:fixture:session']['pct'] = 8
+    Path(mod.LOG).write_text(json.dumps({'key': 'claude:fixture:session', 'ts': NOW - 1800,
+                                         'pct': 9, 'reset': NOW + 2 * 3600}) + '\n')
+    assert sample()['team_accounts'][meter._team_key('fixture')]['error'] == 'pace_history_unavailable'
 
 
 def test_sarvam_deducts_published_per_token_usage_from_seed_and_402_zeroes(tmp_path, monkeypatch):

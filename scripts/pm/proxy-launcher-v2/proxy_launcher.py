@@ -278,7 +278,7 @@ def pid_live(pid):
         return False
 
 
-def live_pools(env, *, exclude='', ps_text=None, grok_pending=None):
+def live_pools(env, *, exclude='', ps_text=None, grok_pending=None, grok_names=None):
     """Use the same ownership view for drain previews, launch and continuation."""
     if ps_text is None:
         ps_text = capture(['ps', '-axww', '-o', 'pid=,command='], check=True, errors='replace').stdout
@@ -324,6 +324,8 @@ def live_pools(env, *, exclude='', ps_text=None, grok_pending=None):
             continue  # a completed or abandoned reservation can disappear during a preview
         except (OSError, ValueError, TypeError):
             unreadable = True
+    if grok_names is not None:
+        grok_names.update(name for name, pool in lanes.items() if pool == 'grok')
     counts = Counter([*lanes.values(), *(['pm'] * pm)])
     if unreadable:
         counts['grok'] = -1  # an unknown reservation may own a Grok slot; other pools keep their prior behavior
@@ -331,18 +333,12 @@ def live_pools(env, *, exclude='', ps_text=None, grok_pending=None):
 
 
 def evaluate(req, *, env, name='', ps_text=None, offer=True, health=None, rotate=False, continuation=False):
-    meter = Burn(env)
-    pending = []
-    live = live_pools(env, exclude=name, ps_text=ps_text, grok_pending=pending)
-
-    def pace():
-        return grok_meter.refusal(env, env.get('PROXY_AGENT_NAME') or name, grok_meter.issue_of(req.brief),
-                                  p0=req.p0, pending=pending)
-
+    pending, live_names = [], set()
+    live = live_pools(env, exclude=name, ps_text=ps_text, grok_pending=pending, grok_names=live_names)
+    meter = Burn(env, grok_pending=pending, grok_names=live_names)
     return decide(req, meter, live, health or spark_health(env), spark_limit(env),
                   (HOME / '.claude/state/proxy-no-codex').is_file(), offer=offer,
-                  spark_throughput=spark_throughput(env, continuation=continuation), rotate_team=meter.rotate_team if rotate else None,
-                  grok_pace=None if continuation else pace)
+                  spark_throughput=spark_throughput(env, continuation=continuation), rotate_team=meter.rotate_team if rotate else None)
 
 
 def team_rotation_preview(env, *, name='', ps_text=None):
@@ -755,7 +751,7 @@ def stage_job(args, req, model, cwd, out, receipt, launch_env=None):
                'PROXY_AGENT_RUNNING_WAIT_S', 'INKLING_BASE_URL',
                'INKLING_HEALTH_URL', 'SPARK_MODELS_URL', 'SPARK_PROXY_CAP', 'PROXY_PI_BIN', 'PROXY_PI_SERVED_MODEL',
                'PROXY_SPARK_THROUGHPUT_CACHE', 'PROXY_SPARK_MIN_TPS', 'PROXY_BURN_V2_CACHE', 'PROXY_BURN_V2_COOLDOWNS',
-               'GROK_PROXY_CAP', 'GROK_LOG_DIR', 'PROXY_LAUNCHER_QUEUE_REPLAY',
+               'GROK_LOG_DIR', 'GROK_WINDOW_START', 'GROK_WEEK_ALLOWANCE_TOKENS', 'GROK_PLAN', 'PROXY_LAUNCHER_QUEUE_REPLAY',
                'PROXY_LANE_STARTED_AT', 'PROXY_PREDECESSOR', 'PROXY_PREDECESSOR_OUT', 'PROXY_INHERITED_HEAD', 'PROXY_ESCALATIONS',
                'PROXY_AGENT_SHADOW'}}
     job_dir = Path(tempfile.mkdtemp(prefix='proxy-agent-job.'))
