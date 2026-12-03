@@ -313,6 +313,8 @@ def _trusted_env(tmp: str) -> dict:
            "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0"}
     if os.environ.get("GH_TOKEN"):
         env["GH_TOKEN"] = os.environ["GH_TOKEN"]
+    # The classifier runs in a non-git cwd, so gh/REST need an explicit repo for the capture-run lookup (else capture_lookup_unknown; PM fix 2026-12-03).
+    env["GH_REPO"] = env["GITHUB_REPOSITORY"] = DEFAULT_REPO
     return env
 
 
@@ -351,6 +353,16 @@ def _materialize_trusted_classifier(repo_dir: str, tmp: str) -> dict:
     return {"sha": sha_out, "dir": str(tdir), "script": str(Path(tdir, "change_scope.py")), "files": files}
 
 
+def _prefetch_missing_blobs(repo_dir: str, head: str) -> None:
+    """Best-effort: lazy-fetch (via repo_dir's promisor remote) the blobs of head that are missing locally. Failures fall through to the existing dirty/unverified check (fail closed)."""
+    try:
+        tree = subprocess.run(["git", "-C", repo_dir, "ls-tree", "-r", "--object-only", head], capture_output=True, text=True, timeout=120)
+        if tree.returncode == 0 and tree.stdout:
+            subprocess.run(["git", "-C", repo_dir, "cat-file", "--batch-check"], input=tree.stdout, capture_output=True, text=True, timeout=600)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
 def select_e2e_specs(repo_dir: str | None, prev: str, head: str, pr: int | None = None) -> dict:
     """Run the TRUSTED (pinned origin/main) change_scope --select-e2e-specs against a VERIFIED detached checkout of exactly `head` (data only, never executed).
 
@@ -361,6 +373,8 @@ def select_e2e_specs(repo_dir: str | None, prev: str, head: str, pr: int | None 
     try:
         with tempfile.TemporaryDirectory(prefix="paid-round-") as tmp:
             co = str(Path(tmp, "checkout"))
+            # repo_dir may be a blobless partial clone: a --shared clone cannot lazy-fetch, so prefetch the head's missing blobs in repo_dir first (PM fix 2026-12-03; else checkout_not_verified dirty=True).
+            _prefetch_missing_blobs(str(repo_dir), head)
             for cmd in (["git", "clone", "-q", "--no-checkout", "--shared", str(repo_dir), co], ["git", "-C", co, "checkout", "-q", "--detach", head]):
                 step = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
                 if step.returncode:
