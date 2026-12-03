@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Focused proof for the Rajiv 2026-09-26 no-disabled-button product UI rule.
 
-Asserts the verbatim rule reaches every planner/reviewer surface through the
-canonical shared-asset mapping, including the Codex review companion prompts
-resolved exactly as codex-review-companion.mjs loadPromptTemplate resolves
-them, and that each surface names the gate so a reviewer can cite it.
+Asserts the verbatim rule reaches every live planner/reviewer surface (the PM
+plan and code reviewers) through the canonical shared-asset mapping, including
+the Codex review companion prompts resolved exactly as codex-review-companion.mjs
+loadPromptTemplate resolves them, that the managed rule file carries the
+current trimmed wording, and that each surface names the gate so a reviewer can
+cite it. The retired codex-plan-reviewer / codex-code-reviewer / plan-agent
+shared assets are now thin role-guide stubs and are not rule surfaces.
 """
 
 from __future__ import annotations
@@ -28,17 +31,21 @@ RULE = (
     "call out any new `disabled=` on a button that encodes a precondition and require the "
     "error-state pattern instead."
 )
+# The managed rule file carries the trimmed wording (rule 33 pre-trim archive 2026-11-25);
+# the reviewers and companion prompts keep the verbatim RULE above.
+RULE_IN_RULE_FILE = (
+    "UI RULE (Rajiv 2026-09-26): Do not gate actions with disabled buttons. Buttons stay "
+    "enabled; on click, validate and render error state on offending control "
+    "(checkbox/field error styling + inline message) and don't proceed. Only allowed "
+    "disabled state is action's own in-flight/double-submit guard. Plans and reviews must "
+    "call out any new `disabled=` on button that encodes precondition and require "
+    "error-state pattern instead."
+)
 RULE_FILE = "claude/user-rules/33-heydonna-ui-product-rules.md"
 RULE_TARGET = "/Users/rajiv/.claude/rules/33-heydonna-ui-product-rules.md"
 
 # source_path -> (canonical_target, gate phrase the surface must name)
 SURFACES = {
-    "claude/agents/plan-agent.md":
-        ("/Users/rajiv/.claude/agents/plan-agent.md", "No-disabled-button Planning Gate"),
-    "claude/agents/codex-plan-reviewer.md":
-        ("/Users/rajiv/.claude/agents/codex-plan-reviewer.md", "No-disabled-button gate"),
-    "claude/agents/codex-code-reviewer.md":
-        ("/Users/rajiv/.claude/agents/codex-code-reviewer.md", "No-disabled-button gate"),
     "claude/project-agents/pm-plan-reviewer.md":
         ("/Users/rajiv/Downloads/projects/heydonna-app/.claude/agents/pm-plan-reviewer.md",
          "No-disabled-button gate"),
@@ -68,8 +75,9 @@ class RuleFileTests(unittest.TestCase):
         row = entries()[RULE_FILE]
         self.assertEqual(row["canonical_target"], RULE_TARGET)
         body = (SHARED / RULE_FILE).read_text(encoding="utf-8")
-        self.assertIn(RULE, body)
-        self.assertIn("disabled={!agreed}", body)
+        self.assertIn(RULE_IN_RULE_FILE, body)
+        # The trimmed rule file names the forbidden class instead of the old `disabled={!agreed}` example.
+        self.assertIn("`disabled` driven by form validity, missing selections, unchecked consent", body)
         self.assertIn("aria-invalid", body)
         self.assertIn("disabled={isSubmitting}", body)
 
@@ -86,22 +94,20 @@ class AgentSurfaceTests(unittest.TestCase):
                 self.assertIn("33-heydonna-ui-product-rules.md", body)
 
     def test_reviewers_request_changes_and_allow_the_in_flight_guard(self):
-        for src in ("claude/agents/codex-plan-reviewer.md", "claude/agents/codex-code-reviewer.md"):
-            body = (SHARED / src).read_text(encoding="utf-8")
-            self.assertIn("REQUEST_CHANGES and name this gate", body)
-            self.assertIn("disabled={isSubmitting}", body)
         for src in ("claude/project-agents/pm-plan-reviewer.md", "claude/project-agents/pm-code-reviewer.md"):
             body = (SHARED / src).read_text(encoding="utf-8")
             self.assertIn("BLOCKED", body)
             self.assertIn("REQUEST_CHANGES", body)
 
-    def test_code_reviewer_gate_sits_after_the_ui_chrome_gate(self):
-        body = (SHARED / "claude/agents/codex-code-reviewer.md").read_text(encoding="utf-8")
-        chrome = body.index("## UI chrome / layout invariant gate")
-        gate = body.index("## No-disabled-button gate")
-        convex = body.index("## Convex metadata-only transcript artifact boundary gate")
-        self.assertLess(chrome, gate)
-        self.assertLess(gate, convex)
+    def test_code_reviewer_gate_sits_inside_the_product_rule_gates(self):
+        body = (SHARED / "claude/project-agents/pm-code-reviewer.md").read_text(encoding="utf-8")
+        producer = body.index("## Editor save/hydration producer-table gate")
+        product = body.index("## Product-rule gates")
+        gate = body.index("### No-disabled-button gate")
+        outcome = body.index("## Outcome-first proof and REVISE review")
+        self.assertLess(producer, product)
+        self.assertLess(product, gate)
+        self.assertLess(gate, outcome)
 
 
 class CompanionPromptTests(unittest.TestCase):

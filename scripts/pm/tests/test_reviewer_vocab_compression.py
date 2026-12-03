@@ -80,5 +80,36 @@ class BuilderBrief(unittest.TestCase):
         self.assertIn("PROPERTIES: <2-4 precise engineering terms", read("claude/skills/proxy-agent/SKILL.md"))
 
 
+class StaleClauseCorrections(unittest.TestCase):
+    """S1-S4 (CTO ask C0ALZJHGE49 thread 1796323790.788349): reviewers match current rules 56, 40, 42, 43."""
+
+    def test_rule_56_main_ci_cancels_in_progress(self):
+        for src in REVIEWERS:
+            body = read(src)
+            self.assertNotIn("`cancel-in-progress: false`, and a workflow contract test", body, src)
+            self.assertIn("`cancel-in-progress: true` for push-to-main `ci.yml`", body, src)
+
+    def test_rule_40_metering_v2_admission(self):
+        for src in REVIEWERS:
+            body = read(src)
+            self.assertIn("O(1) account admission check", body, src)
+            self.assertIn("Metering v2", body, src)
+
+    def test_rule_42_snapshots_are_gitignored_not_committed(self):
+        for src in REVIEWERS:
+            body = read(src)
+            self.assertNotIn("and regenerate `app/api/chat/support/docs-context.generated.ts`", body, src)
+            self.assertIn("gitignored and regenerated at build (#9302)", body, src)
+
+    def test_rule_43_is_the_24_item_list_without_44px(self):
+        for src in REVIEWERS:
+            body = read(src)
+            self.assertNotIn("17 UX rules", body, src)
+            self.assertNotIn("17 rules", body, src)
+            self.assertNotIn("targets under 44px)", body, src)
+            self.assertIn("24-item rule 43 list", body, src) if "code" in src else self.assertIn("24 items", body, src)
+            self.assertIn("item 8 is RETIRED", body, src)
+
+
 if __name__ == "__main__":
     unittest.main()
