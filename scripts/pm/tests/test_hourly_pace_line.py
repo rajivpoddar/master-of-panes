@@ -419,13 +419,13 @@ def test_fixed_time_table_pins_observation_basis_and_window_binding(tmp_path):
         assert line.startswith('*Pace:* ')
 
 
-def test_hourly_first_line_still_opens_with_the_hourly_marker_and_pace_table_sits_under_it():
-    """pm-hourly-post.sh rejects a body whose first line does not match this pattern, so the table goes under it."""
-    source = (ASSETS / 'pm/heartbeat/heartbeat-compose.py').read_text()
-    assert 'first = f"{mention}*Hourly — {stamp}*" + f" — TL;DR: {tldr}"' in source
-    assert 'lines = [first, *pace_lines, *(burn_line.splitlines() if burn_line else []), *body]' in source
-    first = "<@U0BNFGX2UAX> *Hourly — 07:00 IST* — TL;DR: ok"
-    assert re.match(r'^(<@[A-Z0-9]+> *)?\*Hourly', first)
+def test_hourly_first_line_still_opens_with_the_hourly_marker_and_pace_table_sits_under_it(tmp_path):
+    """pm-hourly-post.sh rejects a body whose first line does not match this pattern, so the table goes under it.
+    Asserted on the composed report (the property), not on the composer's source text: a501e1d6 added memory, Sarvam,
+    OpenCode and Spark lines to the assembly and pinned the old literal."""
+    lines = _composed_three_table_report(tmp_path).splitlines()
+    assert re.match(r'^(<@[A-Z0-9]+> *)?\*Hourly — .+\* — TL;DR: ', lines[0])
+    assert lines[1].startswith('|') and f'| {PACE_HEADER[0]} |' in lines[1]      # the pace table sits directly under it
 
 
 def test_pace_is_wired_for_the_1h_mode_only_and_persists_only_under_the_hourly_claim():
@@ -613,16 +613,13 @@ HOURLY_POST = ASSETS / 'pm-hourly-post.sh'
 
 
 def _split_report(tmp_path, report):
-    """Run the REAL overflow-table splitter embedded in pm-hourly-post.sh (the python3 heredoc between the _SPLIT_PY markers)
-    on a composed report, exactly as the poster does. Returns (parent_text, [reply_text, ...])."""
-    source = HOURLY_POST.read_text(encoding='utf-8')
-    start = source.index("IFS= read -r -d '' _SPLIT_PY <<'PY' || true\n") + len("IFS= read -r -d '' _SPLIT_PY <<'PY' || true\n")
-    code = source[start:source.index('\nPY\n', start)] + '\n'
+    """Run the REAL overflow-table splitter (pm/heartbeat/hourly_table_split.py, called by pm-hourly-post.sh) on a composed
+    report, with the same CLAIM SRC OUT arguments the poster passes. Returns (parent_text, [reply_text, ...])."""
     claim = tmp_path / 'claim'
     claim.mkdir(exist_ok=True)
     src, out = tmp_path / 'report.txt', tmp_path / 'parent.txt'
     src.write_text(report, encoding='utf-8')
-    done = subprocess.run([sys.executable, '-I', '-c', code, str(claim), str(src), str(out)],
+    done = subprocess.run([sys.executable, '-I', str(ASSETS / 'pm/heartbeat/hourly_table_split.py'), str(claim), str(src), str(out)],
                           capture_output=True, text=True, timeout=30)
     assert done.returncode == 0, done.stderr
     count = int(done.stdout.strip())
@@ -646,40 +643,29 @@ def _composed_three_table_report(tmp_path):
     return composer.compose('1h', _at(now), None, {}, [], failures=[], pace=pace, burn=burn, opencode=opencode, spark=spark)
 
 
-def test_pace_burn_and_opencode_tables_each_come_out_as_a_native_slack_table_block(tmp_path):
-    """Rajiv C0ALZJHGE49 thread 1795351517.305319, ts 1795353266.972289: the Burn and OpenCode Go tables rendered as raw pipes.
-    Slack allows ONE native table block per message and the sender renders any later table in a message as plain pipe text,
-    so the poster sends each later table as its own thread reply. All three tables must come out as table blocks, one per
-    message, with the intro line above each kept as text and no pipe-separator text left anywhere."""
+def test_burn_and_opencode_tables_stay_in_the_parent_and_only_other_later_tables_become_native_replies(tmp_path):
+    """Rajiv C0ALZJHGE49 thread 1795488293.729669, ts 1795488682.501089 ("move these tables to the main report rather than a
+    reply to the thread") superseded the one-reply-per-table split of ts 1795353266.972289: the pace, Burn and OpenCode Go tables
+    all stay in the parent (a501e1d6 moved the keep-in-parent decision into hourly_table_split.py). Slack still allows ONE native
+    table block per message, so any OTHER later table still goes out as its own reply, a native table block with its intro above."""
     report = _composed_three_table_report(tmp_path)
     parent, replies = _split_report(tmp_path, report)
-    assert len(replies) == 2
-    messages = [parent, *replies]
+    assert replies == [] and parent == report                      # Burn and OpenCode Go are kept: nothing splits out
+    blocks = _converter_blocks(parent)
+    tables = [b for b in blocks if b['type'] == 'table']
+    assert [_cell_text(c) for c in tables[0]['rows'][0]] == PACE_HEADER     # the first table is the native block
+    assert '*Burn:*' in parent and '*OpenCode Go:*' in parent and '*Spark proxy cap:* 6' in parent
+    assert '```' not in report                                     # still no code fence (ts 1795345746.446959)
 
-    all_blocks = [_converter_blocks(m) for m in messages]
-    for blocks in all_blocks:                                      # one native table per message: Slack would reject two
-        assert [b['type'] for b in blocks].count('table') == 1
-    headers = [[_cell_text(c) for c in next(b for b in blocks if b['type'] == 'table')['rows'][0]] for blocks in all_blocks]
-    assert headers == [PACE_HEADER, list(composer.BURN_TABLE_HEADER), list(composer.OPENCODE_TABLE_HEADER)]
-
-    sections = [b['text']['text'] for blocks in all_blocks for b in blocks if b['type'] == 'section']
-    assert not any('|---|' in s or s.lstrip().startswith('|') for s in sections)   # no raw pipe table text anywhere
-    assert '```' not in report and not any('```' in s for s in sections)           # still no code fence (ts 1795345746.446959)
-    assert '*Spark proxy cap:* 6' in parent                                        # the rest of the report stays in the parent
-    for blocks, intro in ((all_blocks[1], '*Burn:*'), (all_blocks[2], '*OpenCode Go:*')):
-        kinds = [b['type'] for b in blocks]
-        assert kinds.index('table') == 1 and blocks[0]['text']['text'].startswith(intro)   # intro text sits above its table
-    assert '*Burn:*' not in parent and '*OpenCode Go:*' not in parent
-
-    # No content or column change: each table's cells and row order are exactly what the composer produced.
-    burn_table = next(b for b in all_blocks[1] if b['type'] == 'table')
-    assert [_cell_text(c) for c in burn_table['rows'][2]][:3] == ['Claude a@example.test', 'enabled · pinned', '12%']
-    opencode_table = next(b for b in all_blocks[2] if b['type'] == 'table')
-    assert [_cell_text(c) for c in opencode_table['rows'][1]][:3] == ['OpenCode Go pool', '0', '0']
-    assert any(_cell_text(r[0]) == 'hy4-flash-free' for r in opencode_table['rows'])
-    joined = '\n'.join(messages)
-    for line in report.splitlines():                               # every composed line survives in some message
-        assert line in joined, line
+    # A table that is not one of the kept three still becomes one native reply, intro line above it, absent from the parent.
+    extra = '\n'.join([report, '', '*Extra:* intro', *composer._pipe_table(['Item', 'Note'], [['row-a', 'x']])])
+    (tmp_path / 'extra').mkdir()
+    parent2, replies2 = _split_report(tmp_path / 'extra', extra)
+    assert len(replies2) == 1 and '*Extra:*' not in parent2 and '*Burn:*' in parent2
+    reply_blocks = _converter_blocks(replies2[0])
+    assert [b['type'] for b in reply_blocks].count('table') == 1
+    assert reply_blocks[0]['type'] == 'section' and reply_blocks[0]['text']['text'].startswith('*Extra:*')
+    assert not any('|---|' in b['text']['text'] for b in reply_blocks if b['type'] == 'section')
 
 
 def test_splitter_leaves_a_single_table_report_untouched_and_parent_keeps_its_first_line(tmp_path):
@@ -690,9 +676,11 @@ def test_splitter_leaves_a_single_table_report_untouched_and_parent_keeps_its_fi
     three = _composed_three_table_report(tmp_path)
     (tmp_path / 'three').mkdir()
     parent3, replies3 = _split_report(tmp_path / 'three', three)
-    assert len(replies3) == 2
-    # The poster's own first-line gate runs on the parent too: the split must not eat the "*Hourly" header line.
-    assert parent3.splitlines()[0] == three.splitlines()[0]
+    assert replies3 == [] and parent3 == three                     # Burn and OpenCode Go stay in the parent (ts 1795488682.501089)
+    # The poster's own first-line gate runs on the parent too: a split (any other later table) must not eat the "*Hourly" header line.
+    (tmp_path / 'extra').mkdir()
+    parent4, replies4 = _split_report(tmp_path / 'extra', '\n'.join([three, '', '*Extra:* i', *composer._pipe_table(['Item', 'Note'], [['a', 'b']])]))
+    assert len(replies4) == 1 and parent4.splitlines()[0] == three.splitlines()[0]
 
 
 def test_splitter_pages_an_overflow_table_over_the_100_row_block_limit_with_the_header_repeated(tmp_path):
@@ -718,8 +706,9 @@ def test_poster_sends_each_table_reply_in_the_hourly_thread_and_falls_back_only_
     assert '-c C0ALZJHGE49 -t "$TS" -f < "$base.txt"' in source
     assert source.index('hourly-thread-ts --set') < source.index('_table_reply "$_n"')
     # The parent send takes the split body; a splitter problem leaves the full report to go out unsplit, as before.
-    assert '-c C0ALZJHGE49 -f < "$PARENT_BODY"' in source and 'PARENT_BODY=/tmp/heartbeat-1h-post.txt\n' in source
-    assert '|| N_TABLE_REPLIES=0' in source
+    assert '-c C0ALZJHGE49 -f < "$PARENT_BODY"' in source and 'hourly_table_split.py' in source
+    assert 'PARENT_BODY="$REPORT_SRC"' in source and 'PARENT_BODY=/tmp/heartbeat-1h-post.parent.txt' in source
+    assert 'if [ "$SPLIT_RC" -ne 0 ]; then N_TABLE_REPLIES=0; fi' in source
     # Plain-text fallback ONLY on Slack's explicit table rejection (exactly one SLACK_SEND_FAILED line, error=invalid_blocks or
     # invalid_blocks_format). An unreadable response, transport error or any other error is never re-sent (CTO REVISE ts 1795354634.420069).
     fallback = source[source.index('_table_reply() {'):source.index('SEND_RC=0\nSEND_STARTED=1')]
