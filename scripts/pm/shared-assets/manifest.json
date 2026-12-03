@@ -1111,6 +1111,15 @@
       "source_path": "claude/scripts/pm/heartbeat/issue-lifecycle.py"
     },
     {
+      "canonical_target": "/Users/rajiv/.claude/scripts/pm/heartbeat/merge-main-breaker.py",
+      "dependencies": [],
+      "dependency_status": "closed",
+      "mode": 484,
+      "ownership_class": "shared-claude-hourly-heartbeat",
+      "sha256": "627adba3934ca093dbb2a688acf9c6413db34beda7caf986756152d8c74a09ec",
+      "source_path": "claude/scripts/pm/heartbeat/merge-main-breaker.py"
+    },
+    {
       "canonical_target": "/Users/rajiv/.claude/scripts/pm/heartbeat/pm-claude-memory.py",
       "dependencies": [],
       "dependency_status": "closed",
@@ -2610,7 +2619,7 @@
         "path": "~/.codex/skills/codex-stdio-send-message/.git"
       }
     ],
-    "selected_count": 286,
+    "selected_count": 287,
     "source_roots": [
       "~/.claude/dev-slot-rules/22-slot-6-retired.md",
       "~/.claude/dev-slot-rules/22-slot-revati.md",
