@@ -110,10 +110,11 @@ class ReserveGuardTests(unittest.TestCase):
 
     def test_launcher_marks_its_own_helper_call(self):
         launcher = LAUNCHER.read_text(encoding="utf-8")
-        # The launcher also hands over its own pid and out file, so a launch that died before any verdict can be told
+        # The launcher also hands over its own pid, out file and completion file, so a launch that died before any verdict can be told
         # from a running or finished one (phantom 12b rounds, #15486/#15389).
         self.assertRegex(launcher, re.compile(
             r'PROXY_REVIEW_CAP_CALLER=proxy-agent PROXY_REVIEW_CAP_PID="\$\$" PROXY_REVIEW_CAP_OUT="\$\{OUT:-\}" '
+            r'PROXY_REVIEW_CAP_COMPLETION="\$\{JOB_DIR:\+\$JOB_DIR/rc\}" '
             r'python3 -I "\$REVIEW_CAP_HELPER" "\$1" "\$TYPE" "\$ROLE_BRIEF"'))
 
 
