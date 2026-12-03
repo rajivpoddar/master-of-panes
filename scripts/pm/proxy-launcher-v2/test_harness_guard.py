@@ -107,6 +107,18 @@ def test_inkling_and_configured_served_models_nudge(tmp_path, monkeypatch):
     assert not hg.nudge_model('', env)
 
 
+def test_served_model_health_payload_and_failure(monkeypatch):
+    import io
+    import urllib.request
+    monkeypatch.setattr(urllib.request, 'urlopen', lambda url, timeout: io.BytesIO(
+        b'{"data":[{"id":"Spark-Custom"},{"id":"swift-model"}]}'))
+    assert hg.served_models('http://local/v1/models') == {'spark-custom', 'swift-model'}
+    def unavailable(url, timeout):
+        raise OSError('unavailable')
+    monkeypatch.setattr(urllib.request, 'urlopen', unavailable)
+    assert hg.served_models('http://local/v1/models') == set()
+
+
 def test_non_pi_nudge_is_delivered_to_stream_input():
     import io
     import proxy_worker
