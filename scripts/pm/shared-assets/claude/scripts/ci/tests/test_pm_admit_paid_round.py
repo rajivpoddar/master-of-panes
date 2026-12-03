@@ -469,6 +469,57 @@ class TrustedClassifier(unittest.TestCase):
                 os.environ.pop("GH_TOKEN", None)
                 self.assertNotIn("GH_TOKEN", ppr._trusted_env(tmp))
 
+    def test_trusted_env_pins_gh_repo_and_still_forwards_only_gh_token(self):
+        """PM fix 2026-12-03: the classifier runs in a non-git cwd, so gh/REST need an explicit repo (else capture_lookup_unknown)."""
+        host = {"GH_TOKEN": "t0ken", "GH_REPO": "evil/host-repo", "GITHUB_REPOSITORY": "evil/host-repo", "GITHUB_TOKEN": "g", "OPENAI_API_KEY": "k", "MOP_TEST_SECRET": "s"}
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, host, clear=False):
+                env = ppr._trusted_env(tmp)
+        self.assertEqual(env["GH_REPO"], ppr.DEFAULT_REPO)
+        self.assertEqual(env["GITHUB_REPOSITORY"], ppr.DEFAULT_REPO)  # a host-supplied repo never wins
+        self.assertEqual(env["GH_TOKEN"], "t0ken")
+        for leaked in ("GITHUB_TOKEN", "OPENAI_API_KEY", "MOP_TEST_SECRET"):
+            self.assertNotIn(leaked, env)
+        self.assertEqual(env["GH_REPO"], env["GITHUB_REPOSITORY"])
+
+    def test_prefetch_missing_blobs_runs_ls_tree_then_batch_check_and_swallows_git_failures(self):
+        calls = []
+
+        def ok(cmd, **kw):
+            calls.append((cmd, kw.get("input")))
+            return subprocess.CompletedProcess(cmd, 0, "deadbeef\ncafef00d\n" if "ls-tree" in cmd else "", "")
+
+        with mock.patch.object(ppr.subprocess, "run", side_effect=ok):
+            self.assertIsNone(ppr._prefetch_missing_blobs("/repo", B))
+        self.assertIn("ls-tree", calls[0][0])
+        self.assertEqual(calls[1][0][-2:], ["cat-file", "--batch-check"])
+        self.assertEqual(calls[1][1], "deadbeef\ncafef00d\n")  # the head's blob ids are fed to the promisor-lazy-fetching cat-file
+        for exc in (OSError("no git"), subprocess.TimeoutExpired(["git"], 1), subprocess.CalledProcessError(1, ["git"])):
+            with self.subTest(exc=type(exc).__name__), mock.patch.object(ppr.subprocess, "run", side_effect=exc):
+                self.assertIsNone(ppr._prefetch_missing_blobs("/repo", B))  # best effort: never raises
+
+    def test_prefetch_failure_with_dirty_checkout_is_still_unresolved_checkout_not_verified(self):
+        seen = []
+
+        def fake(cmd, **kw):
+            seen.append(cmd)
+            if "ls-tree" in cmd or "--batch-check" in cmd:
+                raise subprocess.TimeoutExpired(cmd, 1)
+            if "status" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, " D missing-blob.ts\n", "")  # blobs absent: checkout is dirty
+            if "rev-parse" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, B + "\n", "")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with mock.patch.object(ppr.subprocess, "run", side_effect=fake):
+            sel = ppr.select_e2e_specs("/repo", A, B, PR)
+        self.assertEqual((sel["status"], sel["reason"]), ("unresolved", "checkout_not_verified"))
+        self.assertIn("dirty=True", sel["detail"])
+        flat = [" ".join(c) for c in seen]
+        self.assertTrue(any("ls-tree" in c for c in flat))  # the prefetch was attempted...
+        self.assertFalse(any("--select-e2e-specs" in c for c in flat))  # ...and the classifier never ran on the unverified checkout
+        self.assertLess(next(i for i, c in enumerate(flat) if "ls-tree" in c), next(i for i, c in enumerate(flat) if "clone" in c))
+
 
 if __name__ == "__main__":
     unittest.main()
