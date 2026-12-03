@@ -3180,11 +3180,9 @@ import os
 deny = ["Bash(git reset --hard*)", "Bash(git restore *)",
         "Bash(gh pr merge *)", "Bash(git push --force*)",
         "Bash(git push -f*)"]
-deny += ["Bash(ssh *localhost*)", "Bash(ssh *127.0.0.1*)", "Bash(ssh *::1*)", "Bash(ssh *0.0.0.0*)",
-         "Bash(ssh *heydonna.local*)", "Bash(ssh *heydonna *)", "Bash(ssh heydonna)", "Bash(ssh *192.168.68.111*)",
-         "Bash(ssh *ProxyCommand*)", "Bash(ssh *LocalCommand*)", "Bash(ssh *PermitLocalCommand*)",
-         "Bash(*ssh *localhost*)", "Bash(*ssh *127.0.0.1*)", "Bash(*ssh *192.168.68.111*)", "Bash(*ssh *heydonna.local*)"]
-# ^ Rajiv ts 1795017876.764629: Remote Login stays on, so ssh back to this Mac is denied (it would run outside the fence).
+# Parse SSH destinations instead of matching loopback in remote commands and forwarding specs.
+keep.append({"matcher": "Bash", "hooks": [{"type": "command",
+             "command": "python3 -I /Users/rajiv/.local/share/master-of-panes/current/scripts/ssh_fence.py", "timeout": 8}]})
 if os.environ.get("HELPER_READONLY") == "1":
     deny += ["Bash(gh run rerun*)", "Bash(gh run cancel*)", "Bash(gh workflow run*)",
              "Bash(gh pr ready*)", "Bash(gh pr close*)", "Bash(gh pr edit*)",

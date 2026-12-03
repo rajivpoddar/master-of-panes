@@ -19,7 +19,7 @@ def policy_for(tmp_path, fence, model="pi/inkling-2-mini"):
     start = SRC.index('HELPER_READONLY="$_HELPER_READONLY" PROXY_AGENT_TYPE_FOR_SANDBOX')
     code = SRC[start:].split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
     dest = tmp_path / "settings.json"
-    result = subprocess.run([sys.executable, "-I", "-", str(tmp_path / "no-project-settings"), str(dest), str(fence), model],
+    result = subprocess.run([sys.executable, "-I", "-", str(tmp_path / "no-project-settings"), str(dest), str(fence), model, "claude"],
                             input=code, text=True, check=True, capture_output=True,
                             env={**os.environ, "HELPER_READONLY": "0", "PROXY_AGENT_TYPE_FOR_SANDBOX": "claude"})
     return dest, result.stdout.strip()
@@ -142,10 +142,11 @@ with socket.create_connection(("127.0.0.1", int(port)), timeout=2) as conn:
         assert Path(protected.name).read_bytes() == b""
 
 
-def test_ssh_back_to_this_mac_is_denied(tmp_path):
-    deny = json.loads(settings_for(tmp_path, 1).read_text())["permissions"]["deny"]
-    for target in ("localhost", "127.0.0.1", "heydonna.local", "192.168.68.111"):
-        assert f"Bash(ssh *{target}*)" in deny
+def test_ssh_fence_installed_without_loopback_globs(tmp_path):
+    settings = json.loads(settings_for(tmp_path, 1).read_text())
+    assert not any("ssh " in rule for rule in settings["permissions"]["deny"])
+    assert any("scripts/ssh_fence.py" in hook["command"]
+               for group in settings["hooks"]["PreToolUse"] for hook in group["hooks"])
 
 
 def test_runner_resolves_gh_token_at_run_time_and_never_writes_it():

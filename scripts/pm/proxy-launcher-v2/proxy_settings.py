@@ -44,6 +44,7 @@ def shared_hooks():
     fence_cmd = shlex.join(['bash', '-c', 'if [ -f "$1" ]; then python3 -I "$1" hook; [ "$?" = 2 ] && exit 2; fi; exit 0',
                           '_', helper('proxy-fence.py')])
     hooks.append(hook('Bash', fence_cmd))
+    hooks.append(hook('Bash', shlex.join(['python3', '-I', str(HOME / '.local/share/master-of-panes/current/scripts/ssh_fence.py')])))
     return hooks
 
 
@@ -51,10 +52,7 @@ def settings(job, env, brief, log):
     tmp = Path(job['dir'])
     pi = job['model'] == 'pi/' + INK
     native = job['model'] == INK and env.get('PROXY_AGENT_INKLING_FENCE') == '1'
-    deny = ['git reset --hard*', 'git restore *', 'gh pr merge *', 'git push --force*', 'git push -f*',
-            'ssh *localhost*', 'ssh *127.0.0.1*', 'ssh *::1*', 'ssh *0.0.0.0*', 'ssh *heydonna.local*',
-            'ssh *heydonna *', 'ssh heydonna', 'ssh *192.168.68.111*', 'ssh *ProxyCommand*', 'ssh *LocalCommand*',
-            'ssh *PermitLocalCommand*', '*ssh *localhost*', '*ssh *127.0.0.1*', '*ssh *192.168.68.111*', '*ssh *heydonna.local*']
+    deny = ['git reset --hard*', 'git restore *', 'gh pr merge *', 'git push --force*', 'git push -f*']
     if any(marker in job['name'] for marker in ('heartbeat', 'hourly')) or re.match(r'^MODE:\s*(heartbeat|hourly)\b', first_line(brief), re.I):
         deny += ['gh run rerun*', 'gh run cancel*', 'gh workflow run*', 'gh pr ready*', 'gh pr close*', 'gh pr edit*',
                  '*pm-admit-ci.sh*', 'git push*']
