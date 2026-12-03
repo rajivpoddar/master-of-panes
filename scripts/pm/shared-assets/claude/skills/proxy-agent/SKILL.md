@@ -24,7 +24,7 @@ Supersedes the earlier THREE-levels text and the PLAN/TOP/REVIEW/MID/LIGHT/BUILD
 The PM runs on direct Claude because PM quality degrades behind cliproxy. In-process subagents always share the PM's endpoint, so they bill Claude. A proxy agent is a separate `claude -p` process pointed at CLIProxyAPI (127.0.0.1:8317), which routes to Claude, Codex, Grok and OpenCode Go accounts. Prompt caching works there because session-affinity was turned on 2026-11-08.
 
 ## Launch (always Bash `run_in_background: true`)
-1. Write the brief to a file with the **Write tool**, never a heredoc in the launch command. PM hooks scan Bash text: for example, a brief that mentions an issue-create command gets blocked. The brief must be complete and one-shot, and it keeps the agent's usual header contract, e.g. hd-planner / hd-builder (pm-hotfix is a compatibility shim) / `ISSUE:` / `PR:` / `PLAN:` / `SPECIALIST:`.
+1. Write the brief to a file with the **Write tool**, never a heredoc in the launch command. PM hooks scan Bash text: for example, a brief that mentions an issue-create command gets blocked. The brief must be complete and one-shot, and it keeps the agent's usual header contract, e.g. hd-planner / hd-builder (pm-hotfix is a compatibility shim) / `ISSUE:` / `PR:` / `PLAN:` / `SPECIALIST:`. hd-builder briefs also carry one line `PROPERTIES: <2-4 precise engineering terms for this issue>` (terms from the HeyDonna Vocabulary Contract in .claude/agent-guides/hd-builder.md, e.g. wire-contract parity, real-producer proof, fenced CAS write, idempotent replay, fail-closed missing evidence, crash-restart lineage).
 2. Launch it:
    ```bash
    PROXY_AGENT_NAME=proxy-<short-task> PROXY_AGENT_OUT_DIR=<scratchpad>/proxy \
