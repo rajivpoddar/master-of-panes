@@ -321,11 +321,21 @@ def pool_status(pool, accounts, rows, now, horizons=None):
 def read_config(path):
     # Parse YAML with macOS Ruby's standard library; project no dependency on PyYAML.
     code = '''require "psych"; require "json"; d=Psych.safe_load(File.read(ARGV[0]), permitted_classes: [], aliases: false); puts JSON.generate(d)'''
-    p = subprocess.run(['/usr/bin/ruby', '-e', code, path], capture_output=True, text=True, timeout=5, check=True)
+    try:
+        p = subprocess.run(['/usr/bin/ruby', '-e', code, path], capture_output=True, text=True, timeout=5, check=True)
+    except subprocess.TimeoutExpired:
+        # A slow Ruby start must not abort the caller: reuse this process's last good parse.
+        if path in _LAST_GOOD_CONFIG:
+            return _LAST_GOOD_CONFIG[path]
+        raise
     data = json.loads(p.stdout)
     if not isinstance(data, dict):
         raise ValueError('bad_config')
+    _LAST_GOOD_CONFIG[path] = data
     return data
+
+
+_LAST_GOOD_CONFIG = {}
 
 
 def model_pool(model):

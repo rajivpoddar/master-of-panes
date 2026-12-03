@@ -285,9 +285,17 @@ def _subscription(pool, config, mod, dial, rows, now, age):
         key = config.get('weekly_key')
         if not isinstance(key, str) or not key:
             raise MeterUnavailable('weekly_key_missing')
-        d = mod.account_detail(key, rows, 'claude', now, mod.load_horizons())
+        # Ultra paces to its own 'ultra' horizon when one is still future (Rajiv
+        # C0ALZJHGE49 1796275424.301819); otherwise it keeps the 'claude' horizon.
+        horizons = mod.load_horizons()
+        ultra_horizon = mod.active_horizon('ultra', horizons, now)
+        d = mod.account_detail(key, rows, 'claude' if ultra_horizon is None else 'ultra', now, horizons)
         ts, burn, budget = d.get('ts'), d.get('burn'), d.get('budget')
         valid_until = min(session_reset, d.get('reset') or 0)
+        if ultra_horizon is not None:
+            # Expire the cache entry at the horizon, like the codex branch, so the
+            # next refresh publishes the ordinary weekly budget after it.
+            valid_until = min(valid_until, ultra_horizon)
         if d.get('decision') not in ('allow', 'over_budget'):
             raise MeterUnavailable('weekly_pace_unavailable')
     else:
@@ -417,7 +425,8 @@ def refresh(env=None):
             cache['pools'][pool] = data
         except MeterUnavailable as exc:
             cache['pools'][pool] = {'error': str(exc)}
-        except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RuntimeError):
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RuntimeError,
+                subprocess.SubprocessError):
             cache['pools'][pool] = {'error': 'usage_unavailable'}
     cache['generated_at'] = time.time()
     _atomic(cache_path, cache)
