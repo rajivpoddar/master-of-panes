@@ -135,6 +135,8 @@ def nudge_model(model, env):
         return False
     if name.startswith(('pi/', 'inkling-2-mini')) or name in configured:
         return True
+    if name.startswith(('claude-', 'gpt-')):
+        return False  # hosted builder ids are never served by the Spark; skip the 1s /v1/models probe
     urls = {env.get('SPARK_MODELS_URL') or 'http://192.168.68.114:18120/v1/models',
             env.get('INKLING_HEALTH_URL') or 'http://192.168.68.114:18120/v1/models'}
     swift = env.get('SWIFT_QWEN38_SPARK_BASE_URL')

@@ -3815,6 +3815,9 @@ def _pace_table_lines(resolved: list[tuple], extra_rows: list | tuple = (), extr
 # 1795576437.379619, ts 1795590119.110289, 25 Nov: "set the cap to 4 initially and measure the burn rate in hourlies").
 # usage-snapshot.py logs it as claude:ultra-<login>:session|weekly, so its numbers never mix into the team pool rows.
 # The line is plain prose under the pace table (not a fold prefix: no bullet, no leading space, * or _) and never shows the login.
+# One display label for the Ultra route (Rajiv C0ALZJHGE49 thread 1796321235.734069, ts 1796321820.737489: rpoddar@gmail is the Ultra
+# account, dev-scribie parked). Display name only; the login e-mail never reaches the report.
+ULTRA_ROUTE_HEAD = "Ultra route (rpoddar)"
 ULTRA_PACE_ROW = re.compile(r"^claude:ultra-[^\s:]+:(?P<window>session|weekly)$")
 # 25 Nov (Rajiv D0AMF0XE6TS thread 1795576437.379619, ts 1795596913.805979): the Ultra line reports burn AND target/ETA. The target
 # and ETA use the Pace rows' method (observation-time basis, weekly reset as the horizon). Whole-percent steps dominate a short
@@ -3876,7 +3879,7 @@ def _ultra_pace_read(now: datetime, snapshot: Path = USAGE_SNAPSHOTS, caps_file:
     Keys: head; unavailable (None, or the reason: no fresh weekly sample / the read failed); else five_hour, weekly_part,
     burn (the prose burn clause), target (the prose target clause), age_hours, used, rate (None = UNKNOWN), hours (baseline
     age), thin, sampled, reset, plus the _ultra_target keys under t."""
-    head = "Ultra route (dev-scribie)"
+    head = ULTRA_ROUTE_HEAD
     try:
         ts_now = now.timestamp()
         latest: dict[str, tuple] = {}
@@ -3956,7 +3959,7 @@ def ultra_pace_line(now: datetime, snapshot: Path = USAGE_SNAPSHOTS, caps_file: 
             f" · sample {data['age_hours']:.1f}h old")
 
 
-ULTRA_ROW_ACCOUNT = "Claude: Ultra route (dev-scribie)"  # display name only; the login e-mail never reaches the report
+ULTRA_ROW_ACCOUNT = f"Claude: {ULTRA_ROUTE_HEAD}"
 
 
 def _ultra_pace_row(data: dict) -> list[str]:
@@ -4000,7 +4003,7 @@ def pace_table(now: datetime, snapshot: Path = USAGE_SNAPSHOTS, config: Path = P
             data = _ultra_pace_read(now, snapshot)
             ultra_rows, ultra_notes = [_ultra_pace_row(data)], [_ultra_pace_note(data)]
         except Exception as exc:
-            data = {"head": "Ultra route (dev-scribie)", "unavailable": f"{type(exc).__name__}, Ultra pace row failed"}
+            data = {"head": ULTRA_ROUTE_HEAD, "unavailable": f"{type(exc).__name__}, Ultra pace row failed"}
             ultra_rows, ultra_notes = [_ultra_pace_row(data)], [_ultra_pace_note(data)]
     try:
         return "\n".join(_pace_table_lines(_pace_resolve(now, snapshot, config, state, persist, sampled), ultra_rows, ultra_notes))

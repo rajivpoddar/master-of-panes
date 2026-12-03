@@ -998,7 +998,7 @@ def test_ultra_pace_does_not_report_the_retired_count_cap(tmp_path):
     caps = tmp_path / 'caps.env'
     caps.write_text('ULTRA_PROXY_CAP=0\n')
     data = _ultra(tmp_path, [(BASE, ULTRA, 10.0), (now, ULTRA, 12.0)], now)
-    assert data['head'] == 'Ultra route (dev-scribie)'
+    assert data['head'] == 'Ultra route (rpoddar)'
     assert data['used'] == 12.0
 
 

@@ -135,6 +135,37 @@ def test_non_pi_nudge_is_delivered_to_stream_input():
     assert row['message']['content'].startswith('You have read 12 files. Make the first edit now')
 
 
+def test_hosted_builder_ids_skip_the_served_models_probe(monkeypatch):
+    calls = []
+    monkeypatch.setattr(hg, 'served_models', lambda url: calls.append(url) or {'claude-x', 'gpt-x', 'local-x'})
+    for model in ('claude-sonnet-5-5', 'gpt-6-luna', 'CLAUDE-opus-5-5'):
+        assert not hg.nudge_model(model, {})
+    assert calls == []  # no 1s probe for hosted ids, even when a server claims to serve them
+    assert hg.nudge_model('local-x', {}) and calls  # other ids still consult the health endpoints
+    assert hg.nudge_model('gpt-x', {'SPARK_MODEL': 'gpt-x'})  # an explicitly configured id still nudges
+
+
+def test_close_stream_input_tolerates_a_closed_pipe_and_always_clears():
+    import io
+    import proxy_worker
+
+    class Broken(io.BytesIO):
+        def close(self):
+            raise BrokenPipeError('child already closed stdin')
+
+    for stream in (Broken(), io.BytesIO(), None):
+        lane = proxy_worker.Lane.__new__(proxy_worker.Lane)
+        lane.input_lock = threading.Lock()
+        lane.stream_input = stream
+        lane.close_stream_input({'type': 'result'})  # must not raise
+        assert lane.stream_input is None
+    keep = proxy_worker.Lane.__new__(proxy_worker.Lane)
+    keep.input_lock = threading.Lock()
+    keep.stream_input = io.BytesIO()
+    keep.close_stream_input({'type': 'assistant'})  # only a result event closes the stream
+    assert keep.stream_input is not None
+
+
 def test_pi_bash_credit_requires_success_and_tracked_diff(tmp_path):
     for failed, diff, expected in ((False, True, True), (True, True, False), (False, False, False)):
         guard = hg.make_guard('proxy-build-1', 'hd-builder', {'PROXY_PI_STATE_DIR': str(tmp_path)}, started=0,

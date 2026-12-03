@@ -281,8 +281,12 @@ class Lane:
     def close_stream_input(self, event):
         if event.get('type') == 'result':
             with self.input_lock:
-                if self.stream_input is not None:
-                    self.stream_input.close()
+                try:
+                    if self.stream_input is not None:
+                        self.stream_input.close()
+                except OSError:
+                    pass  # the child already closed its end; the lane must still finish
+                finally:
                     self.stream_input = None
 
     def _owned(self):
