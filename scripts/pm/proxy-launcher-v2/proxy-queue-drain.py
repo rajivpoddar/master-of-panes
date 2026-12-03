@@ -65,7 +65,7 @@ RANK = {'P0': 0, 'P1': 1, 'P2': 2, 'P3': 3}
 DEFAULT_PRIORITY = 'P2'  # unknown is P2, never guessed higher
 SELECTOR = os.environ.get('PROXY_QUEUE_SELECTOR') or str(helper_path('ready_pool_select.py'))  # the one Ready Pool eligibility authority (rule 54)
 SELECT_TIMEOUT_S = int(os.environ.get('PROXY_QUEUE_SELECT_TIMEOUT_S', '240'))  # a full selector pass takes ~70 s, `--check` ~25 s
-FEED_TYPE = 'hd-planner'
+FEED_TYPE = 'hd-builder'
 FEED_CWD = os.environ.get('PROXY_QUEUE_FEED_CWD', str(HOME / 'Downloads/projects/heydonna-app-proxy'))
 FEED_PER_PASS = int(os.environ.get('PROXY_QUEUE_FEED_PER_PASS', '3'))  # new planner lanes per drain pass
 FEED_CONSIDER = int(os.environ.get('PROXY_QUEUE_FEED_CONSIDER', '30'))  # selector candidates looked at per pass
@@ -1145,7 +1145,7 @@ def drain_cleanup(trigger, dry=False, env=None, ps_text=None, rows=None, probe=m
 # ---- feed: pull NEW work when capacity is free ----------------------------------------------------------------------------------------
 # Rajiv D0AMF0XE6TS thread 1795763208.280539, ts 1795775555.833399 ("it's supposed launch the proxies whenever slot frees up"; queue approval
 # ts 1795760654.811569; S172 ts 1795704360.880439). After the queued rows, free capacity is filled from the Ready Pool: ONE ready_pool_select.py
-# pass for the ranking, `--check <issue>` per candidate (the selector stays the only eligibility logic), one hd-planner lane per issue.
+# pass for the ranking, `--check <issue>` per candidate (the selector stays the only eligibility logic), one hd-builder lane per issue.
 # Only `new_issue` picks are fed; rework/repro stay with PM. Off with PROXY_QUEUE_FEED=0 (the PROXY_QUEUE_DRAIN=0 kill switch is the triggers').
 
 def run_selector(args, env, runner=subprocess.run):
@@ -1170,28 +1170,28 @@ def run_selector(args, env, runner=subprocess.run):
 
 
 def feed_entry(issue, priority, write=True):
-    """Queue entry for one planner lane. Built from the integer issue number and a validated priority only: no issue text reaches the brief or the command."""
+    """Queue one builder using only the integer issue number and validated priority."""
     issue = int(issue)
     priority = priority if priority in RANK else DEFAULT_PRIORITY
-    name = f'proxy-plan-{issue}'
-    brief = STATE_DIR / 'feed-briefs' / f'plan-{issue}.md'
+    name = f'proxy-build-{issue}'
+    brief = STATE_DIR / 'feed-briefs' / f'build-{issue}.md'
     if write:
         brief.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         brief.write_text(
-            f"MODE: PLAN\n"
-            f"Issue: #{issue} in {REPO}\n"
+            f"MODE: IMPLEMENT\n"
+            f"ISSUE: #{issue}\n"
             f"Priority: {priority}\n"
-            f"Class: new_issue\n"
-            f"Queued by proxy-queue-drain: ready_pool_select.py picked this issue and `--check {issue}` returned ok.\n"
-            f"Run the plan-agent prompt verbatim for issue #{issue}. Commit ONE plan under docs/plans/ with a Proof matrix (risk class, QA spec design for browser ACs).\n"
-            f"Run ONE Codex plan review. Then STOP with a HANDOFF to PM. Write no product code. No Slack.\n")
+            f"Plan (docs/plans/issue-{issue}-*.md + Parity Inventory when changing an existing user-facing flow) → codex-plan-reviewer, "
+            f"implement → codex-code-reviewer, remote-box self-QA (Route A/B/C) → codex-qa-reviewer, each capped at 2 rounds; "
+            f"then DRAFT PR (Closes #{issue}) and hand off once.\n"
+            f"Do not post to Slack. Commit/push every 30 min. On exit remove your /tmp worktree if clean and pushed.\n")
     cmd = ' '.join(shlex.quote(t) for t in ['env', f'PROXY_AGENT_NAME={name}', 'PROXY_AGENT_SANDBOX=0', LAUNCHER, FEED_TYPE, str(brief)])
     return {'id': f'feed:{issue}', 'kind': 'feed', 'name': name, 'type': FEED_TYPE, 'brief': str(brief), 'cwd': FEED_CWD, 'cmd': cmd, 'model': '',
             'issue': issue, 'priority': priority, 'cls': 'new_issue'}
 
 
 def feed_owner(issue, name, lane_issues, queued_issues, now):
-    """Why this issue must not get another planner lane (live lane for it, a queued row for it, a planner run in the last 24 h), else None.
+    """Why this issue must not get another builder lane (live lane, queued row, or recent builder/legacy planner run), else None.
     An open PR that owns the issue is the selector's own exclusion; `--check` refuses such a pick."""
     if issue in queued_issues:
         return 'queued_row_for_issue'
@@ -1199,26 +1199,27 @@ def feed_owner(issue, name, lane_issues, queued_issues, now):
     for lane, lane_issue in lane_issues:
         if lane == name or str(lane_issue or '') == str(issue) or pat.search(lane):
             return f'live_lane:{lane}'
-    if lane_running(name) or (RUNS / name / 'active').exists():
-        return f'live_lane:{name}'
-    try:
-        age = now - os.path.getmtime(RUNS / name / 'manifest.json')
-    except OSError:
-        return None
-    if age < FEED_REFEED_S:
-        return f'planned_recently:{name} {int(max(age, 0) // 60)}m ago'
+    for owner_name in (name, f'proxy-plan-{issue}'):
+        if lane_running(owner_name) or (RUNS / owner_name / 'active').exists():
+            return f'live_lane:{owner_name}'
+        try:
+            age = now - os.path.getmtime(RUNS / owner_name / 'manifest.json')
+        except OSError:
+            continue
+        if age < FEED_REFEED_S:
+            return f'planned_recently:{owner_name} {int(max(age, 0) // 60)}m ago'
     return None
 
 
 def drain_feed(trigger, only_name='', dry=False, env=None, ps_text=None, probe=memory_probe, launcher=launch, pr_count=open_pr_count, now=None,
                queued_issues=(), launched_rows=0, runner=subprocess.run):
-    """Fill free capacity with up to FEED_PER_PASS planner lanes from the Ready Pool. Cheap gates run first so a full pool never pays for the selector."""
+    """Fill free capacity with up to FEED_PER_PASS builder lanes from the Ready Pool. Cheap gates run first so a full pool never pays for the selector."""
     env = dict(os.environ if env is None else env)
     now = time.time() if now is None else now
     results = []
 
     def note(issue, state, why='', priority=None):
-        results.append({'id': f'feed:{issue}' if issue else 'feed', 'name': f'proxy-plan-{issue}' if issue else '', 'priority': priority, 'state': state,
+        results.append({'id': f'feed:{issue}' if issue else 'feed', 'name': f'proxy-build-{issue}' if issue else '', 'priority': priority, 'state': state,
                         'why': why, 'issue': issue})
         if state != 'parked':
             say(f"  feed {('#' + str(issue)) if issue else 'pass'} -> {state}" + (f' ({why})' if why else ''))
@@ -1278,7 +1279,8 @@ def drain_feed(trigger, only_name='', dry=False, env=None, ps_text=None, probe=m
             note(n, 'skipped', bad, prio)
             continue
         key = f"feed:{entry['name']}"
-        prev = attempts.get(key) if isinstance(attempts.get(key), dict) else {}
+        old_attempt = attempts.get(f'feed:proxy-plan-{n}')
+        prev = attempts.get(key) if isinstance(attempts.get(key), dict) else old_attempt if isinstance(old_attempt, dict) else {}
         if prev.get('needs_pm'):
             note(n, 'parked', str(prev.get('reason') or 'parked after launch failures'), prio)
             continue
