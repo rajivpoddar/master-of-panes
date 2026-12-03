@@ -594,7 +594,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-ci-admission",
-      "sha256": "2b6d6631ebb9b8a1826464239ec7a797499c35a45dbf4ce13fdf0c606fbc44b7",
+      "sha256": "a31a2986035605a9aa2074462deea39846d7e4b6c41df297e6224a79f6ead38c",
       "source_path": "claude/scripts/ci/tests/test_pm_admit_paid_round.py"
     },
     {
