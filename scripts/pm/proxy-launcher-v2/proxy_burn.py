@@ -241,8 +241,10 @@ def _team(config, mod, dial, rows, now, age, refreshed, env):
                 raise MeterUnavailable('team_weekly_sample_unknown')
             if weekly['pct'] >= 100:
                 raise MeterUnavailable('team_weekly_exhausted')
-            if session is None:
-                # Provider omits a 5h row for an idle account. A freshly
+            if (session is None or not _number(session.get('ts'))
+                    or session['ts'] < weekly['ts'] - 1):
+                # Provider omits a 5h row for an idle account (the log keeps older rows, so a
+                # session older than the fresh weekly row is stale, as in _session()). A freshly
                 # observed weekly row proves a current zero-use session.
                 session = {'ts': weekly['ts'], 'pct': 0,
                            'reset': min(weekly['reset'], now + 5 * 3600)}

@@ -245,6 +245,35 @@ def test_team_uses_session_average_and_idle_weekly_sample_without_history(tmp_pa
     assert sample()['team_accounts'][meter._team_key('fixture')]['error'] == 'pace_history_unavailable'
 
 
+def test_team_treats_stale_historical_5h_row_as_idle(tmp_path, monkeypatch):
+    monkeypatch.setenv('HOME', str(tmp_path))
+    pin = tmp_path / '.claude/state/proxy-claude-account-pin'
+    pin.parent.mkdir(parents=True)
+    pin.write_text('fixture')
+    helper = SimpleNamespace(claude_files=lambda **_: [{'email': 'fixture', 'disabled': False}],
+                             reserved=lambda: set(), readback_account=lambda _: True)
+    monkeypatch.setattr(meter, '_switcher', lambda _: helper)
+    mod = SimpleNamespace(LOG=str(tmp_path / 'no-history'), model_pool=lambda _: 'claude',
+                          read_config=lambda _: {}, bindings=lambda *_: ('claude', ['fixture']))
+    key = meter._team_key('fixture')
+    rows = {'claude:fixture:weekly': {'ts': NOW, 'pct': 0, 'reset': NOW + 7 * 86400},
+            'claude:fixture:session': {'ts': NOW - 4 * 86400, 'pct': 63, 'reset': NOW - 4 * 86400 + 3600}}
+    def sample():
+        return meter._team({'model': 'sonnet'}, mod, SimpleNamespace(CONFIG='unused'), rows, NOW, 600, NOW, {})
+    # Freshly reset idle account: the provider omits the 5h row but the log keeps a 4-day-old one.
+    assert sample()['team_accounts'][key]['burn'] == 0
+    # A session row with no numeric timestamp is also idle, not unknown.
+    rows['claude:fixture:session'] = {'pct': 63, 'reset': NOW - 3600}
+    assert sample()['team_accounts'][key]['burn'] == 0
+    # A fresh weekly row does not hide a stale-by-refresh session that is NOT older than it.
+    rows['claude:fixture:session'] = {'ts': NOW - 601, 'pct': 8, 'reset': NOW + 2 * 3600}
+    rows['claude:fixture:weekly']['ts'] = NOW - 601
+    assert sample()['team_accounts'][key]['error'] == 'team_weekly_sample_unknown'
+    rows['claude:fixture:weekly']['ts'] = NOW
+    rows['claude:fixture:session'] = {'ts': NOW, 'pct': 8, 'reset': NOW + 2 * 3600}
+    assert sample()['team_accounts'][key]['burn'] == pytest.approx(8 / 3)  # a current row still measures
+
+
 def test_sarvam_deducts_published_per_token_usage_from_seed_and_402_zeroes(tmp_path, monkeypatch):
     collector = meter._module(SARVAM, 'sarvam_test')
     transcripts = tmp_path / 'logs'
