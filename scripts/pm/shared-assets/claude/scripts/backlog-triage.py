@@ -1691,6 +1691,51 @@ def validate_ready_pool_repair_proposal(proposal: dict[str, Any]) -> dict[str, s
     return metadata
 
 
+def update_ready_pool_header(issue: int, header: str, expected_sha: str, review_proof: str, *, apply: bool = False) -> dict[str, Any]:
+    """Replace exactly one header, retaining every byte outside it."""
+    pattern = re.compile(r"<!--\s*ready-pool:.*?-->", re.I | re.S)
+    proposed = list(pattern.finditer(header))
+    if len(proposed) != 1 or proposed[0].span() != (0, len(header)) or re.search(r"<!--\s*ready-pool:", header[proposed[0].start() + 4:], re.I):
+        raise ValueError("header_must_be_one_complete_block")
+    live = gh_issue_view(issue)
+    body = live.get("body") or ""
+    matches = list(pattern.finditer(body))
+    if len(matches) != 1:
+        raise ValueError("expected_exactly_one_live_header")
+    meta = parse_ready_pool_block(ready_pool_blocks(header)[0])
+    validate_ready_pool_repair_proposal({**meta, "review_proof": review_proof, "expected_body_sha256": expected_sha})
+    if issue_body_sha256(body) != expected_sha:
+        raise ValueError("stale_issue_body")
+    match = matches[0]
+    updated = body[:match.start()] + header + body[match.end():]
+    if apply and updated != body:
+        if (gh_issue_view(issue).get("body") or "") != body:
+            raise ValueError("stale_issue_body_before_apply")
+        proc = subprocess.run([GH, "api", "--method", "PATCH", f"repos/{REPO}/issues/{issue}", "--input", "-"],
+                              input=json.dumps({"body": updated}), text=True, capture_output=True, check=True)
+        if (gh_issue_view(issue).get("body") or "") != updated:
+            raise RuntimeError("live_body_verification_failed")
+    return {"issue": issue, "changed": updated != body, "applied": apply, "old_sha256": expected_sha,
+            "new_sha256": issue_body_sha256(updated)}
+
+
+def update_ready_pool_header_main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description="Update one hash-pinned Ready Pool header only")
+    parser.add_argument("--issue", type=int, required=True)
+    parser.add_argument("--header-file", type=Path, required=True)
+    parser.add_argument("--expected-body-sha256", required=True)
+    parser.add_argument("--review-proof", required=True)
+    parser.add_argument("--apply", action="store_true")
+    args = parser.parse_args(argv)
+    try:
+        header = args.header_file.read_bytes().decode("utf-8")
+        print(json.dumps(update_ready_pool_header(args.issue, header, args.expected_body_sha256, args.review_proof, apply=args.apply), sort_keys=True))
+        return 0
+    except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        print(f"HEADER_UPDATE_FAILED: {exc}", file=sys.stderr)
+        return 2
+
+
 def repair_todo_ready_pool_issue(
     issue: dict[str, Any],
     proposal: dict[str, Any],
@@ -2711,6 +2756,8 @@ def audit_ready_pool_main(argv: list[str]) -> int:
 
 
 def main() -> int:
+    if len(sys.argv) > 1 and sys.argv[1] == "update-ready-pool-header":
+        return update_ready_pool_header_main(sys.argv[2:])
     if len(sys.argv) > 1 and sys.argv[1] == "promote":
         return promote_main(sys.argv[2:])
     if len(sys.argv) > 1 and sys.argv[1] == "repair-ready-pool":

@@ -420,7 +420,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-pm-buddhi",
-      "sha256": "209c10c755626b589294c3ef636dee39510ea0ff1a6cba3dfd46be2e2fd63eab",
+      "sha256": "001d88c8c9229e91c34138a38000160fc2654d32047c17f00bdaec5e28092953",
       "source_path": "claude/rules/20-buddhi-pm.md"
     },
     {
@@ -447,7 +447,7 @@
       "dependency_status": "closed",
       "mode": 493,
       "ownership_class": "shared-claude-issue-triage",
-      "sha256": "604f627036e31f6519bc747792b303c430d53415a6ebf39222424a67823a892a",
+      "sha256": "aa0eca5eea0429f3b25ed0bd701748307c5b10f9947661ca769582e2c014e37a",
       "source_path": "claude/scripts/backlog-triage.py"
     },
     {
