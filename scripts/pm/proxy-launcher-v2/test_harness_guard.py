@@ -76,7 +76,7 @@ def test_builder_wall_default_and_override_preserve_lane_age():
 def test_pi_turn_12_nudges_once_and_preserves_cap(tmp_path):
     guard = hg.make_guard('proxy-build-1', 'hd-builder', {'PROXY_PI_STATE_DIR': str(tmp_path)},
                           started=0, model='pi/inkling-2-mini')
-    for n in range(1, 26):
+    for n in range(1, 61):
         guard.feed({'type': 'message_end', 'message': {'role': 'assistant'}}, 0)
         guard.feed({'type': 'tool_execution_start', 'toolName': 'read', 'toolCallId': str(n), 'args': {}}, 0)
         guard.feed({'type': 'tool_execution_end', 'toolName': 'read', 'toolCallId': str(n), 'isError': False,
@@ -88,7 +88,7 @@ def test_pi_turn_12_nudges_once_and_preserves_cap(tmp_path):
             row = json.loads((tmp_path / 'inbox/proxy-build-1.jsonl').read_text())
             assert row['text'] == ('You have read 12 files. Make the first edit now with an old_string copied verbatim '
                                    'from your latest Read (or a python/sed patch), or state the blocker and stop.')
-    assert guard.reason == 'zero-edit' and guard.closed == 25
+    assert guard.reason == 'zero-edit' and guard.closed == 60
     assert len((tmp_path / 'inbox/proxy-build-1.jsonl').read_text().splitlines()) == 1
 
 
@@ -706,10 +706,10 @@ def test_launcher_exiting_first_on_sigterm_does_not_hide_a_tool_in_its_group(tmp
 
 # ---- zero-edit cap by model class + launcher env pass-through (Rajiv ts 1796195464.840379) ----
 
-def test_zero_edit_cap_is_25_for_inkling_and_60_for_claude_codex_grok_builders():
+def test_zero_edit_cap_is_60_for_inkling_and_claude_codex_grok_builders():
     for model in ('inkling-2-mini', 'pi/inkling-2-mini', 'Inkling-3'):
-        assert hg.limits({}, model) == (720.0, 25), model
-        assert hg.make_guard('proxy-build-1', 'hd-builder', {}, started=0, model=model).zero_turns == 25
+        assert hg.limits({}, model) == (720.0, 60), model
+        assert hg.make_guard('proxy-build-1', 'hd-builder', {}, started=0, model=model).zero_turns == 60
     for model in ('claude-sonnet-5-5', 'claude-opus-5-5', 'gpt-6-luna', 'grok-5-fast'):
         assert hg.limits({}, model) == (720.0, 60), model
         assert hg.make_guard('proxy-rw-1', 'hd-builder', {}, started=0, model=model).zero_turns == 60
@@ -717,7 +717,7 @@ def test_zero_edit_cap_is_25_for_inkling_and_60_for_claude_codex_grok_builders()
     # PROXY_ZERO_EDIT_TURNS overrides either class, per lane.
     assert hg.limits({'PROXY_ZERO_EDIT_TURNS': '40'}, 'inkling-2-mini')[1] == 40
     assert hg.limits({'PROXY_ZERO_EDIT_TURNS': '40'}, 'claude-sonnet-5-5')[1] == 40
-    # Behaviour: a Claude builder runs past turn 25 and stops at 60; an Inkling builder stops at 25.
+    # Behaviour: a Claude builder runs past turn 25 and stops at 60; an Inkling builder also stops at 60.
     claude = hg.make_guard('proxy-rw-15492h', 'hd-builder', {}, started=0, head_fn=lambda: '', model='claude-sonnet-5-5')
     ink = hg.make_guard('proxy-rw-15492h', 'hd-builder', {}, started=0, head_fn=lambda: '', model='inkling-2-mini')
     got = {}
@@ -727,7 +727,7 @@ def test_zero_edit_cap_is_25_for_inkling_and_60_for_claude_codex_grok_builders()
             if reason:
                 got[label] = (reason, guard.turns)
                 break
-    assert got == {'claude': ('zero-edit', 60), 'ink': ('zero-edit', 25)}
+    assert got == {'claude': ('zero-edit', 60), 'ink': ('zero-edit', 60)}
 
 
 def test_launcher_job_env_carries_the_guard_tunables_to_the_worker(tmp_path, monkeypatch):

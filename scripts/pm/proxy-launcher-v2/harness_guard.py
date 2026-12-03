@@ -9,7 +9,7 @@ tails the stream and SIGTERMs; this module only decides.
 PROXY_SILENT_TIMEOUT_S  default 720 (12 minutes), builder and watched lanes. Fires
 when no tool call is in flight and no tool call has been seen for that long. A
 quiet stream is "silent"; a stream that keeps emitting text is "no-tool-call".
-PROXY_ZERO_EDIT_TURNS   default 25 for Inkling lanes, 60 for Claude/Codex/grok lanes, BUILDER lanes only. Fires when that many turns
+PROXY_ZERO_EDIT_TURNS   default 60 for any named-model lanes, 25 for unknown lanes, BUILDER lanes only. Fires when that many turns
 have closed with no successful Edit or Write result and no git commit that moved
 the lane worktree HEAD. A failed Edit, a commit command whose result is an error,
 or a commit that did not move HEAD (for example --dry-run) does not count. One
@@ -67,10 +67,9 @@ def _num(env, key, default):
 
 
 def zero_edit_default(model=None):
-    """Zero-edit turn cap by model class (Rajiv ts 1796195464.840379): Inkling lanes 25,
-    Claude/Codex/grok lanes 60. An unknown model keeps the conservative 25."""
-    name = str(model or '').lower()
-    return 25 if not name or 'inkling' in name else 60
+    """Zero-edit turn cap by model class (Rajiv ts 1796195464.840379): Inkling/Claude/Codex/grok
+    lanes 60. An unknown model keeps the conservative 25."""
+    return 60 if str(model or '').strip() else 25
 
 
 def limits(env, model=None):
