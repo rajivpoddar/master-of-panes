@@ -26,6 +26,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 SCRIPTS = Path(__file__).resolve().parent
 HOME = Path.home()
@@ -128,20 +129,64 @@ def launcher_v2():
     return _MODS['v2']
 
 
+def legacy_launch(argv):
+    """The v1 launcher's positional grammar (`proxy-agent.sh.v1`): `--resume NAME ...` or `<type> <brief> [--resume NAME] ...`. Rejects anything else."""
+    model = model_of(argv) or 'auto'
+    if argv and argv[0] == '--resume':
+        if len(argv) < 2 or argv[1].startswith('--'):
+            raise ValueError('malformed_resume')
+        return SimpleNamespace(role=None, brief=None, resume=argv[1], model=model, rung=1)
+    if len(argv) < 2 or argv[0].startswith('--') or argv[1].startswith('--'):
+        raise ValueError('expected <type> <brief> as the first two words')
+    resume = None
+    if len(argv) > 2 and argv[2] == '--resume':
+        if len(argv) < 4 or argv[3].startswith('--'):
+            raise ValueError('malformed_resume')
+        resume = argv[3]
+    return SimpleNamespace(role=argv[0], brief=Path(argv[1]), resume=resume, model=model, rung=1)
+
+
+def parse_launch(argv, v2=True):
+    """The ONE parse of a queued row's launch argv, used for brief validation, v2_request and resume validation. v2 shares the launcher's own
+    parser (options may lead, trail or sit between role and brief); v1 keeps its positional grammar. Raises ValueError for malformed argv."""
+    return launcher_v2().parse_launch(argv) if v2 else legacy_launch(argv)
+
+
+def launch_of(entry, env=None):
+    """(owner, parsed launch) for a queued row: routed exactly as the launch will be, then parsed once. A route that cannot be resolved here is
+    parsed with the v2 grammar and refused later by the launch itself, as before. Raises ValueError for an unparseable command or malformed argv."""
+    argv = parse_cmd(entry['cmd'])[2]
+    owner = 'v2'
+    try:
+        routed, argv = v2_argv(entry, os.environ if env is None else env)
+        owner = 'v2' if routed['PROXY_LAUNCHER_V2'] == '1' else 'v1'
+    except (OSError, ValueError):
+        pass
+    ns = parse_launch(argv, owner == 'v2')
+    if owner == 'v2':
+        why = launcher_v2().shape_error(ns)
+        if why:
+            raise ValueError(why)
+    return owner, ns
+
+
+def row_brief(entry, ns):
+    """The brief the launch reads. The command's own brief always wins; the stored brief is only for a launch whose argv names none (a pure `--resume`)."""
+    return str(ns.brief) if ns.brief else str(entry.get('brief') or '')
+
+
 def v2_request(entry, env, argv):
     launcher_v2()
     from proxy_pools import Request, resolved_type
-    option = dispatch().option
-    brief_pathname = entry.get('brief') or (argv[1] if len(argv) > 1 and not argv[0].startswith('--') else '')
+    ns = parse_launch(argv)
+    brief_pathname = row_brief(entry, ns)
     brief = brief_head(str(Path(entry.get('cwd') or '.') / brief_pathname), 65536) if brief_pathname else ''
-    role = resolved_type(entry.get('type', '') or (argv[0] if argv else ''), brief)
-    rung = option(argv, '--rung') or '1'
-    if rung not in ('1', '2', '3'):
-        raise ValueError('invalid_rung')
-    model = option(argv, '--model') or 'auto'
+    role = resolved_type(ns.role or entry.get('type', ''), brief)
+    rung = str(ns.rung)
+    model = ns.model
     from proxy_bans import restrictions
     issue, source = restrictions(brief, env, entry.get('issue')) if model == 'auto' else (None, '')
-    return Request(role, model, int(rung), brief, env, bool(option(argv, '--resume')), issue, source)
+    return Request(role, model, int(rung), brief, env, bool(ns.resume), issue, source)
 
 
 def now_iso():
@@ -589,34 +634,30 @@ def attempt_gate(attempts, entry, now):
     return None
 
 
-def brief_path(entry):
-    """The prompt file the launcher reads: argv[1] of `proxy-agent.sh <type> <prompt-file> ...`, resolved against the launch cwd."""
+def brief_path(entry, env=None, parsed=None):
+    """The prompt file the launcher reads, resolved against the launch cwd (see row_brief). '' when the command names none or is malformed."""
     try:
-        argv = parse_cmd(entry['cmd'])[2]
+        ns = parsed or launch_of(entry, env)[1]
     except ValueError:
         return ''
-    if argv and argv[0] == '--resume':
-        path = entry.get('brief', '')
-    else:
-        if len(argv) < 2 or argv[1].startswith('--'):
-            return ''
-        path = argv[1]
+    path = row_brief(entry, ns)
     return path if not path or os.path.isabs(path) else os.path.join(entry['cwd'], path)
 
 
-def brief_problem(entry):
-    """None when the prompt file exists, is readable and non-empty (the launcher exits rc 2 `prompt_file_missing_or_empty` otherwise), else a reason."""
+def brief_problem(entry, env=None):
+    """None when the command is well-formed and the prompt file exists, is readable and non-empty (the launcher exits rc 2 `prompt_file_missing_or_empty`
+    otherwise), else a reason."""
     try:
-        argv = parse_cmd(entry['cmd'])[2]
+        parse_cmd(entry['cmd'])
     except ValueError:
-        argv = []
-    if argv and argv[0] == '--resume':
-        if len(argv) < 2 or argv[1] != entry.get('name'):
-            return 'resume_lane_mismatch'
-    elif len(argv) >= 3 and argv[2] == '--resume':
-        if len(argv) < 4 or argv[3] != entry.get('name'):
-            return 'resume_lane_mismatch'
-    path = brief_path(entry)
+        return 'brief_path_missing_in_command'
+    try:
+        ns = launch_of(entry, env)[1]
+    except ValueError as exc:
+        return 'argv_malformed:' + str(exc)[:120]
+    if ns.resume is not None and ns.resume != entry.get('name'):
+        return 'resume_lane_mismatch'
+    path = brief_path(entry, env, ns)
     if not path:
         return 'brief_path_missing_in_command'
     try:
@@ -860,7 +901,7 @@ def drain_launch_rows(trigger, only_name='', dry=False, env=None, ps_text=None, 
         if (RUNS / e['name'] / 'active').exists():
             note(e, 'skipped', 'launch_in_flight')
             continue
-        bad = brief_problem(e)
+        bad = brief_problem(e, env)
         bkey = f"brief:{e['name']}"
         if bad:
             prev = attempts.get(bkey)

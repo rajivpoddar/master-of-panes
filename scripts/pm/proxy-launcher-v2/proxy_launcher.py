@@ -641,8 +641,24 @@ def cleanup(cwd, name):
         note(f'WORKTREE_RETAINED cwd={cwd}')
 
 
-def parse(argv, env):
-    p = argparse.ArgumentParser()
+class ArgvError(ValueError):
+    """Malformed launch argv, raised by the strict parser the queue drain uses."""
+
+
+class LaunchParser(argparse.ArgumentParser):
+    def __init__(self, *a, strict=False, **kw):
+        super().__init__(*a, **kw)
+        self.strict = strict
+
+    def error(self, message):
+        if self.strict:
+            raise ArgvError(message)
+        super().error(message)
+
+
+def launch_parser(strict=False):
+    """The ONE launch grammar. allow_abbrev is off so it agrees with proxy_dispatch.option, which matches exact option names only."""
+    p = LaunchParser(strict=strict, allow_abbrev=False)
     p.add_argument('role', nargs='?')
     p.add_argument('brief', nargs='?', type=Path)
     p.add_argument('--model', default='auto')
@@ -656,17 +672,37 @@ def parse(argv, env):
     p.add_argument('--data-scope', help=argparse.SUPPRESS)
     p.add_argument('--qa-mode', help=argparse.SUPPRESS)
     p.add_argument('--check-segment', type=Path, help=argparse.SUPPRESS)
-    args = p.parse_args(argv)
+    return p
+
+
+def parse_launch(argv):
+    """Raw parse of launch argv (options may lead, trail or sit between role and brief). Raises ArgvError, never exits."""
+    return launch_parser(strict=True).parse_intermixed_args(list(argv))
+
+
+def shape_error(args):
+    """Why a parsed launch is not a runnable request, else None. Shared by the launcher and the queue drain."""
+    if args.check_segment:
+        return None
+    if args.resume and (args.model == 'auto' or args.cwd or args.pm_role or args.dry_run):
+        return 'resume requires an exact model and the original cwd; use the stored brief'
+    if not args.resume and not (args.role and args.brief):
+        return 'expected a role and brief, or --resume NAME --model MODEL'
+    return None
+
+
+def parse(argv, env):
+    p = launch_parser()
+    args = p.parse_intermixed_args(argv)
     args.dry_run |= env.get('PROXY_AGENT_DRY_RUN') == '1'
     if args.check_segment:
         return args
     args.name = args.resume or env.get('PROXY_AGENT_NAME') or f'proxy-{args.role}-{int(time.time())}-{os.getpid()}'
     if not NAME.fullmatch(args.name) or args.role and not NAME.fullmatch(args.role):
         p.error('invalid lane or role name')
-    if args.resume and (args.model == 'auto' or args.cwd or args.pm_role or args.dry_run):
-        p.error('resume requires an exact model and the original cwd; use the stored brief')
-    if not args.resume and not (args.role and args.brief):
-        p.error('expected a role and brief, or --resume NAME --model MODEL')
+    why = shape_error(args)
+    if why:
+        p.error(why)
     args.token = uuid.uuid4().hex
     args.original = args.brief
     return args

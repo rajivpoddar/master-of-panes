@@ -74,7 +74,8 @@ def test_default_shim_resume_ownership_and_queue_parity(tmp_path, monkeypatch):
     monkeypatch.setattr(drain, 'lane_running', lambda _: None)
     monkeypatch.setitem(drain._MODS, 'pre', SimpleNamespace(live_lanes=lambda _: []))
     monkeypatch.setitem(drain._MODS, 'v2', SimpleNamespace(evaluate=lambda req, **_: (
-        SimpleNamespace(model='v2-pick') if req.model == 'auto' else None)))
+        SimpleNamespace(model='v2-pick') if req.model == 'auto' else None),
+        parse_launch=launcher.parse_launch, shape_error=launcher.shape_error))  # the drain parses queued argv with the launcher's own parser
     entry = {'cmd': f'env PROXY_AGENT_NAME=queued {default} builder brief', 'name': 'queued',
              'cwd': str(tmp_path), 'priority': 'P2', 'model': '', 'type': 'builder'}
     assert drain.validate(entry) is None
