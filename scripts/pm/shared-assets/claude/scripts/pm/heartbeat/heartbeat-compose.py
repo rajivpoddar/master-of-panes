@@ -3853,6 +3853,22 @@ def _ultra_target_clause(used: float, rate: float | None, sampled: float, reset:
     return f"target {target['ceiling']:.2f} %/h → {target['detail']}"
 
 
+def _ultra_pace_horizon(reset: float | None, sampled: float) -> float | None:
+    """Pace reset for the Ultra row: the "ultra" entry of burn-horizons.json (Rajiv C0ALZJHGE49 thread 1796321235.734069, ts
+    1796321820.737489: pace the Ultra account to Sun 6 Dec 10:30 IST) when it lies after the sample and before the weekly reset,
+    else the weekly reset. Never raises; a missing or bad file leaves the weekly reset."""
+    try:
+        path = os.environ.get("PROXY_BURN_HORIZONS") or os.path.join(os.path.expanduser("~"), ".claude/state/burn-horizons.json")
+        with open(path) as handle:
+            stamp = json.load(handle).get("ultra")
+        horizon = datetime.fromisoformat(stamp.strip().replace("Z", "+00:00")).timestamp()
+        if reset is not None and sampled < horizon < reset:
+            return horizon
+    except Exception:
+        pass
+    return reset
+
+
 def _ultra_pace_read(now: datetime, snapshot: Path = USAGE_SNAPSHOTS, caps_file: Path | None = None) -> dict:
     """Everything the Ultra route shows, read once from the usage log. Never raises. Both renderers (ultra_pace_line, the
     1h report's table row + note) work from this dict, so they cannot disagree.
@@ -3915,7 +3931,8 @@ def _ultra_pace_read(now: datetime, snapshot: Path = USAGE_SNAPSHOTS, caps_file:
             rate = (used - base[1]) / hours
             burn = f"burn {rate:.2f} %/h over {hours:.1f}h" + (", thin data" if hours < ULTRA_THIN_HOURS else "")
         return {"head": head, "unavailable": None, "five_hour": five_hour, "weekly_part": weekly_part, "burn": burn,
-                "target": _ultra_target_clause(used, rate, sampled, reset), "t": _ultra_target(used, rate, sampled, reset),
+                "target": _ultra_target_clause(used, rate, sampled, _ultra_pace_horizon(reset, sampled)),
+                "t": _ultra_target(used, rate, sampled, _ultra_pace_horizon(reset, sampled)),
                 "age_hours": (ts_now - sampled) / 3600, "used": used, "rate": rate, "hours": hours,
                 "thin": rate is not None and hours < ULTRA_THIN_HOURS, "sampled": sampled, "reset": reset}
     except Exception as exc:
@@ -3951,7 +3968,7 @@ def _ultra_pace_row(data: dict) -> list[str]:
     target, rate = data["t"], data["rate"]
     marker = {"BELOW": " ✅", "ABOVE": " ⚠️"}.get(target["verdict"], "")
     burn_cell = f"{rate:.2f}{marker}" if rate is not None else "UNKNOWN"
-    target_cell = (f"≤{target['ceiling']:.2f} to {_ist(data['reset'], '%a %d %b %H:%M')}" if target["ceiling"] is not None else "UNKNOWN")
+    target_cell = (f"≤{target['ceiling']:.2f} to {_ist(_ultra_pace_horizon(data['reset'], data['sampled']), '%a %d %b %H:%M')}" if target["ceiling"] is not None else "UNKNOWN")
     return [ULTRA_ROW_ACCOUNT, f"{data['used']:g}%", burn_cell, target_cell, target["runs_out"]]
 
 
