@@ -57,7 +57,7 @@
 # or classifier-skipped run) and this head differs, admission dispatches NOTHING: it prints `BOX_ROUND_REQUIRED pr=<n> head=<sha>` plus the box test list (round-1 failing tests, rule 62
 # overlap nearest-owner tests when main was merged, typecheck, the E2E specs for the delta on remote-qa-runner with video ON and the MP4 paths in the receipt) and exits 21. The head is then
 # proved on the box and merged by a head-pinned S167 admin merge. Still dispatches a fresh paid round when the PR-authored delta touches CI inputs (.github/workflows/**, non-test scripts/ci/**)
-# or PM_ADMIT_PAID_ROUND_OVERRIDE=<cto|rajiv>:<slack ts>@<PR>:<full head sha> is set (logged to pm-admit-skip.log). PM_ADMIT_CAP_OVERRIDE does NOT lift this gate. Exit 21 = box round required.
+# or PM_ADMIT_PAID_ROUND_OVERRIDE=rajiv:<slack ts>@<PR>:<full head sha> is set (cto: tokens are refused, PAID_ROUND_OVERRIDE_REQUIRES_RAJIV) (logged to pm-admit-skip.log). PM_ADMIT_CAP_OVERRIDE does NOT lift this gate. Exit 21 = box round required.
 set -euo pipefail
 CHECK_12B_ONLY=0; MERGE_ONLY=0
 case "${1:-}" in

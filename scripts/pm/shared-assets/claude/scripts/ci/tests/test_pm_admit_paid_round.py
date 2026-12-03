@@ -84,6 +84,7 @@ def one(jobs, rid=7, **kw):
     return [(run(rid, **kw), jobs)]
 
 
+NO_REPO = "/nonexistent-repo-dir"  # a truthy repo_dir makes the gate call the injected selector; git reads on it fail soft
 SELECTED = lambda *a: ppr._selection("selected", "selected", "area", ["tests/e2e/specs/qa-tests/x.spec.ts"])
 
 
@@ -152,7 +153,7 @@ class Decision(unittest.TestCase):
 
     def test_second_head_after_a_paid_round_requires_the_box(self):
         with Stubs([A], {A: one(PAID_JOBS)}, {A: ["test/foo.test.ts > bar"]}):
-            rc, lines = self.evaluate(B)
+            rc, lines = self.evaluate(B, repo_dir=NO_REPO)
         self.assertEqual(rc, ppr.EXIT_BOX)
         self.assertEqual(lines[0], f"BOX_ROUND_REQUIRED pr={PR} head={B}")
         text = "\n".join(lines)
@@ -165,11 +166,12 @@ class Decision(unittest.TestCase):
         with Stubs([A], {A: one(QUEUED_JOBS, conclusion=None, status="queued")}):
             rc, lines = self.evaluate(B)
         self.assertEqual(rc, ppr.EXIT_BOX)
-        self.assertEqual(lines[0], f"PAID_ROUND_UNRESOLVED pr={PR} head={B}")
+        self.assertEqual(lines[0], f"BOX_ROUND_REQUIRED pr={PR} head={B}")  # a queued prior head is a blocker of kind queued, not unresolved
         self.assertIn(f"{A[:12]}[queued", "\n".join(lines))
         with Stubs([A], {}):
             rc, lines = self.evaluate(B)
         self.assertEqual(rc, ppr.EXIT_BOX)
+        self.assertEqual(lines[0], f"PAID_ROUND_UNRESOLVED pr={PR} head={B}")
         self.assertIn(f"{A[:12]}[unresolved", "\n".join(lines))
 
     def test_older_executed_attempt_is_not_hidden_by_a_later_noop_or_wrapper(self):
@@ -193,34 +195,46 @@ class Decision(unittest.TestCase):
 
     def test_override_dispatches_and_is_logged(self):
         with tempfile.TemporaryDirectory() as d, mock.patch.object(ppr, "LOG", Path(d, "skip.log")), Stubs([A], {A: one(PAID_JOBS)}):
+            rc, lines = self.evaluate(B, env={ppr.OVERRIDE_ENV: f"rajiv:1795850000.000100@{PR}:{B}"})
+            self.assertEqual(rc, 0)
+            self.assertIn("OVERRIDE rajiv:1795850000.000100", lines[0])
+            self.assertIn(f"override=rajiv:1795850000.000100@{PR}:{B}", Path(d, "skip.log").read_text())
+
+    def test_cto_override_is_refused_for_the_paid_round_gate(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(ppr, "LOG", Path(d, "skip.log")), Stubs([A], {A: one(PAID_JOBS)}):
             rc, lines = self.evaluate(B, env={ppr.OVERRIDE_ENV: f"cto:1795850000.000100@{PR}:{B}"})
-            self.assertEqual(rc, 0)
-            self.assertIn("OVERRIDE cto:1795850000.000100", lines[0])
-            self.assertIn(f"override=cto:1795850000.000100@{PR}:{B}", Path(d, "skip.log").read_text())
-            rc, _ = self.evaluate(B, env={ppr.OVERRIDE_ENV: f"rajiv:1795850000.000100@{PR}:{B}"})
-            self.assertEqual(rc, 0)
+            self.assertEqual(rc, ppr.EXIT_BOX)
+            self.assertIn("PAID_ROUND_OVERRIDE_REQUIRES_RAJIV (Rajiv ts 1796278367.179789)", lines[0])
+            self.assertFalse(any("OVERRIDE cto" in l for l in lines))
+            logged = Path(d, "skip.log").read_text()
+            self.assertIn("override REFUSED", logged)
+            self.assertNotIn("override=cto", logged)
+            # same-head re-arm block is not lifted by a cto token either
+            rc, lines = self.evaluate(A, env={ppr.OVERRIDE_ENV: f"cto:1795850000.000100@{PR}:{A}"})
+            self.assertEqual(rc, ppr.EXIT_BOX)
+            self.assertIn("PAID_ROUND_OVERRIDE_REQUIRES_RAJIV", lines[0])
 
     def test_override_lifts_a_same_head_rearm_block_too(self):
         with tempfile.TemporaryDirectory() as d, mock.patch.object(ppr, "LOG", Path(d, "skip.log")), Stubs([A], {A: one(PAID_JOBS)}):
-            rc, lines = self.evaluate(A, env={ppr.OVERRIDE_ENV: f"cto:1795850000.000100@{PR}:{A}"})
+            rc, lines = self.evaluate(A, env={ppr.OVERRIDE_ENV: f"rajiv:1795850000.000100@{PR}:{A}"})
         self.assertEqual(rc, 0)
         self.assertEqual(lines[-1], "paid_round_same_head=completed_paid")
 
     def test_override_for_another_pr_head_or_shape_is_ignored(self):
         with Stubs([A], {A: one(PAID_JOBS)}):
-            for bad in (f"cto:1795850000.000100@{PR}:{A}", f"cto:1795850000.000100@999:{B}", "cto:1795850000.000100", f"bot:1.1@{PR}:{B}", ""):
+            for bad in (f"rajiv:1795850000.000100@{PR}:{A}", f"rajiv:1795850000.000100@999:{B}", "rajiv:1795850000.000100", f"bot:1.1@{PR}:{B}", ""):
                 with self.subTest(bad=bad):
                     rc, _ = self.evaluate(B, env={ppr.OVERRIDE_ENV: bad})
                     self.assertEqual(rc, ppr.EXIT_BOX)
 
     def test_cap_override_does_not_lift_the_gate(self):
         with Stubs([A], {A: one(PAID_JOBS)}):
-            rc, _ = self.evaluate(B, env={"PM_ADMIT_CAP_OVERRIDE": f"cto:1795850000.000100@{PR}:{B}"})
+            rc, _ = self.evaluate(B, env={"PM_ADMIT_CAP_OVERRIDE": f"rajiv:1795850000.000100@{PR}:{B}"})
         self.assertEqual(rc, ppr.EXIT_BOX)
 
     def test_dry_run_override_writes_no_log(self):
         with tempfile.TemporaryDirectory() as d, mock.patch.object(ppr, "LOG", Path(d, "skip.log")), Stubs([A], {A: one(PAID_JOBS)}):
-            rc, lines = self.evaluate(B, env={ppr.OVERRIDE_ENV: f"cto:1.1@{PR}:{B}"}, dry=True)
+            rc, lines = self.evaluate(B, env={ppr.OVERRIDE_ENV: f"rajiv:1.1@{PR}:{B}"}, dry=True)
             self.assertEqual(rc, 0)
             self.assertTrue(lines[0].startswith("[dry-run]"))
             self.assertFalse(Path(d, "skip.log").exists())
@@ -231,7 +245,7 @@ class Selector(unittest.TestCase):
 
     def packet(self, sel):
         with Stubs([A], {A: one(PAID_JOBS)}):
-            rc, lines = ppr.evaluate("o/r", PR, B, None, env={}, selector=lambda *a: sel)
+            rc, lines = ppr.evaluate("o/r", PR, B, NO_REPO, env={}, selector=lambda *a: sel)
         self.assertEqual(rc, ppr.EXIT_BOX)
         return "\n".join(lines)
 
@@ -295,9 +309,9 @@ class GitDelta(unittest.TestCase):
             repo, _, p = fixture(tmp)
             head = commit(repo, {".github/workflows/ci.yml": "changed"}, "touch ci input")
             with Stubs([p], {p: one(PAID_JOBS)}):
-                rc, lines = ppr.evaluate("o/r", PR, head, str(repo), env={ppr.OVERRIDE_ENV: f"cto:1795850000.000100@{PR}:{head}"}, selector=SELECTED)
+                rc, lines = ppr.evaluate("o/r", PR, head, str(repo), env={ppr.OVERRIDE_ENV: f"rajiv:1795850000.000100@{PR}:{head}"}, selector=SELECTED)
             self.assertEqual(rc, 0)
-            self.assertIn("OVERRIDE cto:1795850000.000100", lines[0])
+            self.assertIn("OVERRIDE rajiv:1795850000.000100", lines[0])
 
     def test_ci_test_files_are_not_ci_inputs(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -328,8 +342,9 @@ class GitDelta(unittest.TestCase):
     def test_unreadable_git_is_unavailable_not_dispatch(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo, _, p = fixture(tmp)
-            with self.assertRaises(ppr.Unavailable):
-                self.run_gate(repo, p, "c" * 40)
+            rc, lines = self.run_gate(repo, p, "c" * 40)  # git reads fail soft inside the packet; the gate still never dispatches
+            self.assertEqual(rc, ppr.EXIT_BOX)
+            self.assertIn("ci_input_delta: UNAVAILABLE (git read failed)", "\n".join(lines))
 
 
 class Cli(unittest.TestCase):

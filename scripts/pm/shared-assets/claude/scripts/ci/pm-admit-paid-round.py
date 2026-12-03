@@ -27,7 +27,9 @@ gate --repo R --pr N --head SHA [--repo-dir DIR] [--dry-run]
   rc 64  usage
 The last line is `paid_round_same_head=<none|idle|in_flight|completed_paid|unresolved>` for the caller's re-arm block.
 
-Override (logged), the ONLY way past a block: PM_ADMIT_PAID_ROUND_OVERRIDE=cto:<ts>@<pr>:<sha>  or  rajiv:<ts>@<pr>:<sha>  (exact pr and head).
+Override (logged), the ONLY way past a block: PM_ADMIT_PAID_ROUND_OVERRIDE=rajiv:<ts>@<pr>:<sha>  (exact pr and head).
+Only Rajiv may override this gate (Rajiv C0ALZJHGE49 thread 1796273800.656419, ts 1796278367.179789: "overrides should come to me instead of the cto"):
+a cto:<ts>@<pr>:<sha> token is REFUSED with PAID_ROUND_OVERRIDE_REQUIRES_RAJIV and the gate stays closed (rc 21).  PM_ADMIT_CAP_OVERRIDE is a different gate and is unchanged.
 A PR-authored CI-input change (`.github/workflows/**`, non-test `scripts/ci/**`) is NOT an automatic exception: a second paid pair for it needs that pinned
 authority.  Rule 62's CI-input merge of main (a remote-box step) is decided by the admission integration check, not here.
 
@@ -70,6 +72,7 @@ SHA_RE = pav.SHA_RE
 EXIT_BOX, EXIT_UNAVAILABLE, EXIT_USAGE = 21, 11, 64
 OVERRIDE_ENV = "PM_ADMIT_PAID_ROUND_OVERRIDE"
 OVERRIDE_RE = re.compile(r"(cto|rajiv):(\d+\.\d+)@(\d+):([0-9a-f]{40})")
+REFUSE_CTO = "PAID_ROUND_OVERRIDE_REQUIRES_RAJIV (Rajiv ts 1796278367.179789)"
 LOG = Path(os.environ.get("PM_ADMIT_PAID_ROUND_LOG") or Path.home() / ".claude/logs/pm-admit-skip.log")
 MAX_LIST = 25
 RED_JOB = {"failure", "timed_out", "startup_failure"}
@@ -219,10 +222,16 @@ def same_head_label(same) -> str:
 
 
 def parse_override(value: str, pr: int, head: str):
+    """Only a rajiv:<ts>@<pr>:<head> token pinned to this exact pr and head is a valid paid-round override (cto tokens are refused)."""
     m = OVERRIDE_RE.fullmatch((value or "").strip())
-    if m and int(m.group(3)) == pr and m.group(4) == head:
+    if m and m.group(1) == "rajiv" and int(m.group(3)) == pr and m.group(4) == head:
         return f"{m.group(1)}:{m.group(2)}@{pr}:{head}"
     return None
+
+
+def is_cto_override(value: str) -> bool:
+    m = OVERRIDE_RE.fullmatch((value or "").strip())
+    return bool(m and m.group(1) == "cto")
 
 
 def is_ci_input(path: str) -> bool:
@@ -456,7 +465,7 @@ def box_packet(pr: int, head: str, blockers, same, repo: str, repo_dir: str | No
     lines.append("  e2e (remote-qa-runner, named Playwright specs, video ON; the receipt MUST link the MP4s for Slack review):")
     lines += e2e_lines(sel, prev, head)
     lines.append("  next: post the MP4s to Slack, then the CTO head-pinned admin-merge ask (S167). To dispatch a paid round anyway set "
-                 f"{OVERRIDE_ENV}=cto:<ts>@{pr}:{head} (or rajiv:<ts>@{pr}:{head}); it is logged.")
+                 f"{OVERRIDE_ENV}=rajiv:<ts>@{pr}:{head} (Rajiv only; cto tokens are refused); it is logged.")
     return lines
 
 
@@ -476,7 +485,12 @@ def evaluate(repo: str, pr: int, head: str, repo_dir: str | None, env=None, dry:
         if not dry:
             log(f"paid_round override pr={pr} head={head} override={ov} blocked_by={blocked_by}")
         return 0, [f"{tag}paid_round: dispatch pr={pr} head={head} OVERRIDE {ov} (logged; blocked by {blocked_by})", tail]
-    return EXIT_BOX, box_packet(pr, head, blockers, same, repo, repo_dir, selector) + [tail]
+    refusal = []
+    if is_cto_override(env.get(OVERRIDE_ENV, "")):
+        refusal = [f"{tag}paid_round: {REFUSE_CTO}: a cto: token cannot lift the one-paid-round gate; only rajiv:<ts>@{pr}:{head}"]
+        if not dry:
+            log(f"paid_round override REFUSED pr={pr} head={head} reason=PAID_ROUND_OVERRIDE_REQUIRES_RAJIV blocked_by={blocked_by}")
+    return EXIT_BOX, refusal + box_packet(pr, head, blockers, same, repo, repo_dir, selector) + [tail]
 
 
 def main(argv=None) -> int:
