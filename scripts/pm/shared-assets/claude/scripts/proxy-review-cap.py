@@ -31,6 +31,14 @@ A launcher that exits non-zero before it ever starts the runner records its own 
 is released (pre-spawn release, proxy-agent.sh trap).
 A PM cap disposition posted as a plain `PM 12b: PASS at <sha>` whose own line starts `S153 disposition at REVIEW_CAP_2`
 (or S159) attests the existing round two; it is not a new review (#15485, CTO REVISE at 2c33d16a).
+In-process 12b (PM, 3 Dec: rows #15662 and #15653 counted 2 and 4 rounds for 1 and 2 real reviews): an in-process
+`reserve` stores a reservation whose token the PM's own verdict comment usually never carries, so strict token pairing
+counted the reservation and the posted verdict as two rounds. `reserve` now marks such a record `inprocess` and prints the
+exact receipt line to put in the verdict. A verdict already posted without it is bound with an explicit, validated
+`pair <agent> <brief> <token> <comment id>`: both ids are named by the caller and checked against the ledger and GitHub
+history (a 12b verdict by a trusted author, no receipt line of its own, not paired before). Nothing is ever inferred from
+text, head or time. The bond lives on the reservation record, so a deleted comment leaves the reservation counting.
+A one-line carry-forward (`PM 12b: PASS at <sha> (carries ...`) with no receipt line is evidence, not a review.
 """
 import json
 import os
@@ -63,6 +71,7 @@ S153_REVISE = "Reviewer verdict at this head was REVISE with REVIEW_CAP_2 (round
 # A PM cap disposition posted as a plain "PM 12b: PASS at <sha>" first line (CTO REVISE on #15485 at 2c33d16a, C0ALZJHGE49
 # thread 1796109360.879769): its own line says it dispositions REVIEW_CAP_2, so it attests round two instead of being a new review.
 S153_ATTESTATION = re.compile(r"^S1(?:53|59) disposition at REVIEW_CAP_2\b", re.M)
+CARRY_LINE = re.compile(rf"^#{{0,6}} ?PM 12b: PASS at {SHA} \((?:carries|carry-forward)\b", re.I)
 WAIVED = "other:"  # Receipt key prefix for an all-`other` verdict; the rest of the key is the comment id.
 _TAGS = "data-loss/security|data-loss|security|behavior-regression|behavior|product|other"
 FINDING_TAG = re.compile(
@@ -123,6 +132,8 @@ def is_verdict(stage, lines, tokens):
         verdict = PM.match(first)
         if not verdict:
             return False
+        if verdict[2] == "PASS" and not tokens and CARRY_LINE.match(first):
+            return False  # the PM's own one-line carry-forward names the PASS it carries; it is not a new review
         # Only evidence-only PASS markers are carry-forwards. A negative
         # verdict can cite carried proof without ceasing to be a review.
         details = [line.strip() for line in lines[1:]
@@ -255,6 +266,8 @@ def reservation_token(entry):
 def new_reservation(token, environ, now):
     """The record stored for a launch. The launcher passes its pid and out file; the in-process path passes neither."""
     entry = {"token": token, "created_at": now}
+    if inprocess_reserve(environ):
+        entry["inprocess"] = True  # the PM's own Agent run: no out file, no completion file, no launcher receipt
     pid = environ.get("PROXY_REVIEW_CAP_PID", "")
     if re.fullmatch(r"[0-9]{1,10}", pid) and int(pid) > 0:
         entry["pid"] = int(pid)
@@ -327,9 +340,33 @@ def reservation_abandoned(entry, posted, now):
     return out_state(out_file, token, now, completed_refusal=int(rc) in (73, 74, 75)) == "none"
 
 
+def inprocess_reserve(environ):
+    """True for the PM's in-process 12b reserve (PROXY_REVIEW_CAP_INPROCESS=1), never for a proxy-agent launch."""
+    return environ.get("PROXY_REVIEW_CAP_INPROCESS") == "1" and environ.get("PROXY_REVIEW_CAP_CALLER") != "proxy-agent"
+
+
+def paired_receipts(receipts, reservations):
+    """The receipts with each explicitly paired verdict carrying its reservation's token (see `pair`).
+
+    Only the `paired_comment` a validated `pair` stored on a reservation counts. A paired verdict is then one round with
+    its reservation, and a waived (all-`other`) one frees it like any other waived verdict. Fresh GitHub history never
+    erases a pairing, because it lives on the reservation record and is applied here, at counting time.
+    """
+    paired = {}
+    for entry in reservations:
+        comment = entry.get("paired_comment") if isinstance(entry, dict) else None
+        if isinstance(comment, str) and comment.isdigit():
+            paired[comment] = reservation_token(entry)
+    if not paired:
+        return receipts
+    return {key: (paired.get(key[len(WAIVED):] if key.startswith(WAIVED) else key) if token is None else token)
+            for key, token in receipts.items()}
+
+
 def split_reservations(stage, receipts, reservations, now=None):
     """(counted tokens, released tokens) of the stored reservations. Only 12b releases abandoned launches."""
     now = time.time() if now is None else now
+    receipts = paired_receipts(receipts, reservations)
     waived = {token for key, token in receipts.items() if key.startswith(WAIVED) and token}
     posted = {token for token in receipts.values() if token}
     counted, released = set(), set()
@@ -347,6 +384,7 @@ def round_counts(stage, receipts, reservations, now=None):
     # that receipt. An untagged receipt cannot silently free a reserved slot.
     # An all-`other` verdict is a PASS: it takes no round and frees its reservation. A 12b launch proven abandoned
     # (reservation_abandoned) is freed too; its token is on no receipt, so no posted verdict can be lost by that.
+    receipts = paired_receipts(receipts, reservations)
     reserved = split_reservations(stage, receipts, reservations, now)[0]
     tokens = [token for key, token in receipts.items() if key != S153_ROUND_TWO and not key.startswith(WAIVED)]
     if stage == "qa":
@@ -398,6 +436,83 @@ def check(conn, stage, pr, reserve, debug=False, environ=None):
     if token:
         note += f" receipt={token}"
     return rc, note, token
+
+
+def pair_in_ledger(conn, stage, pr, token, comment_id, pages, now=None):
+    """Bind the posted 12b verdict `comment_id` to the reservation `token`: (rc, note). Commits only on success.
+
+    An explicit PM attestation, never an inference: the caller names both ids and every check below must hold (CTO ruling
+    on #15492: text, head or time similarity never pairs). The verdict must be a 12b verdict by a trusted author that has
+    no receipt line of its own, and neither side may already be paired or posted.
+    """
+    now = time.time() if now is None else now
+    label = f"stage={stage} pr={pr}"
+
+    def refuse(reason):
+        return 76, f"PAIR_REFUSED {label} reason={reason}"
+
+    if stage != "12b":
+        return refuse("12b_only")
+    if not re.fullmatch(r"[0-9a-f]{32}", token or "") or not re.fullmatch(r"[0-9]+", comment_id or ""):
+        return refuse("token_or_comment_id_malformed")
+    comment = next((c for page in pages for c in page if str(c.get("id")) == comment_id), None)
+    if comment is None:
+        return refuse("comment_not_found")
+    body = comment["body"].rstrip()
+    lines = body.splitlines()
+    if not lines or not is_verdict(stage, lines, set(TOKEN.findall(body))):
+        return refuse("comment_is_not_a_12b_verdict")
+    if TOKEN.search(body):
+        return refuse("comment_carries_its_own_receipt")
+    if comment.get("author_association") not in TRUSTED_ASSOCIATIONS:
+        return refuse("comment_author_not_trusted")
+    saved = conn.execute("SELECT receipts, reservations FROM rounds WHERE pr=? AND stage=?", (pr, stage)).fetchone()
+    receipts, reservations = (json.loads(saved[0]), json.loads(saved[1])) if saved else ({}, [])
+    receipts = merge_receipts(receipts, read_receipts(stage, pages))
+    index = next((i for i, entry in enumerate(reservations) if reservation_token(entry) == token), None)
+    if index is None:
+        return refuse("reservation_not_found")
+    for entry in reservations:
+        bond = entry.get("paired_comment") if isinstance(entry, dict) else None
+        if bond and (reservation_token(entry) == token or bond == comment_id):
+            return refuse("reservation_or_comment_already_paired")
+    if token in {value for value in receipts.values() if value}:
+        return refuse("reservation_already_posted")
+    entry = reservations[index] if isinstance(reservations[index], dict) else {"token": token}
+    reservations[index] = {**entry, "paired_comment": comment_id, "paired_at": now}
+    conn.execute("INSERT OR REPLACE INTO rounds VALUES (?, ?, ?, ?)",
+                 (pr, stage, json.dumps(receipts), json.dumps(reservations)))
+    conn.commit()
+    occupied, receipt_count, reservation_count = round_counts(stage, receipts, reservations, now)
+    return 0, (f"PAIRED {label} token={token} comment={comment_id} "
+               f"revise_rounds={occupied} receipts={receipt_count} reservations={reservation_count}")
+
+
+def pair_mode(stage, pr, flags, database):
+    """`pair <agent> <brief> <token> <comment id>`: the only writer of a pairing (see the module docstring)."""
+    if len(flags) != 2:
+        print(f"proxy-agent: PAIR_REFUSED stage={stage} pr={pr} reason=usage; pair <agent> <brief> <token> <comment id>",
+              file=sys.stderr)
+        return 76
+    conn = None
+    try:
+        pages = _gh_json(f"repos/Scribie/heydonna-app/issues/{pr}/comments?per_page=100", "--paginate", "--slurp")
+        if not isinstance(pages, list) or any(not isinstance(page, list) for page in pages):
+            raise ValueError("unexpected comment pages")
+        os.umask(0o077)
+        database.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        conn = sqlite3.connect(database, timeout=20)
+        conn.execute("CREATE TABLE IF NOT EXISTS rounds (pr INTEGER, stage TEXT, receipts TEXT, reservations TEXT, PRIMARY KEY(pr, stage))")
+        conn.execute("BEGIN IMMEDIATE")
+        rc, note = pair_in_ledger(conn, stage, pr, flags[0], flags[1], pages)
+    except (OSError, ValueError, sqlite3.Error, TypeError, KeyError, subprocess.SubprocessError):
+        print(f"proxy-agent: PAIR_UNKNOWN stage={stage} pr={pr} reason=state_or_github_unavailable", file=sys.stderr)
+        return 76
+    finally:
+        if conn is not None:
+            conn.close()
+    print(f"proxy-agent: {note}", file=sys.stderr)
+    return rc
 
 
 def reserve_allowed(environ):
@@ -468,6 +583,8 @@ def main(mode, agent_type, brief_path, *flags):
         pr = int(candidates[0])
         if mode == "disposition":
             return disposition(stage, pr, "--post" in flags)
+        if mode == "pair":
+            return pair_mode(stage, pr, flags, root / "proxy-review-cap.sqlite3")
         database = root / "proxy-review-cap.sqlite3"
         reserve = mode == "reserve"
         if reserve:
@@ -480,6 +597,9 @@ def main(mode, agent_type, brief_path, *flags):
             conn = sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)
         rc, note, token = check(conn, stage, pr, reserve, is_debug_brief(brief))
         print(f"proxy-agent: {note}", file=sys.stderr)
+        if token and inprocess_reserve(os.environ):
+            print(f"proxy-agent: IN_PROCESS_RECEIPT stage={stage} pr={pr} end the posted verdict with this exact line so it pairs "
+                  f"with its reservation: REVIEW_ROUND_RECEIPT: {token}", file=sys.stderr)
         if token:
             print(token)
         return rc
