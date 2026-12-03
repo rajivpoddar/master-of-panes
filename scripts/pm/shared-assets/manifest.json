@@ -1114,9 +1114,9 @@
       "canonical_target": "/Users/rajiv/.claude/scripts/pm/heartbeat/merge-main-breaker.py",
       "dependencies": [],
       "dependency_status": "closed",
-      "mode": 484,
+      "mode": 493,
       "ownership_class": "shared-claude-hourly-heartbeat",
-      "sha256": "3c5d70aeae78196ac396a1c0bbaa468df1e9365ad7281707149fc858e1cb132a",
+      "sha256": "627adba3934ca093dbb2a688acf9c6413db34beda7caf986756152d8c74a09ec",
       "source_path": "claude/scripts/pm/heartbeat/merge-main-breaker.py"
     },
     {
