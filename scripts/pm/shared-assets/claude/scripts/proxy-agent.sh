@@ -186,7 +186,7 @@ if [[ "${PROXY_AGENT_DRY_RUN:-}" != 1 ]]; then
   export PROXY_AGENT_RUN_TOKEN="$(date -u +%Y%m%dT%H%M%SZ)-$$-$RANDOM"
   python3 -I "$STATE_HELPER" acquire --name "$PROXY_AGENT_RUN_NAME" --token "$PROXY_AGENT_RUN_TOKEN" || exit 2
   RUN_LOCK_PARENT=1
-  trap 'pa_exit_rc=$?; if [[ "$pa_exit_rc" != 0 && -n "${REVIEW_ROUND_TOKEN:-}" && -n "${JOB_DIR:-}" && "${PA_RUNNER_ATTEMPTED:-0}" == 0 && ! -e "$JOB_DIR/rc" ]]; then printf "%s\n" "$pa_exit_rc" > "$JOB_DIR/rc"; fi; if [[ "${RUN_LOCK_PARENT:-0}" == 1 ]]; then python3 -I "$STATE_HELPER" abandon --name "$PROXY_AGENT_RUN_NAME" --token "$PROXY_AGENT_RUN_TOKEN" --rc "$pa_exit_rc" --disk-low "${PA_DISK_LOW:-0}" --in-process "${PA_IN_PROCESS_OFFERED:-0}" || true; fi; exit "$pa_exit_rc"' EXIT
+  trap 'pa_exit_rc=$?; if [[ "$pa_exit_rc" != 0 && -n "${REVIEW_ROUND_TOKEN:-}" && -n "${JOB_DIR:-}" && "${PA_RUNNER_ATTEMPTED:-0}" == 0 ]]; then python3 -I "$REVIEW_CAP_HELPER" release "$TYPE" "$REVIEW_CAP_BRIEF" "$REVIEW_ROUND_TOKEN" || printf "proxy-agent: WARN review reservation release failed\n" >&2; if [[ ! -e "$JOB_DIR/rc" ]]; then printf "%s\n" "$pa_exit_rc" > "$JOB_DIR/rc"; fi; fi; if [[ "${RUN_LOCK_PARENT:-0}" == 1 ]]; then python3 -I "$STATE_HELPER" abandon --name "$PROXY_AGENT_RUN_NAME" --token "$PROXY_AGENT_RUN_TOKEN" --rc "$pa_exit_rc" --disk-low "${PA_DISK_LOW:-0}" --in-process "${PA_IN_PROCESS_OFFERED:-0}" || true; fi; exit "$pa_exit_rc"' EXIT
   if [[ -n "$RESUME_NAME" ]]; then
     RESUME_ASSIGNMENTS="$(python3 -I "$STATE_HELPER" resume --name "$PROXY_AGENT_RUN_NAME" --token "$PROXY_AGENT_RUN_TOKEN")" || exit 2
     eval "$RESUME_ASSIGNMENTS"
@@ -2452,6 +2452,8 @@ def spawn(model, cap, command):
             if not entry["child_start"]:
                 raise OSError("child start time unavailable")
             write_fences(lock, entries)
+            if os.environ.get("PA_REVIEW_STARTED_FILE"):
+                Path(os.environ["PA_REVIEW_STARTED_FILE"]).touch()
             os.write(write_fd, b"1")
         except BaseException:
             entries.remove(entry)
@@ -2557,6 +2559,7 @@ proxy_agent_run_segment() {
     PA_SPARK_CAP_SOURCE="$spark_source" PA_SPARK_FALLBACK="${_PA_QWEN_ENV_CAP:-6}" \
       proxy_agent_process_policy spawn "$id" "$(proxy_agent_spark_cap)" "$@"
   else
+    if [[ -n "${PA_REVIEW_STARTED_FILE:-}" ]]; then : > "$PA_REVIEW_STARTED_FILE" || return 75; fi
     "$@"
   fi
 }
@@ -3090,7 +3093,7 @@ proxy_agent_print_metering() {
 
 # Cap only the proxy launch paths. In-process Agent hooks are intentionally untouched.
 proxy_agent_resolve_type
-REVIEW_CAP_HELPER="$(dirname "$0")/proxy-review-cap.py"
+REVIEW_CAP_HELPER="$(cd "$(dirname "$0")" && pwd)/proxy-review-cap.py"
 proxy_agent_review_cap() {
   case "$TYPE" in
     pm-admission-reviewer|hd-proof-qa)
@@ -3098,7 +3101,7 @@ proxy_agent_review_cap() {
       if [[ -r "$REVIEW_CAP_HELPER" ]]; then
         # The launcher's own pid ($$ outlives the lane: it waits on the tmux channel) and out file let the helper tell a
         # launch that died before any verdict from a running or finished one (phantom 12b rounds, #15486/#15389).
-        PROXY_REVIEW_CAP_CALLER=proxy-agent PROXY_REVIEW_CAP_PID="$$" PROXY_REVIEW_CAP_OUT="${OUT:-}" PROXY_REVIEW_CAP_COMPLETION="${JOB_DIR:+$JOB_DIR/rc}" python3 -I "$REVIEW_CAP_HELPER" "$1" "$TYPE" "$ROLE_BRIEF" || rc=$?
+        PROXY_REVIEW_CAP_CALLER=proxy-agent PROXY_REVIEW_CAP_PID="$$" PROXY_REVIEW_CAP_OUT="${OUT:-}" PROXY_REVIEW_CAP_COMPLETION="${JOB_DIR:+$JOB_DIR/rc}" python3 -I "$REVIEW_CAP_HELPER" "$1" "$TYPE" "${REVIEW_CAP_BRIEF:-$ROLE_BRIEF}" || rc=$?
         [[ "$rc" != 76 ]] || return 76
         [[ "$rc" != 0 ]] || return 0
       fi
@@ -3646,6 +3649,9 @@ if [[ "$MODEL_ID" == inkling-2-mini && "$FENCE_ON" == 1 ]]; then
 fi
 [[ "$OUT" = /* ]] || OUT="$PWD/$OUT"
 [[ "$LOG" = /* ]] || LOG="$PWD/$LOG"
+case "$TYPE" in
+  pm-admission-reviewer|hd-proof-qa) REVIEW_CAP_BRIEF="$JOB_DIR/review-brief"; cp "$ROLE_BRIEF" "$REVIEW_CAP_BRIEF" || exit 2;;
+esac
 REVIEW_ROUND_TOKEN="$(proxy_agent_review_cap reserve)" || exit $?
 {
   printf '#!/bin/bash\nset +e\n'
@@ -3662,6 +3668,9 @@ REVIEW_ROUND_TOKEN="$(proxy_agent_review_cap reserve)" || exit $?
   printf 'OWN_WINDOW_ID="$(tmux display-message -p -t "$TMUX_PANE" "#{window_id}" 2>/dev/null || true)"\n'
   printf 'tmux set-option -w -t "$TMUX_PANE" remain-on-exit off || true\n'
   printf 'PA_ACTUAL_MODEL=%q; export PA_ACTUAL_MODEL_FILE=%q PA_CAPACITY_STOP_FILE=%q\n' "$MODEL_ID" "$JOB_DIR/actual-model" "$JOB_DIR/capacity-stop"
+  if [[ -n "$REVIEW_ROUND_TOKEN" ]]; then
+    printf 'export PA_REVIEW_STARTED_FILE=%q\n' "$JOB_DIR/review-started"
+  fi
   printf 'notify_issue_stop() {\n'
   case "$TYPE" in
     hd-planner|hd-builder|hd-proof-qa|hd-investigator)
@@ -3671,6 +3680,9 @@ REVIEW_ROUND_TOKEN="$(proxy_agent_review_cap reserve)" || exit $?
   esac
   printf '}\n'
   printf 'complete() { rc=$?; trap - EXIT; if [[ -s "$PA_ACTUAL_MODEL_FILE" ]]; then IFS= read -r PA_ACTUAL_MODEL < "$PA_ACTUAL_MODEL_FILE"; fi\n'
+  if [[ -n "$REVIEW_ROUND_TOKEN" ]]; then
+    printf 'if [[ ! -e "$PA_REVIEW_STARTED_FILE" ]]; then python3 -I %q release %q %q %q || printf "proxy-agent: WARN review reservation release failed\\n" >&2; fi\n' "$REVIEW_CAP_HELPER" "$TYPE" "$REVIEW_CAP_BRIEF" "$REVIEW_ROUND_TOKEN"
+  fi
   # The current runner's marker (not the last segment's output) owns a raced Spark refusal.
   printf 'pa_stop_reason=""; pa_stop_token="$PROXY_AGENT_RUN_TOKEN"; pa_issue_notice=""\n'
   printf 'if [[ "$rc" == 75 && -s "$PA_CAPACITY_STOP_FILE" ]]; then pa_stop_reason=capacity-stop; if [[ -n "$pa_stop_token" ]] && python3 -I %q finish --name "$PROXY_AGENT_RUN_NAME" --token "$pa_stop_token" --model "$PA_ACTUAL_MODEL" --rc 75 --reason capacity-stop --result "CAPACITY: Spark capacity admission refused"; then pa_stop_token=""; fi; pa_issue_notice="$(notify_issue_stop)"; fi\n' "$STATE_HELPER"

@@ -37,7 +37,15 @@ exec /bin/cat "$FIXTURE"
 STUB
 cat > "$work/bin/tmux" <<'STUB'
 #!/usr/bin/env python3
-import os, pathlib, re, shlex, sys
+import os, pathlib, re, shlex, subprocess, sys
+if os.environ.get('FIXTURE_ADMISSION_REFUSAL') == '1' and sys.argv[1] == 'new-session':
+    run = pathlib.Path(shlex.split(sys.argv[-1])[1])
+    with open(pathlib.Path.home() / '.claude/state/proxy-caps.env', 'a') as caps:
+        caps.write('SPARK_PROXY_CAP=0\n')
+    subprocess.run(['bash', str(run)], check=False)
+    sys.exit(0)
+if os.environ.get('FIXTURE_ADMISSION_REFUSAL') == '1' and sys.argv[1] in ('display-message', 'set-option', 'wait-for', 'kill-window'):
+    sys.exit(0)
 if sys.argv[1] == 'has-session':
     sys.exit(1)
 if sys.argv[1] == 'new-session':
@@ -347,4 +355,23 @@ with sqlite3.connect(sys.argv[1]) as db:
     db.execute("UPDATE rounds SET reservations=? WHERE pr=362 AND stage='12b'", (json.dumps(rows),))
 PY
   PROXY_AGENT_DRY_RUN=1 run live-or-unconfirmed-keeps "$pm" 76 'REVIEW_CAP_2 stage=12b pr=362 revise_rounds=2 receipts=0 reservations=2'
+)
+
+# Refuse at the runner's locked segment admission, after the review reservation.
+(
+  case_home segment-refusal
+  printf 'PR: 363\n' > "$work/brief"
+  printf 'import sys\nfrom pathlib import Path\nPath(sys.argv[1]).write_text("")\nsys.stdin.read()\n' > "$HOME/.claude/scripts/proxy-agent-stream.py"
+  printf '#!/bin/bash\nexit 0\n' > "$HOME/.claude/scripts/proxy-agent-stop.sh"
+  rc=0
+  FIXTURE_ADMISSION_REFUSAL=1 bash "$launcher" "$pm" "$work/brief" --cwd "$work/checkout" --model qwen3.8-flash-next >"$work/refusal.out" 2>"$work/refusal.err" || rc=$?
+  [[ "$rc" == 75 ]] || { printf 'FAIL admission-refusal rc=%s\n' "$rc" >&2; /bin/cat "$work/refusal.err" >&2; exit 1; }
+  python3 -I - "$HOME/.claude/state/proxy-review-cap.sqlite3" <<'PY'
+import json, sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    row = db.execute("SELECT reservations FROM rounds WHERE pr=363 AND stage='12b'").fetchone()
+    assert row is not None and json.loads(row[0]) == [], row
+PY
+  PROXY_AGENT_DRY_RUN=1 run admission-refusal-round "$pm" 0 'revise_rounds=0 receipts=0 reservations=0 round=1'
+  printf 'PASS admission-refusal preserves reservations and round\n'
 )

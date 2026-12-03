@@ -559,6 +559,19 @@ def disposition(stage, pr, post):
     return 0
 
 
+def release_reservation(conn, stage, pr, token):
+    """Remove only the exact reservation for a launch proven not to have started."""
+    if not re.fullmatch(r"[0-9a-f]{32}", token):
+        raise ValueError("invalid reservation token")
+    conn.execute("BEGIN IMMEDIATE")
+    row = conn.execute("SELECT reservations FROM rounds WHERE pr=? AND stage=?", (pr, stage)).fetchone()
+    if row:
+        reservations = json.loads(row[0])
+        reservations = [entry for entry in reservations if reservation_token(entry) != token]
+        conn.execute("UPDATE rounds SET reservations=? WHERE pr=? AND stage=?", (json.dumps(reservations), pr, stage))
+    conn.commit()
+
+
 def main(mode, agent_type, brief_path, *flags):
     stage = STAGES[agent_type]
     if mode == "reserve" and not reserve_allowed(os.environ):
@@ -586,6 +599,12 @@ def main(mode, agent_type, brief_path, *flags):
         if mode == "pair":
             return pair_mode(stage, pr, flags, root / "proxy-review-cap.sqlite3")
         database = root / "proxy-review-cap.sqlite3"
+        if mode == "release":
+            if len(flags) != 1 or not database.exists():
+                raise ValueError("release requires an existing ledger and token")
+            conn = sqlite3.connect(database, timeout=20)
+            release_reservation(conn, stage, pr, flags[0])
+            return 0
         reserve = mode == "reserve"
         if reserve:
             os.umask(0o077)
