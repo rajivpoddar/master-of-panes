@@ -193,7 +193,9 @@ def candidates(req):
     models = TIERS[req.tier]
     if req.role in {'hd-builder', 'hd-proof-qa'} and req.env.get('PROXY_AGENT_PI_DEFAULT', '0') != '0':
         models = tuple('pi/' + INK if m == INK else m for m in models)
-    if req.ban_source == 'handoff':
+    # Every review role (pm-admission-reviewer, pm-arch-reviewer, codex-*-reviewer) skips Spark/Inkling (CTO C0ALZJHGE49 thread
+    # 1796262301.674619, MoP 22ca4cf7 follow-up). An exact pin still bypasses this.
+    if req.ban_source == 'handoff' or req.role.endswith('-reviewer'):
         models = tuple(m for m in models if pool_of(m) != 'spark')
     elif req.ban_source == 'save-v2':
         models = tuple(m for m in models if pool_of(m) in {'claude', 'ultra', 'codex'})

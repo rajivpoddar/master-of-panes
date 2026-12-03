@@ -47,7 +47,7 @@ def test_light_ops_lanes_are_tier_0(role, brief):
 @pytest.mark.parametrize('role, brief', [
     ('hd-builder', ''), ('hd-builder', 'PRIORITY: P2\nWORK_SHAPE: small-rework'), ('hd-builder', 'PRIORITY: P3'),
     ('hd-builder', 'MODE: IMPLEMENT\nSPECIALIST: security-reviewer'), ('hd-proof-qa', ''), ('pm-proof-qa', ''),
-    ('pm-admission-reviewer', ''), ('mop-main-repair', ''), ('pm-ops-tooling', ''), ('ci-repair-agent', ''),
+    ('mop-main-repair', ''), ('pm-ops-tooling', ''), ('ci-repair-agent', ''),
     ('claude', 'MODE: ops'),
 ])
 def test_standard_workflow_lanes_are_tier_1(role, brief):
@@ -60,12 +60,45 @@ def test_standard_workflow_lanes_are_tier_1(role, brief):
     ('hd-builder', 'WORKSTREAM: save-lockout'), ('hd-builder', 'WORK_FLAVOR: sync-lockout'),
     ('hd-builder', 'WORKSTREAM: m88'), ('hd-builder', 'MODE: IMPLEMENT\nSPECIALIST: sync-manager-specialist'),
     ('hd-builder', 'WORKSTREAM: billing-metering'), ('hd-builder', 'WORKSTREAM: save-v2'),
-    ('hd-investigator', ''), ('explore-issue-agent', ''), ('pm-arch-reviewer', ''), ('hd-planner', ''),
-    ('growth', ''), ('blog-post-builder', ''), ('codex-code-reviewer', ''),
+    ('hd-investigator', ''), ('explore-issue-agent', ''), ('hd-planner', ''),
+    ('growth', ''), ('blog-post-builder', ''),
 ])
 def test_frontier_lanes_are_tier_2(role, brief):
     r = req(role, brief)
     assert r.tier == 2 and candidates(r) == TIERS[2]
+
+
+REVIEW_ROLES = ('pm-admission-reviewer', 'pm-arch-reviewer', 'codex-plan-reviewer', 'codex-code-reviewer', 'codex-arch-reviewer',
+                'codex-qa-reviewer', 'codex-diag-reviewer', 'security-reviewer')
+
+
+@pytest.mark.parametrize('role', REVIEW_ROLES)
+def test_review_roles_never_get_inkling_but_keep_their_tier_order(role):
+    r = req(role)
+    got = candidates(r)
+    assert INK not in got and 'pi/' + INK not in got and all(pool_of(m) != 'spark' for m in got)
+    assert got == tuple(m for m in TIERS[r.tier] if m != INK)
+    # also under P0/rung escalation and the pi default env
+    for rr in (req(role, 'PRIORITY: P0'), req(role, rung=2), Request(role, 'auto', 1, '', {'PROXY_AGENT_PI_DEFAULT': '1'})):
+        assert all(pool_of(m) != 'spark' for m in candidates(rr))
+
+
+@pytest.mark.parametrize('role', REVIEW_ROLES)
+def test_review_roles_never_get_inkling_even_with_spark_open(role):
+    ok = dict.fromkeys(('opencode', 'claude', 'ultra', 'codex', 'grok', 'sarvam'), (True, 'ok'))
+    d = decide(req(role), Meter(**ok), {}, lambda m: True, 10, spark_throughput=lambda n: (True, 'ok'))
+    assert d.model not in (INK, 'pi/' + INK) and pool_of(d.model) != 'spark'
+
+
+@pytest.mark.parametrize('role', ('hd-builder', 'hd-proof-qa', 'mop-main-repair', 'cleanup-pr-runner', 'hd-planner', 'pm-ops-tooling'))
+def test_non_review_roles_still_get_inkling_first_with_spark_open(role):
+    ok = dict.fromkeys(('opencode', 'claude', 'ultra', 'codex', 'grok', 'sarvam'), (True, 'ok'))
+    assert candidates(req(role))[0] == INK
+    assert decide(req(role), Meter(**ok), {}, lambda m: True, 10, spark_throughput=lambda n: (True, 'ok')).model == INK
+
+
+def test_exact_pin_still_bypasses_the_reviewer_spark_skip():
+    assert candidates(req('pm-admission-reviewer', model=INK)) == (INK,)
 
 
 def test_p0_and_p1_hd_builder_are_tier_2_but_p0_override_env_counts_too():
