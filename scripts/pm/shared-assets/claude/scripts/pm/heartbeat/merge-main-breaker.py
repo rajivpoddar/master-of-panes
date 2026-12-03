@@ -2,7 +2,13 @@
 """Read-only hourly check. stdin: [{"number": PR, "headRefOid": "<full SHA>"}, ...].
 
 Pass the full main SHA from the same hourly read. Required Git objects must
-already exist locally; this script never fetches or changes refs or worktrees.
+already exist locally; the evaluation never fetches or changes refs or worktrees.
+
+--refresh-mirror (PM 3 Dec: the 05:14 run read a mirror last fetched 04:06 and returned UNAVAILABLE for 7 PRs, because
+nothing refreshed ~/.cache/heydonna-mirror.git except a lane launch) first runs the existing locked helper
+`lane-clone.sh mirror` with the TTL forced to 0. That helper only fetches branch heads and tags into the mirror: it never
+touches a remote, a config or a lane worktree. A refresh that fails or times out is reported on stderr and on every
+UNAVAILABLE row, and the evaluation still runs on what the mirror holds. A row is never read as clean without its objects.
 """
 
 import argparse
@@ -17,10 +23,28 @@ from pathlib import Path
 SHA = re.compile(r'[0-9a-f]{40}')
 LIMIT = 3
 BUDGET_SECONDS = 20
+REFRESH_TIMEOUT_SECONDS = 120
+LANE_CLONE = Path(os.environ.get('MERGE_MAIN_BREAKER_LANE_CLONE') or Path.home() / '.claude/scripts/lane-clone.sh')
 
 
 class Unavailable(Exception):
     pass
+
+
+def refresh_mirror(repo):
+    """Fetch the mirror once, before the read-only evaluation. None on success, else a short reason."""
+    env = {**os.environ, 'LANE_MIRROR_DIR': str(repo), 'LANE_MIRROR_TTL_S': '0'}
+    try:
+        result = subprocess.run(['bash', str(LANE_CLONE), 'mirror'], env=env, stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, timeout=REFRESH_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        return f'timeout after {REFRESH_TIMEOUT_SECONDS}s'
+    except OSError:
+        return 'lane-clone.sh not runnable'
+    if result.returncode != 0:
+        tail = (result.stderr.strip().splitlines() or [''])[-1][:160]
+        return f'rc={result.returncode} {tail}'.strip()
+    return None
 
 
 def git_reader(repo, deadline):
@@ -76,6 +100,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--repo-dir', required=True, type=Path)
     parser.add_argument('--main', required=True, help='full SHA of the observed main tip')
+    parser.add_argument('--refresh-mirror', action='store_true',
+                        help='fetch the mirror first (lane-clone.sh mirror, TTL 0); the evaluation itself stays read-only')
     args = parser.parse_args(argv)
     if not SHA.fullmatch(args.main):
         parser.error('--main must be a full lowercase Git SHA')
@@ -90,7 +116,14 @@ def main(argv=None):
     except (ValueError, TypeError, KeyError):
         print('UNAVAILABLE: expected unique positive PR numbers with full head SHAs', file=sys.stderr)
         return 2
+    refresh_failure = refresh_mirror(args.repo_dir) if args.refresh_mirror and prs else None
+    if args.refresh_mirror and prs:
+        print('MIRROR_REFRESH: ok' if refresh_failure is None else f'MIRROR_REFRESH: failed ({refresh_failure})', file=sys.stderr)
     rows = evaluate(prs, args.main, git_reader(args.repo_dir, time.monotonic() + BUDGET_SECONDS)) if prs else []
+    if refresh_failure:
+        for row in rows:
+            if row['status'] == 'UNAVAILABLE':
+                row['reason'] += f'; mirror refresh failed ({refresh_failure})'
     print(json.dumps(rows, indent=2))
     return 2 if any(row['status'] == 'UNAVAILABLE' for row in rows) else 0
 

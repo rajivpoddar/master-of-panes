@@ -1116,7 +1116,7 @@
       "dependency_status": "closed",
       "mode": 484,
       "ownership_class": "shared-claude-hourly-heartbeat",
-      "sha256": "627adba3934ca093dbb2a688acf9c6413db34beda7caf986756152d8c74a09ec",
+      "sha256": "3c5d70aeae78196ac396a1c0bbaa468df1e9365ad7281707149fc858e1cb132a",
       "source_path": "claude/scripts/pm/heartbeat/merge-main-breaker.py"
     },
     {
@@ -1865,7 +1865,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-hourly-heartbeat",
-      "sha256": "cc674619da8463165fa0b44b5cc6bcf69ee47dac01052d4e761fc71e8b044782",
+      "sha256": "eca8a3afec28683c0b099571deb0d810aa280f5b1aeef12cfd4f0a4c3d00b19c",
       "source_path": "claude/skills/hourly-report-processing/SKILL.md"
     },
     {
