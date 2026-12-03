@@ -634,7 +634,12 @@ main_merge_probe() {
     if [ "$hyd_fail" = 1 ]; then
       hdec=unknown
     else
-      hres=$(timeout --kill-after=5 "$OVERLAP_TIMEOUT" python3 -I "$SCRIPT_DIR/pm-admit-hunk-overlap.py" --repo "$MAIN_REPO" --base "$base" --pr "$head" --main "$main" --window 20 2>/dev/null) || hrc=$?
+      # The helper's stderr (one `parse failure file=... rev=... error=...` line per unparseable revision) is captured and, on its typed rc 3
+      # refusal, replayed to this script's stderr so the admission log names the file that made the decision unknown. Stdout receipt unchanged.
+      local herr; herr=$(mktemp "${TMPDIR:-/tmp}/pm-admit-hunk-err.XXXXXX") || herr=/dev/null
+      hres=$(timeout --kill-after=5 "$OVERLAP_TIMEOUT" python3 -I "$SCRIPT_DIR/pm-admit-hunk-overlap.py" --repo "$MAIN_REPO" --base "$base" --pr "$head" --main "$main" --window 20 2>"$herr") || hrc=$?
+      if [ "$hrc" = 3 ] && [ "$herr" != /dev/null ]; then sed 's/^/RULE62_HELPER_STDERR: /' "$herr" | head -5 >&2 || true; fi
+      if [ "$herr" != /dev/null ]; then : >"$herr"; command rm -f -- "$herr" 2>/dev/null || true; fi
       if { [ "$hrc" = 0 ] && [[ "$hres" =~ ^(overlap\ [1-9][0-9]*\ (hunk|symbol)|no_overlap\ 0\ none)\ [^[:space:]]+$ ]]; } ||
          { [ "$hrc" = 3 ] && [[ "$hres" =~ ^unknown\ 0\ (ownership|none)\ [^[:space:]]+$ ]]; }; then
         read -r hdec hn basis nearest <<<"$hres"

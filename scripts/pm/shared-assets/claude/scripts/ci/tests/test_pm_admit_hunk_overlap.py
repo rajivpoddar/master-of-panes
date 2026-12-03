@@ -82,6 +82,17 @@ def schema_lines(tables=('alpha', 'beta', 'gamma')):
     return out
 
 
+def import_lines():
+    """A TS module: three imports on lines 1-3, a blank line, then a 61-line function (lines 5-65)."""
+    return (["import { a } from './a';", "import { b } from './b';", "import type { C } from './c';", '', 'export function f() {']
+            + ['  const v%d = %d;' % (i, i) for i in range(59)] + ['}'])
+
+
+def far_imports():
+    """TS: an import on line 1, 50 comment lines, an import on line 52 (51 lines apart)."""
+    return ["import { a } from './a';"] + ['// pad %d' % i for i in range(50)] + ["import { b } from './b';"]
+
+
 def edit(lines, lineno, text):
     new = list(lines)
     new[lineno - 1] = text
@@ -263,6 +274,62 @@ class HelperDecisionTest(unittest.TestCase):
         self.assertEqual((r.returncode, r.stdout.strip()), (3, 'unknown 0 ownership lib/schema.ts:90'), r.stdout + r.stderr)
         self.assertIn('pm-admit-hunk-overlap: parse failure file=lib/schema.ts rev=%s error=' % f.head[:12], r.stderr)
 
+    # CTO C0ALZJHGE49 ts 1796280332.697909 (follow-up to PR #15689): imports are owned by `import:<module>` plus their local names.
+    def test_import_only_insertion_far_from_main_hunks_is_no_overlap(self):
+        b = import_lines()
+        f = self.fx(b[:3] + ["import { z } from './z';"] + b[3:], edit(b, 50, '  const v45 = 4500;'), base=b)
+        self.assertEqual(f.helper(), 'no_overlap 0 none lib/editor.ts:47')
+
+    def test_import_changes_both_sides_within_window_overlap(self):
+        b = import_lines()
+        f = self.fx(edit(b, 1, "import { a, a2 } from './a';"), edit(b, 2, "import { b, b2 } from './b';"), base=b)
+        self.assertEqual(f.helper(), 'overlap 1 hunk lib/editor.ts:1')
+
+    def test_import_same_local_name_from_two_modules_far_apart_overlaps(self):
+        b = far_imports()
+        f = self.fx(edit(b, 1, "import { x } from './a2';"), edit(b, 52, "import { x } from './b2';"), base=b)
+        self.assertEqual(f.helper(), 'overlap 1 symbol lib/editor.ts:51@sym=x')
+
+    def test_import_same_module_far_apart_overlaps(self):
+        b = far_imports()
+        f = self.fx(edit(b, 1, "import { a, q } from './a';"), edit(b, 52, "import { b } from './a';"), base=b)
+        self.assertEqual(f.helper(), 'overlap 1 symbol lib/editor.ts:51@sym=import:./a')
+
+    def test_import_disjoint_modules_and_names_far_apart_do_not_overlap(self):
+        b = far_imports()
+        f = self.fx(edit(b, 1, "import { a, q } from './a';"), edit(b, 52, "import { b, r } from './b';"), base=b)
+        self.assertEqual(f.helper(), 'no_overlap 0 none lib/editor.ts:51')
+
+    def test_export_from_is_owned_like_an_import(self):
+        b = far_imports()
+        f = self.fx(edit(b, 1, "export { a } from './a';"), edit(b, 52, "export * as ns from './b';"), base=b)
+        self.assertEqual(f.helper(), 'no_overlap 0 none lib/editor.ts:51')
+
+    def test_blank_line_between_imports_is_neutral(self):
+        b = far_imports()
+        f = self.fx(b[:1] + [''] + b[1:], edit(b, 52, "import { b, r } from './b';"), base=b)
+        self.assertEqual(f.helper(), 'no_overlap 0 none lib/editor.ts:51')
+
+    def test_python_imports_are_owned_by_module_and_bound_names(self):
+        b = ['import os', 'from a import q'] + ['# pad %d' % i for i in range(50)] + ['import sys', 'x = 1']
+        disjoint = self.fx(edit(b, 1, 'import os, re'), edit(b, 53, 'import sys, json'), path='lib/m.py', base=b)
+        self.assertEqual(disjoint.helper(), 'no_overlap 0 none lib/m.py:52')
+
+    def test_python_same_bound_name_far_apart_overlaps(self):
+        b = ['import os', 'from a import q'] + ['# pad %d' % i for i in range(50)] + ['import sys', 'x = 1']
+        f = self.fx(edit(b, 2, 'from a import q as same'), edit(b, 53, 'from c import z as same'), path='lib/m.py', base=b)
+        self.assertEqual(f.helper(), 'overlap 1 symbol lib/m.py:51@sym=same')
+
+    def test_schema_blank_line_between_tables_is_neutral(self):
+        b = schema_lines()
+        f = self.fx(b[:46] + [''] + b[46:], edit(b, 100, '    f9: v.string(),'), path=self.SCHEMA, base=b)
+        self.assertEqual(f.helper(), 'no_overlap 0 none lib/schema.ts:54')
+
+    def test_top_level_calls_without_an_object_argument_own_nothing(self):
+        b = ["register('a');"] + ['// pad %d' % i for i in range(50)] + ["register('b');"]
+        f = self.fx(edit(b, 1, "register('a2');"), edit(b, 52, "register('b2');"), base=b)
+        self.assertEqual(f.helper(expected_rc=3), 'unknown 0 ownership lib/editor.ts:51')
+
     SPEC = 'lib/spec.test.ts'
     ITS = [('first', 12), ('second', 30), ('third', 12)]
 
@@ -409,8 +476,8 @@ class MergeOnlyDecisionTest(unittest.TestCase):
                       % (f.head, f.main), out.splitlines())
 
     def test_indeterminate_ownership_refuses_before_update_branch(self):
-        b = ['import { x } from "./x";'] + [f'// filler {i}' for i in range(47)] + ['export const other = 1;']
-        f = Fixture(self.tmp, edit(b, 1, 'import { x } from "./y";'), edit(b, 49, 'export const other = 2;'), base=b)
+        b = ['// header note'] + [f'// filler {i}' for i in range(47)] + ['export const other = 1;']
+        f = Fixture(self.tmp, edit(b, 1, '// header note v2'), edit(b, 49, 'export const other = 2;'), base=b)
         r = f.merge_only(dry_run=False)
         self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
         self.assertEqual(reason_line(r.stdout), 'MAIN_MERGE_REASON: decision=refuse reason=ownership rule=62 head=%s main=%s '
@@ -452,6 +519,8 @@ class MergeOnlyDecisionTest(unittest.TestCase):
         self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
         self.assertIn('decision=refuse reason=ownership', reason_line(r.stdout))
         self.assertIn('RULE62_OWNERSHIP_UNKNOWN', r.stdout)
+        # The helper's stderr diagnostic reaches the admission log on its rc 3 refusal (CTO ts 1796280332.697909).
+        self.assertIn('RULE62_HELPER_STDERR: pm-admit-hunk-overlap: parse failure file=lib/spec.test.ts', r.stderr)
         with open(f.calls) as fh:
             self.assertNotIn('update-branch', fh.read())
 

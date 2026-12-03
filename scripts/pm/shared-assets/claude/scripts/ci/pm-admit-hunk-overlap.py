@@ -33,6 +33,11 @@ declares no name, so every changed line used to be ownerless and the decision fe
 owned by property key: `defineSchema > transcripts` (leading comments included). The same table on both sides is a shared symbol; different
 tables more than the window apart are not; the call's own lines (header, closing line) share with every table, like a describe's own lines.
 
+Import declarations (CTO C0ALZJHGE49 ts 1796280332.697909, follow-up to PR #15689): a TS `import` / `import type` / `export ... from` or a Python
+`import` / `from ... import` is owned by `import:<module>` plus the local names it binds, never left ownerless. Same module, or the same bound name
+from two modules, is a shared symbol (a duplicate identifier); disjoint modules and names are independent and are judged by the +-20 line hunk rule
+alone. Blank and comment-only lines between two consecutive imports are neutral.
+
 A hunk `@@ -a,b` covers old lines [a, a+b-1]. For a pure insertion (b == 0), use the base anchor `a`
 (the line immediately before the insertion, or 0 at the start). The distance is 0 for overlapping ranges,
 20 for a hunk at line 10 and a hunk at line 30.
@@ -129,7 +134,7 @@ function propName(p) {
 }
 function paintCallObjects(stmt) {
   const call = topCall(stmt);
-  if (!call) return;
+  if (!call || !call.arguments.some(ts.isObjectLiteralExpression)) return;
   const callee = call.expression.getText(source).replace(/\s+/g, ' ');
   paint(startLine(stmt), endLine(stmt), { n: [callee], top: 1 });
   const text = source.text.split('\n');
@@ -143,11 +148,51 @@ function paintCallObjects(stmt) {
       paint(lo, hi, { n: [callee + ' > ' + propName(prop)] });
       floor = hi;
     }
-    for (let l = startLine(arg) + 1; l < endLine(arg); l++) if (!grid[l] && text[l - 1].trim() === '') grid[l] = { n: [], z: 1 };
+    for (let l = startLine(arg) + 1; l < endLine(arg); l++) if (grid[l] && grid[l].top && text[l - 1].trim() === '') grid[l] = { n: [], z: 1 };
   }
 }
+// An import / export-from declaration is owned by `import:<module specifier>` plus every local binding it introduces (default, namespace,
+// named; for export-from the exported names). The same module on both sides, or two modules binding the same local identifier (a TS
+// duplicate-identifier), share ownership; disjoint modules and names are independent and fall back to the +-20 line hunk rule. Blank and
+// comment-only lines between two consecutive such declarations are neutral.
+function importOwners(stmt) {
+  if (ts.isImportEqualsDeclaration(stmt)) {
+    const r = stmt.moduleReference;
+    return ['import:' + (ts.isExternalModuleReference(r) && ts.isStringLiteralLike(r.expression) ? r.expression.text : r.getText(source)),
+            stmt.name.text];
+  }
+  let spec, bound = [];
+  if (ts.isImportDeclaration(stmt)) {
+    spec = stmt.moduleSpecifier;
+    const c = stmt.importClause;
+    if (c) {
+      if (c.name) bound.push(c.name.text);
+      if (c.namedBindings) {
+        if (ts.isNamespaceImport(c.namedBindings)) bound.push(c.namedBindings.name.text);
+        else for (const e of c.namedBindings.elements) bound.push(e.name.text);
+      }
+    }
+  } else if (ts.isExportDeclaration(stmt) && stmt.moduleSpecifier) {
+    spec = stmt.moduleSpecifier;
+    const c = stmt.exportClause;
+    if (c) {
+      if (ts.isNamespaceExport(c)) bound.push(c.name.text);
+      else for (const e of c.elements) bound.push(e.name.text);
+    }
+  } else return null;
+  return ['import:' + (ts.isStringLiteralLike(spec) ? spec.text : spec.getText(source)), ...bound];
+}
+let prevImportEnd = 0;
 for (const stmt of source.statements) {
   let ids = [];
+  const imp = importOwners(stmt);
+  if (imp) {
+    paint(startLine(stmt), endLine(stmt), { n: imp, top: 1 });
+    if (prevImportEnd) for (let l = prevImportEnd + 1; l < startLine(stmt); l++) if (!grid[l]) grid[l] = { n: [], z: 1 };
+    prevImportEnd = endLine(stmt);
+    continue;
+  }
+  prevImportEnd = 0;
   if (ts.isVariableStatement(stmt)) {
     ids = stmt.declarationList.declarations.flatMap(d => names(d.name));
   } else if (ts.isFunctionDeclaration(stmt) || ts.isClassDeclaration(stmt) ||
@@ -223,8 +268,23 @@ def raw_changes(repo, base, new):
     return rows
 
 
+def python_import_owners(node):
+    """`import:<module>` plus every local name an import binds (`import a.b` binds `a`; `from m import x as y` binds `y`)."""
+    if isinstance(node, ast.Import):
+        return ['import:' + a.name for a in node.names] + [a.asname or a.name.split('.')[0] for a in node.names]
+    return ['import:' + '.' * node.level + (node.module or '')] + [a.asname or a.name for a in node.names if a.name != '*']
+
+
 def python_ranges(source):
+    prev_import_end = 0
     for node in ast.parse(source).body:
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            if prev_import_end and node.lineno > prev_import_end + 1:
+                yield prev_import_end + 1, node.lineno - 1, [], 1  # blank or comment-only lines between two imports are neutral
+            yield node.lineno, node.end_lineno, python_import_owners(node)
+            prev_import_end = node.end_lineno
+            continue
+        prev_import_end = 0
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             yield min([node.lineno, *(d.lineno for d in node.decorator_list)]), node.end_lineno, [node.name]
         elif isinstance(node, (ast.Assign, ast.AnnAssign)):
