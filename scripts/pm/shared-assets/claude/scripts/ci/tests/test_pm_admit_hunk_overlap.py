@@ -67,6 +67,21 @@ def spec_file(its, describe='describe', header="describe('Alpha', () => {", setu
     return out, where
 
 
+def schema_lines(tables=('alpha', 'beta', 'gamma')):
+    """A convex/schema.ts shape: one unnamed `export default defineSchema({...})` holding 42-line table entries separated by blanks.
+
+    Table T starts at line 4 + 43 * index; its field N sits on line start + 1 + N.
+    """
+    out = ["import { defineSchema, defineTable } from 'convex/server';", '', 'export default defineSchema({']
+    for t in tables:
+        out.append('  %s: defineTable({' % t)
+        out += ['    f%d: v.number(),' % i for i in range(40)]
+        out.append('  }).index("by_f0", ["f0"]),')
+        out.append('')
+    out.append('});')
+    return out
+
+
 def edit(lines, lineno, text):
     new = list(lines)
     new[lineno - 1] = text
@@ -109,9 +124,12 @@ class Fixture:
         with open(os.path.join(self.origin, self.path), 'w') as fh:
             fh.write('\n'.join(lines) + '\n')
 
+    def run_helper(self, window=20):
+        return subprocess.run([sys.executable, '-I', HELPER, '--repo', self.origin, '--base', self.base, '--pr', self.head,
+                               '--main', self.main, '--window', str(window)], capture_output=True, text=True, timeout=60)
+
     def helper(self, window=20, expected_rc=0):
-        r = subprocess.run([sys.executable, '-I', HELPER, '--repo', self.origin, '--base', self.base, '--pr', self.head,
-                            '--main', self.main, '--window', str(window)], capture_output=True, text=True, timeout=60)
+        r = self.run_helper(window)
         assert r.returncode == expected_rc, r.stdout + r.stderr
         return r.stdout.strip()
 
@@ -220,6 +238,30 @@ class HelperDecisionTest(unittest.TestCase):
         b = base_lines()
         f = self.fx(edit(b, 10, '  const v8 = 800;'), edit(b, 150, '  const v48 = 4800;'), extra_main={'new.txt': 'main\n'})
         self.assertEqual(f.helper(), 'no_overlap 0 none lib/editor.ts:140')   # new.txt is main-only, not shared
+
+    SCHEMA = 'lib/schema.ts'   # alpha 4-45, beta 47-88, gamma 90-131 (see schema_lines)
+
+    def test_schema_disjoint_table_keys_far_apart_do_not_overlap(self):
+        b = schema_lines()
+        f = self.fx(edit(b, 10, '    f5: v.string(),'), edit(b, 100, '    f9: v.string(),'), path=self.SCHEMA, base=b)
+        self.assertEqual(f.helper(), 'no_overlap 0 none lib/schema.ts:90')
+
+    def test_schema_same_table_key_far_apart_overlaps(self):
+        b = schema_lines()
+        f = self.fx(edit(b, 50, '    f2: v.string(),'), edit(b, 85, '    f37: v.string(),'), path=self.SCHEMA, base=b)
+        self.assertEqual(f.helper(), 'overlap 1 symbol lib/schema.ts:35@sym=defineSchema_>_beta')
+
+    def test_schema_call_own_lines_share_with_every_table(self):
+        b = schema_lines()
+        f = self.fx(edit(b, 3, 'export default defineSchema({ /* opts */'), edit(b, 100, '    f9: v.string(),'), path=self.SCHEMA, base=b)
+        self.assertEqual(f.helper(), 'overlap 1 symbol lib/schema.ts:97@sym=defineSchema|defineSchema_>_gamma')
+
+    def test_schema_parse_failure_prints_diagnostic_and_stays_unknown(self):
+        b = schema_lines()
+        f = self.fx(edit(b, 10, '    f5: v.number(,'), edit(b, 100, '    f9: v.string(),'), path=self.SCHEMA, base=b)
+        r = f.run_helper()
+        self.assertEqual((r.returncode, r.stdout.strip()), (3, 'unknown 0 ownership lib/schema.ts:90'), r.stdout + r.stderr)
+        self.assertIn('pm-admit-hunk-overlap: parse failure file=lib/schema.ts rev=%s error=' % f.head[:12], r.stderr)
 
     SPEC = 'lib/spec.test.ts'
     ITS = [('first', 12), ('second', 30), ('third', 12)]

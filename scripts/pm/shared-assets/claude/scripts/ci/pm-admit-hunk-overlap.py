@@ -25,7 +25,13 @@ A different it/test inside the same describe is NOT shared. A describe's own lin
 modifier; closing line; beforeAll/beforeEach/afterAll/afterEach; describe-scope statements outside any it/test) govern how EVERY child
 runs (CTO C0ALZJHGE49 thread 1796004681.388549, ts 1796006348.087439, REVISE on 699dba63), so they DO share with every it/test and
 nested describe beneath that describe, in either direction. Sibling it/test bodies stay independent. Blank and comment-only lines between a describe's children are neutral
-(they own nothing). If the file does not parse, ownership stays unknown and the receipt stays `unknown 0 ownership` (exit 3).
+(they own nothing). If the file does not parse, ownership stays unknown and the receipt stays `unknown 0 ownership` (exit 3); one stderr line
+`pm-admit-hunk-overlap: parse failure file=<path> rev=<sha12> error=<why>` names the file and revision that failed.
+
+Unnamed top-level call (rule 70 simplest fix for convex/schema.ts, PR #15689): `export default defineSchema({ transcripts: defineTable(..), .. })`
+declares no name, so every changed line used to be ownerless and the decision fell to `unknown`. Its object-literal argument is now
+owned by property key: `defineSchema > transcripts` (leading comments included). The same table on both sides is a shared symbol; different
+tables more than the window apart are not; the call's own lines (header, closing line) share with every table, like a describe's own lines.
 
 A hunk `@@ -a,b` covers old lines [a, a+b-1]. For a pure insertion (b == 0), use the base anchor `a`
 (the line immediately before the insertion, or 0 at the start). The distance is 0 for overlapping ranges,
@@ -105,6 +111,41 @@ function walk(node, chain) {
   }
   for (const arg of node.arguments) walk(arg, next);
 }
+// A top-level call with no declared name, e.g. `export default defineSchema({ transcripts: defineTable(...), ... })` (convex/schema.ts),
+// owns its object-literal argument by property key: the call's own lines (header, closing line) are `callee`, and each property
+// (a table) with its leading comments is `callee > key`. Two tables are independent; the same table is shared; the call's own
+// lines share with every table through the same ancestor rule as a describe. Blank lines between properties are neutral.
+function topCall(stmt) {
+  let expr = ts.isExportAssignment(stmt) || ts.isExpressionStatement(stmt) ? stmt.expression : null;
+  while (expr && (ts.isParenthesizedExpression(expr) || ts.isAsExpression(expr) ||
+                  (ts.isSatisfiesExpression && ts.isSatisfiesExpression(expr)))) expr = expr.expression;
+  return expr && ts.isCallExpression(expr) ? expr : null;
+}
+function propName(p) {
+  if (ts.isSpreadAssignment(p)) return '...' + p.expression.getText(source).replace(/\s+/g, ' ');
+  const n = p.name;
+  if (!n) return '?';
+  return ts.isIdentifier(n) || ts.isStringLiteralLike(n) || ts.isNumericLiteral(n) ? n.text : n.getText(source).replace(/\s+/g, ' ');
+}
+function paintCallObjects(stmt) {
+  const call = topCall(stmt);
+  if (!call) return;
+  const callee = call.expression.getText(source).replace(/\s+/g, ' ');
+  paint(startLine(stmt), endLine(stmt), { n: [callee], top: 1 });
+  const text = source.text.split('\n');
+  for (const arg of call.arguments) {
+    if (!ts.isObjectLiteralExpression(arg)) continue;
+    let floor = startLine(arg);
+    for (const prop of arg.properties) {
+      const lead = ts.getLeadingCommentRanges(source.text, prop.getFullStart()) || [];
+      const lo = Math.max(floor + 1, lead.length ? line(lead[0].pos) : startLine(prop));
+      const hi = endLine(prop);
+      paint(lo, hi, { n: [callee + ' > ' + propName(prop)] });
+      floor = hi;
+    }
+    for (let l = startLine(arg) + 1; l < endLine(arg); l++) if (!grid[l] && text[l - 1].trim() === '') grid[l] = { n: [], z: 1 };
+  }
+}
 for (const stmt of source.statements) {
   let ids = [];
   if (ts.isVariableStatement(stmt)) {
@@ -119,7 +160,7 @@ for (const stmt of source.statements) {
     for (let l = startLine(stmt); l <= endLine(stmt); l++) {
       grid[l] = grid[l] && grid[l].top ? { n: [...grid[l].n, ...ids], top: 1 } : { n: ids, top: 1 };
     }
-  }
+  } else paintCallObjects(stmt);
   walk(stmt, []);
 }
 const owners = [];
@@ -191,11 +232,18 @@ def python_ranges(source):
             yield node.lineno, node.end_lineno, [t.id for t in targets if isinstance(t, ast.Name)]
 
 
+def diagnose(path, sha, error):
+    """One stderr line naming the file, revision and error when ownership cannot be parsed. The stdout receipt is unchanged."""
+    print('pm-admit-hunk-overlap: parse failure file=%s rev=%s error=%s' % (clean(path), sha[:12], clean(str(error))[:200]),
+          file=sys.stderr)
+
+
 def source_ranges(repo, sha, path):
     """None if a trusted parse cannot supply ranges on Git's LF line grid."""
     try:
         source = git(repo, 'cat-file', 'blob', f'{sha}:{path}').replace('\r\n', '\n')
         if '\r' in source or ' ' in source or ' ' in source:
+            diagnose(path, sha, 'carriage return or line separator in source')
             return None
         if path.lower().endswith('.py'):
             return list(python_ranges(source))
@@ -207,8 +255,12 @@ def source_ranges(repo, sha, path):
                                     cwd=Path(__file__).resolve().parent, capture_output=True, timeout=5)
             if parsed.returncode == 0:
                 return json.loads(parsed.stdout)
-    except (SyntaxError, ValueError, OSError, Unreadable, subprocess.SubprocessError):
-        pass
+            diagnose(path, sha, 'typescript parse rc=%d %s' % (parsed.returncode, parsed.stderr.decode('utf-8', 'replace')[-120:]))
+            return None
+    except (SyntaxError, ValueError, OSError, Unreadable, subprocess.SubprocessError) as exc:
+        diagnose(path, sha, '%s: %s' % (type(exc).__name__, exc))
+        return None
+    diagnose(path, sha, 'no trusted parser for this file type')
     return None
 
 
