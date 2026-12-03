@@ -113,7 +113,37 @@ def lane_age_s(name, env, now_epoch=None):
     return 0.0
 
 
-def make_guard(name, lane_type, env, started=None, lane_age=0.0, head_fn=None, model=None, diff_fn=None):
+def served_models(url):
+    """Read only model IDs from the configured local health endpoint."""
+    import urllib.request
+    try:
+        with urllib.request.urlopen(url, timeout=1) as response:
+            data = json.loads(response.read(256 * 1024)).get('data', [])
+        return {str(row.get('id', '')).strip().lower() for row in data if isinstance(row, dict)}
+    except (OSError, ValueError, TypeError, AttributeError):
+        return set()
+
+
+def nudge_model(model, env):
+    """Apply the builder nudge to Inkling and explicitly configured local served IDs."""
+    name = str(model or '').strip().lower()
+    configured = {str(env.get(key) or '').strip().lower() for key in
+                  ('PROXY_PI_SERVED_MODEL', 'SPARK_MODEL', 'SPARK_EXPECTED_MODEL',
+                   'SWIFT_QWEN38_SPARK_MODEL')}
+    configured.add(str(env.get('SWIFT_QWEN38_SPARK_MODEL') or 'swift-qwen3.8-27b-nvfp4').strip().lower())
+    if not name:
+        return False
+    if name.startswith(('pi/', 'inkling-2-mini')) or name in configured:
+        return True
+    urls = {env.get('SPARK_MODELS_URL') or 'http://192.168.68.114:18120/v1/models',
+            env.get('INKLING_HEALTH_URL') or 'http://192.168.68.114:18120/v1/models'}
+    swift = env.get('SWIFT_QWEN38_SPARK_BASE_URL')
+    if swift:
+        urls.add(swift.rstrip('/') + '/v1/models')
+    return any(name in served_models(url) for url in urls)
+
+
+def make_guard(name, lane_type, env, started=None, lane_age=0.0, head_fn=None, model=None, diff_fn=None, nudge_fn=None):
     """The Guard for this lane, or None when the lane is unguarded.
 
     `started` is the guard clock now (time.monotonic by default); `lane_age` is how
@@ -128,7 +158,8 @@ def make_guard(name, lane_type, env, started=None, lane_age=0.0, head_fn=None, m
         return Guard(silent_s=silent_s, zero_turns=zero_turns, started=started, head_fn=head_fn, scope=scope,
                      wall_s=wall_limit(env, lane_type) if lane_type == 'hd-builder' else None,
                      wall_origin=started - max(0.0, float(lane_age)), diff_fn=diff_fn,
-                     nudge=(name, env) if str(model or '').startswith('pi/') else None)
+                     nudge=((lambda reads: nudge_pi(name, env, reads)) if str(model or '').startswith('pi/') else nudge_fn)
+                     if nudge_model(model, env) else None)
     return Guard(silent_s=silent_s, zero_turns=0, started=started, scope=scope,
                  wall_s=wall_limit(env, lane_type), wall_origin=started - max(0.0, float(lane_age)))
 
@@ -256,7 +287,7 @@ class Guard:
             return self.reason
         self.last_event_at = float(now)
         kind = event.get('type')
-        if self.nudge:
+        if kind in ('message_end', 'tool_execution_start', 'tool_execution_end', 'turn_end'):
             self._pi_event(event, float(now))
             return self.reason
         if kind == 'assistant':
@@ -366,7 +397,7 @@ class Guard:
         self.pending.clear()
         if self.closed == 12 and not self.edited and self.nudge:
             try:
-                nudge_pi(*self.nudge, self.reads)
+                self.nudge(self.reads)
             except OSError:
                 pass  # A failed nudge never changes the existing stop policy.
         if self.zero_turns and not self.edited and self.closed >= self.zero_turns and not self.reason:
@@ -438,7 +469,7 @@ class Guard:
             self.last_tool_at = now
 
 
-def watch(path, guard, stop, on_fire, now=None, sleep=None, interval=1.0):
+def watch(path, guard, stop, on_fire, now=None, sleep=None, interval=1.0, on_event=None):
     """Tail a jsonl file until stop() or a guard reason. Returns the reason or ''."""
     now = now or time.monotonic
     sleep = sleep or time.sleep
@@ -462,6 +493,8 @@ def watch(path, guard, stop, on_fire, now=None, sleep=None, interval=1.0):
                 event = json.loads(raw)
             except ValueError:
                 continue
+            if on_event:
+                on_event(event)
             if guard.feed(event, now()):
                 on_fire(guard.reason)
                 return guard.reason

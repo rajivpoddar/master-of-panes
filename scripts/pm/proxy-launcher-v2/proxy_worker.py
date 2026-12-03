@@ -263,6 +263,27 @@ class Lane:
         self.env = {**os.environ, **job['env']}
         self.harness = None
         self.harness_noted = False
+        self.input_lock = threading.Lock()
+        self.stream_input = None
+
+    def steer(self, reads):
+        text = (f'You have read {reads} files. Make the first edit now with an old_string copied verbatim '
+                'from your latest Read (or a python/sed patch), or state the blocker and stop.')
+        self.send_stream_input(text)
+
+    def send_stream_input(self, text):
+        data = (json.dumps({'type': 'user', 'message': {'role': 'user', 'content': text}}) + '\n').encode()
+        with self.input_lock:
+            if self.stream_input is not None:
+                self.stream_input.write(data)
+                self.stream_input.flush()
+
+    def close_stream_input(self, event):
+        if event.get('type') == 'result':
+            with self.input_lock:
+                if self.stream_input is not None:
+                    self.stream_input.close()
+                    self.stream_input = None
 
     def _owned(self):
         return self.owned_pgids | {child.pid for child in self.children}
@@ -360,7 +381,7 @@ class Lane:
                 # A tool in an owned group must not outlive the SIGTERM, even when the launcher exits first.
                 self.drain_groups()
 
-        harness_guard.watch(events, self.harness, stop, fire)
+        harness_guard.watch(events, self.harness, stop, fire, on_event=self.close_stream_input)
 
     def _record_harness(self, log):
         guard = self.harness
@@ -421,12 +442,19 @@ class Lane:
                               '--wait-s', self.env.get('PROXY_AGENT_RUNNING_WAIT_S', '180')], stdin=subprocess.DEVNULL,
                              stdout=subprocess.DEVNULL, stderr=log, env=self.env, start_new_session=True)
         done = threading.Event() if self.harness is not None else None
-        if done is not None:
-            threading.Thread(target=self._watch_harness, args=(events, done), daemon=True).start()
         try:
             with prompt.open('rb') as inputf:
-                first = subprocess.Popen(argv, stdin=inputf, stdout=subprocess.PIPE, stderr=log, env=self.env, start_new_session=True)
+                stream = bool(self.harness and self.harness.nudge and not str(self.job['model']).startswith('pi/'))
+                args = [*argv, '--input-format', 'stream-json'] if stream else argv
+                first = subprocess.Popen(args, stdin=subprocess.PIPE if stream else inputf, stdout=subprocess.PIPE,
+                                         stderr=log, env=self.env, start_new_session=True)
                 self.children = [first]
+                if stream:
+                    with self.input_lock:
+                        self.stream_input = first.stdin
+                    self.send_stream_input(inputf.read().decode('utf-8'))
+                if done is not None:
+                    threading.Thread(target=self._watch_harness, args=(events, done), daemon=True).start()
                 self.owned_pgids.add(first.pid)
                 try:
                     snd = subprocess.Popen([*PY, '-u', helper('proxy-agent-stream.py'), str(target), str(events)],
@@ -447,6 +475,7 @@ class Lane:
         finally:
             if done is not None:
                 done.set()
+            self.close_stream_input({'type': 'result'})
 
     def rotate_or_cool(self, status, seconds, prior, log):
         j = self.job
@@ -492,7 +521,8 @@ class Lane:
             continuation.write_text('Continue the existing task. End with the required RESULT block and DONE:, BLOCKED:, or HANDOFF:.\n')
             # Builders: silent + zero-edit. Every other lane: silent + whole-lane wall clock (lane_started_at spans resumes).
             self.harness = harness_guard.make_guard(j['name'], j['type'], self.env, lane_age=harness_guard.lane_age_s(j['name'], self.env),
-                                                    head_fn=self.lane_head, model=j['model'], diff_fn=self.lane_tracked_diff)
+                                                    head_fn=self.lane_head, model=j['model'], diff_fn=self.lane_tracked_diff,
+                                                    nudge_fn=self.steer)
             for idx in range(min(limit + 1, 6) if j['type'] == 'hd-builder' else limit + 1):
                 segment_dir = Path(j['dir'])
                 out, events = (self.out, self.jsonl) if not idx else (segment_dir / f'result-{idx}.md', segment_dir / f'events-{idx}.jsonl')

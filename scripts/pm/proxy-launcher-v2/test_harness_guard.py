@@ -92,6 +92,37 @@ def test_pi_turn_12_nudges_once_and_preserves_cap(tmp_path):
     assert len((tmp_path / 'inbox/proxy-build-1.jsonl').read_text().splitlines()) == 1
 
 
+def test_inkling_and_configured_served_models_nudge(tmp_path, monkeypatch):
+    monkeypatch.setattr(hg, 'served_models', lambda url: {'health-spark', 'health-swift'})
+    env = {'PROXY_PI_STATE_DIR': str(tmp_path), 'PROXY_PI_SERVED_MODEL': 'served-spark',
+           'SWIFT_QWEN38_SPARK_MODEL': 'served-swift'}
+    for i, model in enumerate(('inkling-2-mini', 'inkling-2-mini-v2', 'served-spark', 'served-swift', 'health-spark', 'health-swift')):
+        seen = []
+        guard = hg.make_guard(f'proxy-build-{i}', 'hd-builder', env, started=0, model=model, nudge_fn=seen.append)
+        for event in _reads(1, 13):
+            guard.feed(event, 0)
+        assert seen == [12]
+    assert hg.nudge_model('pi/other', env)
+    assert not hg.nudge_model('claude-sonnet-5-5', env)
+    assert not hg.nudge_model('', env)
+
+
+def test_non_pi_nudge_is_delivered_to_stream_input():
+    import io
+    import proxy_worker
+    lane = proxy_worker.Lane.__new__(proxy_worker.Lane)
+    lane.input_lock = threading.Lock()
+    lane.stream_input = io.BytesIO()
+    guard = hg.make_guard('proxy-build-1', 'hd-builder', {}, started=0,
+                          model='inkling-2-mini', nudge_fn=lane.steer)
+    for event in _reads(1, 13):
+        guard.feed(event, 0)
+    row = json.loads(lane.stream_input.getvalue())
+    assert row['type'] == 'user'
+    assert row['message']['role'] == 'user'
+    assert row['message']['content'].startswith('You have read 12 files. Make the first edit now')
+
+
 def test_pi_bash_credit_requires_success_and_tracked_diff(tmp_path):
     for failed, diff, expected in ((False, True, True), (True, True, False), (False, False, False)):
         guard = hg.make_guard('proxy-build-1', 'hd-builder', {'PROXY_PI_STATE_DIR': str(tmp_path)}, started=0,
@@ -110,7 +141,7 @@ def test_pi_bash_credit_requires_success_and_tracked_diff(tmp_path):
     assert not (tmp_path / 'inbox/proxy-build-2.jsonl').exists()
 
 
-def test_pi_write_result_still_counts_and_non_pi_never_nudges(tmp_path):
+def test_pi_write_result_still_counts_and_unrelated_model_never_nudges(tmp_path):
     for failed in (False, True):
         guard = hg.make_guard('proxy-build-3', 'hd-builder', {'PROXY_PI_STATE_DIR': str(tmp_path)}, started=0,
                               model='pi/inkling-2-mini')
@@ -120,7 +151,7 @@ def test_pi_write_result_still_counts_and_non_pi_never_nudges(tmp_path):
         guard.feed({'type': 'turn_end'}, 0)
         assert guard.edited is not failed
     other = hg.make_guard('proxy-build-other', 'hd-builder', {'PROXY_PI_STATE_DIR': str(tmp_path)}, started=0,
-                          model='inkling-2-mini')
+                          model='claude-sonnet-5-5')
     for event in _reads(1, 13):
         other.feed(event, 0)
     assert not (tmp_path / 'inbox').exists()
