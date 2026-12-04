@@ -30,7 +30,7 @@ def test_spark_pool_is_inkling_only():
 def test_tier_orders():
     assert TIERS[0] == (INK, *OC, *SAR, LUNA, HAIKU)
     assert TIERS[1] == (INK, SONNET, ULTRA[1], TERRA, GROK, *OC, *SAR)
-    assert TIERS[2] == (INK, OPUS, SONNET, ULTRA[1], FABLE, SOL, GROK)
+    assert TIERS[2] == (INK, OPUS, ULTRA[2], SONNET, ULTRA[1], FABLE, SOL, GROK)
     assert [pool_of(m) for m in TIERS[0][:3]] == ['spark', 'opencode', 'opencode']
 
 
@@ -128,7 +128,7 @@ def test_handoff_ban_skips_inkling_in_every_tier():
 
 def test_save_v2_ban_skips_inkling_and_keeps_claude_ultra_codex_only():
     got = candidates(req('hd-builder', 'WORKSTREAM: save-v2', ban_source='save-v2'))
-    assert got == (OPUS, SONNET, ULTRA[1], FABLE, SOL)
+    assert got == (OPUS, ULTRA[2], SONNET, ULTRA[1], FABLE, SOL)
 
 
 class Meter:
@@ -151,3 +151,106 @@ def test_cloud_walk_starts_after_inkling_at_the_tiers_first_pool(role, brief, fi
     assert decide(r, Meter(**ok), {}, lambda m: True, 10, spark_throughput=lambda n: (True, 'ok')).model == INK
     d = decide(r, Meter(**ok), {}, lambda m: False, 10, spark_throughput=lambda n: (True, 'ok'))
     assert d.model == first_cloud
+
+
+# --- Ultra ahead of team Claude when team is over its WEEKLY pace (Rajiv C0ALZJHGE49 ts 1796371855.972769) -------------------------
+
+LOCKOUT = 'PRIORITY: P1\nWORKSTREAM: save-lockout'
+
+
+class WeeklyMeter(Meter):
+    """team_weekly_over is the read-only ordering predicate; details are the per-pool check() results."""
+
+    def __init__(self, over, **details):
+        super().__init__(**details)
+        self.over, self.checked = over, []
+
+    def team_weekly_over(self):
+        if isinstance(self.over, Exception):
+            raise self.over
+        return self.over
+
+    def check(self, pool, live):
+        self.checked.append(pool)
+        return super().check(pool, live)
+
+
+def walk(role, brief, over, *, ultra=True, team=True, **kw):
+    """Auto launch with Spark shut, so the first cloud model in the walk wins."""
+    ok = {'opencode': (False, 'over_budget'), 'codex': (False, 'over_budget'), 'grok': (False, 'over_budget'),
+          'sarvam': (False, 'over_budget'), 'claude': (team, 'ok'), 'ultra': (ultra, 'ok')}
+    meter = WeeklyMeter(over, **ok)
+    d = decide(req(role, brief, **kw), meter, {}, lambda m: False, 0, spark_throughput=lambda n: (False, 'off'))
+    return d, meter
+
+
+@pytest.mark.parametrize('role, brief, want', [
+    ('hd-builder', '', ULTRA[1]),                    # Tier 1
+    ('hd-builder', 'PRIORITY: P1', ULTRA[1]),        # Tier 2, no lockout: the ultra opus is policy-skipped, ultra sonnet wins
+    ('hd-builder', LOCKOUT, ULTRA[2]),               # Tier 2 opus lockout: ultra opus ahead of team opus
+    ('hd-planner', '', ULTRA[1]),
+])
+def test_team_weekly_over_and_ultra_under_tries_ultra_first(role, brief, want):
+    d, _ = walk(role, brief, True)
+    assert d.model == want and d.note == 'ultra_preferred_team_over_pace'
+
+
+@pytest.mark.parametrize('role, brief, want', [
+    ('hd-builder', '', SONNET), ('hd-builder', LOCKOUT, OPUS), ('hd-planner', '', SONNET),
+])
+def test_team_weekly_under_keeps_todays_order(role, brief, want):
+    d, meter = walk(role, brief, False)
+    assert d.model == want and d.note == ''
+    assert 'ultra' not in meter.checked  # ordering never even probes Ultra
+
+
+@pytest.mark.parametrize('over', [True, False, RuntimeError('meter'), AttributeError('no hint')])
+def test_ultra_over_budget_or_weekly_meter_error_falls_back_to_todays_order(over):
+    d, _ = walk('hd-builder', '', over, ultra=False)
+    assert d.model == SONNET and d.note == ''
+    if isinstance(over, Exception):
+        d, _ = walk('hd-builder', '', over)  # even with Ultra open, an unreadable weekly meter keeps team first
+        assert d.model == SONNET and d.note == ''
+
+
+def test_ultra_over_budget_keeps_todays_preempt_intent():
+    d, _ = walk('hd-builder', '', True, ultra=False, team=False)
+    base, _ = walk('hd-builder', '', False, ultra=False, team=False)
+    assert d.model is None and (d.preempt, d.preempt_pools, d.reasons) == (base.preempt, base.preempt_pools, base.reasons)
+
+
+def test_team_is_the_fallback_when_the_preferred_ultra_model_is_on_cooldown():
+    ok = {'claude': (True, 'ok'), 'ultra': (True, 'ok')}
+
+    class Cool(WeeklyMeter):
+        def cooldown(self, model, pool):
+            return 'cooldown_until=9' if pool == 'ultra' else ''
+    d = decide(req('hd-builder'), Cool(True, **ok), {}, lambda m: False, 0, spark_throughput=lambda n: (False, 'off'))
+    assert d.model == SONNET and d.note == ''
+
+
+def test_preference_does_not_rotate_the_team_account():
+    rotated = []
+    ok = {'claude': (False, 'over_budget'), 'ultra': (True, 'ok')}
+    meter = WeeklyMeter(True, **ok)
+    d = decide(req('hd-builder'), meter, {}, lambda m: False, 0, spark_throughput=lambda n: (False, 'off'),
+               rotate_team=lambda live: rotated.append(live) or (True, 'ok'))
+    assert d.model == ULTRA[1] and rotated == []
+    assert decide(req('hd-builder'), WeeklyMeter(False, **ok), {}, lambda m: False, 0, spark_throughput=lambda n: (False, 'off'),
+                  rotate_team=lambda live: rotated.append(live) or (True, 'ok')).model == SONNET and rotated == [0]
+
+
+@pytest.mark.parametrize('pin', (SONNET, ULTRA[1], 'ultra/claude-opus-5-5', FABLE))
+def test_exact_pins_ignore_the_preference(pin):
+    d = decide(req('hd-builder', LOCKOUT, model=pin), WeeklyMeter(True, claude=(True, 'ok'), ultra=(True, 'ok')), {}, lambda m: False, 0,
+               spark_throughput=lambda n: (False, 'off'))
+    assert d.model == pin and d.note == ''
+
+
+def test_ultra_first_only_reorders_paired_models_and_nested_models_are_unchanged():
+    from proxy_pools import nested_models, ultra_first
+    assert ultra_first(TIERS[1]) == (INK, ULTRA[1], SONNET, TERRA, GROK, *OC, *SAR)
+    assert ultra_first(TIERS[2]) == (INK, ULTRA[2], OPUS, ULTRA[1], SONNET, FABLE, SOL, GROK)
+    assert ultra_first(TIERS[0]) == TIERS[0] and ultra_first((SONNET, ULTRA[0])) == (SONNET, ULTRA[0])
+    assert nested_models(req('hd-builder'), SONNET) == {'HAIKU': HAIKU, 'SONNET': SONNET, 'OPUS': ''}
+    assert nested_models(req('hd-builder'), ULTRA[1]) == {'HAIKU': ULTRA[0], 'SONNET': ULTRA[1], 'OPUS': ''}
