@@ -155,6 +155,9 @@ def host_gate(env):
         raise Refusal(75, detail)
 
 
+SPARK_CAP_CEILING = 14
+
+
 def spark_limit(env):
     env = dict(env)
     if not env.get('SPARK_PROXY_CAP'):
@@ -166,7 +169,9 @@ def spark_limit(env):
                     break
         except OSError:
             pass
-    return int(number(env, 'SPARK_PROXY_CAP', 10, hi=12))
+    # Clamp, never default-on-overflow: number() answers the default for an out-of-range value, which silently turned the
+    # operator's 14 into 10 (Rajiv C0ALZJHGE49 ts 1796366135.656559). 0 still disables Spark; unparsable still means 10.
+    return int(min(number(env, 'SPARK_PROXY_CAP', 10), SPARK_CAP_CEILING))
 
 
 def spark_health(env):
@@ -322,8 +327,95 @@ def pid_live(pid):
         return False
 
 
-def live_pools(env, *, exclude='', ps_text=None, grok_pending=None, grok_names=None):
-    """Use the same ownership view for drain previews, launch and continuation."""
+def lane_window(name, env):
+    """'window=.. pane=..' for a live tmux window of this lane, '' when there is none, None when tmux cannot be read."""
+    try:
+        windows = capture(['tmux', 'list-windows', '-a', '-F', '#{session_name}:#{window_index} #{pane_id} #{pane_dead} #{@proxy_name}|#{window_name}'],
+                          timeout=5, env=env, check=True).stdout.splitlines()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    label = 'px-' + name.removeprefix('proxy-')
+    for line in windows:
+        head, _, tail = line.partition('|')
+        fields = head.split(' ', 3)
+        if len(fields) < 3 or fields[2] != '0':
+            continue
+        tagged = fields[3] if len(fields) > 3 else ''
+        if tagged == name or (not tagged and tail == label):
+            return f'window={fields[0]} pane={fields[1]}'
+    return ''
+
+
+def worker_lock_held(job_dir):
+    """True when this job's worker.lock is held, False when it is provably free, None when it cannot be probed.
+
+    Never creates anything: a missing job dir or lock path proves nothing here, so only an existing dir with no lock file or a
+    free lock is 'free'."""
+    try:
+        fd = os.open(job_dir / 'worker.lock', os.O_RDONLY)
+    except FileNotFoundError:
+        return False if job_dir.is_dir() else None
+    except OSError:
+        return None
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        return False
+    except BlockingIOError:
+        return True
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def custody_disproved(name, value, env):
+    """True only when an unconfirmed reservation provably has no worker: both pids dead, no tmux window, free worker.lock, no receipt.
+
+    Anything unreadable, missing or unprobeable keeps the lane counted (never release what cannot be disproved)."""
+    job_dir = value.get('job_dir')
+    if type(job_dir) is not str or not job_dir.startswith('/'):
+        return False
+    job_dir = Path(job_dir)
+    if any(pid_live(value.get(key)) for key in ('launcher_pid', 'worker_pid')):
+        return False
+    if lane_window(name, env) != '':  # a window, or tmux that could not be read
+        return False
+    if worker_lock_held(job_dir) is not False:
+        return False
+    try:
+        if type(json.loads((job_dir / 'receipt.json').read_text()).get('rc')) is int:
+            return False  # a finished worker: its own stop path owns the close-out
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError, AttributeError):
+        return False
+    return True
+
+
+def release_ghosts(ghosts, env):
+    """Close each ghost through proxy-run-state.py finish (rc 143: the worker ran and died; NOT abandon, which is for a launcher
+    that exited before its child started), then clear its reservation. The caller holds admission.lock."""
+    root = run_root(env)
+    for name, token, reservation in ghosts:
+        try:
+            result = subprocess.run([*PY, helper('proxy-run-state.py'), 'finish', '--name', name, '--token', token, '--rc', '143',
+                                     '--reason', 'failed', '--result', 'RESULT UNAVAILABLE reason=ghost_reservation_released'],
+                                    env={**os.environ, 'PROXY_AGENT_RUN_STATE_DIR': str(root)}, stdout=subprocess.DEVNULL, timeout=55)
+            if result.returncode:
+                note(f'WARN reason=ghost_release_failed lane={name} rc={result.returncode}')
+                continue
+            if read_json(reservation).get('token') == token:
+                atomic(reservation, {})
+            note(f'GHOST_RESERVATION_RELEASED lane={name} (no pid, tmux window or held worker.lock; finish rc=143)')
+        except (OSError, subprocess.SubprocessError):
+            note(f'WARN reason=ghost_release_failed lane={name}')
+
+
+def live_pools(env, *, exclude='', ps_text=None, grok_pending=None, grok_names=None, ghosts=None):
+    """Use the same ownership view for drain previews, launch and continuation.
+
+    An unconfirmed reservation counts only while custody is provable; one whose custody is disproved is not counted and, when
+    `ghosts` is a list, is appended there as (name, token, reservation path) for release_ghosts."""
     if ps_text is None:
         ps_text = capture(['ps', '-axww', '-o', 'pid=,command='], check=True, errors='replace').stdout
         if not ps_text.strip():
@@ -360,6 +452,11 @@ def live_pools(env, *, exclude='', ps_text=None, grok_pending=None, grok_names=N
                     pid_live(value.get(key)) for key in ('launcher_pid', 'worker_pid'))):
                 active = root.parent / name / 'active/token'
                 if active.read_text().strip() == value.get('token'):
+                    if (name not in lanes and value['pool'] != 'grok' and value.get('worker_unconfirmed')  # grok keeps its spend receipt
+                            and custody_disproved(name, value, env)):
+                        if ghosts is not None:
+                            ghosts.append((name, value['token'], path))
+                        continue
                     lanes.setdefault(name, value['pool'])
                     if grok_pending is not None and value['pool'] == 'grok' and value.get('grok_receipt'):
                         start, issue, log = value['grok_receipt']
@@ -376,9 +473,11 @@ def live_pools(env, *, exclude='', ps_text=None, grok_pending=None, grok_names=N
     return counts
 
 
-def evaluate(req, *, env, name='', ps_text=None, offer=True, health=None, rotate=False, continuation=False):
-    pending, live_names = [], set()
-    live = live_pools(env, exclude=name, ps_text=ps_text, grok_pending=pending, grok_names=live_names)
+def evaluate(req, *, env, name='', ps_text=None, offer=True, health=None, rotate=False, continuation=False, release=False):
+    pending, live_names, ghosts = [], set(), []
+    live = live_pools(env, exclude=name, ps_text=ps_text, grok_pending=pending, grok_names=live_names, ghosts=ghosts)
+    if release and ghosts:  # only a launch holding admission.lock releases; previews just stop counting the ghosts
+        release_ghosts(ghosts, env)
     meter = Burn(env, grok_pending=pending, grok_names=live_names)
     return decide(req, meter, live, health or spark_health(env), spark_limit(env),
                   (HOME / '.claude/state/proxy-no-codex').is_file(), offer=offer,
@@ -800,7 +899,7 @@ def choose(args, req, env, reservation, *, allow_preempt=True):
 
     def admit(allow_offer):
         with nullcontext() if args.dry_run else lock(reservation.parent / 'admission.lock'):
-            d = evaluate(req, env=env, name=args.name, offer=allow_offer, health=health, rotate=not args.dry_run)
+            d = evaluate(req, env=env, name=args.name, offer=allow_offer, health=health, rotate=not args.dry_run, release=not args.dry_run)
             if not args.dry_run:
                 if d.model:
                     pool = pool_of(d.model)
@@ -939,20 +1038,9 @@ def late_verdict(job_dir, pane, env):
 def lane_running(name, env):
     """Evidence string when a worker for this lane name is alive (tmux window, manifest pid or launcher/worker pid), else ''."""
     root = run_root(env)
-    try:
-        windows = capture(['tmux', 'list-windows', '-a', '-F', '#{session_name}:#{window_index} #{pane_id} #{pane_dead} #{@proxy_name}|#{window_name}'],
-                          timeout=5, env=env, check=True).stdout.splitlines()
-    except (OSError, subprocess.SubprocessError):
-        windows = []
-    label = 'px-' + name.removeprefix('proxy-')
-    for line in windows:
-        head, _, tail = line.partition('|')
-        fields = head.split(' ', 3)
-        if len(fields) < 3 or fields[2] != '0':
-            continue
-        tagged = fields[3] if len(fields) > 3 else ''
-        if tagged == name or (not tagged and tail == label):
-            return f'window={fields[0]} pane={fields[1]}'
+    window = lane_window(name, env)
+    if window:
+        return window
     try:
         token = (root / name / 'active/token').read_text().strip()
     except OSError:
