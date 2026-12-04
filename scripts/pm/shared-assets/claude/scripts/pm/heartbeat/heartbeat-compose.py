@@ -3882,13 +3882,14 @@ def _ultra_pace_horizon(reset: float | None, sampled: float, key: str = "ultra")
 
 def _ultra_pace_read(now: datetime, snapshot: Path = USAGE_SNAPSHOTS, caps_file: Path | None = None, *,
                      row_re: re.Pattern = ULTRA_PACE_ROW, head: str = ULTRA_ROUTE_HEAD, horizon_key: str = "ultra",
-                     label: str = "Ultra") -> dict:
+                     label: str = "Ultra", whole: bool = False) -> dict:
     """Everything the Ultra route shows, read once from the usage log. Never raises. Both renderers (ultra_pace_line, the
     1h report's table row + note) work from this dict, so they cannot disagree.
 
     Keys: head; unavailable (None, or the reason: no fresh weekly sample / the read failed); else five_hour, weekly_part,
     burn (the prose burn clause), target (the prose target clause), age_hours, used, rate (None = UNKNOWN), hours (baseline
-    age), thin, sampled, reset, plus the _ultra_target keys under t."""
+    age), thin, sampled, reset, plus the _ultra_target keys under t. whole=True (the Antigravity rows) shows the 5h used figure
+    as a whole percent."""
     try:
         ts_now = now.timestamp()
         latest: dict[str, tuple] = {}
@@ -3920,7 +3921,7 @@ def _ultra_pace_read(now: datetime, snapshot: Path = USAGE_SNAPSHOTS, caps_file:
         if session is None or not 0 <= ts_now - session[0] <= USAGE_SAMPLE_MAX_AGE or (session[2] is not None and session[2] <= ts_now):
             five_hour = "5h n/a (no current 5h window from the usage endpoint)"
         else:
-            five_hour = f"5h {session[1]:g}% used" + (f" (resets {_ist(session[2], '%H:%M')})" if session[2] is not None else "")
+            five_hour = f"5h {_used_cell(session[1], whole)} used" + (f" (resets {_ist(session[2], '%H:%M')})" if session[2] is not None else "")
         weekly_part = f"weekly {used:g}% used" + (f" (resets {_ist(reset, '%a %d %b %H:%M')})" if reset is not None and reset > sampled else "")
         # Recent window (PM addendum, 28 Nov): the burn behind "Runs out at" is the trailing ULTRA_RECENT_HOURS rate, not the
         # average since the start of the week (a 71h average hid a burst). Same-account baseline rule: only rows of the SAME
@@ -3972,17 +3973,23 @@ def ultra_pace_line(now: datetime, snapshot: Path = USAGE_SNAPSHOTS, caps_file: 
 ULTRA_ROW_ACCOUNT = f"Claude: {ULTRA_ROUTE_HEAD}"
 
 
-def _ultra_pace_row(data: dict, account: str = ULTRA_ROW_ACCOUNT) -> list[str]:
+def _used_cell(used: float, whole: bool = False) -> str:
+    """A used percent: today's shortest form (33.32 -> "33.32%"), or with whole=True a whole percent (33.32 -> "33%", .5 rounds up)."""
+    return f"{int(used + 0.5)}%" if whole else f"{used:g}%"
+
+
+def _ultra_pace_row(data: dict, account: str = ULTRA_ROW_ACCOUNT, whole: bool = False) -> list[str]:
     """The Ultra route's pace-table row: Account | Used | Burn %/h | Target %/h | Runs out at, the same cell shapes as the
     account rows (burn = rate + ✅/⚠️, target = "≤ceiling to <weekly reset>"). No fresh sample reads UNAVAILABLE in every
-    cell, the reason is in the note below the table; an unknown burn or target reads UNKNOWN, never a number."""
+    cell, the reason is in the note below the table; an unknown burn or target reads UNKNOWN, never a number. whole=True (the
+    Antigravity rows, Rajiv C0ALZJHGE49 ts 1796371855.972769) renders the Used cell as a whole percent; Burn and Target keep 2 decimals."""
     if data["unavailable"]:
         return [account, *["UNAVAILABLE"] * 4]
     target, rate = data["t"], data["rate"]
     marker = {"BELOW": " ✅", "ABOVE": " ⚠️"}.get(target["verdict"], "")
     burn_cell = f"{rate:.2f}{marker}" if rate is not None else "UNKNOWN"
     target_cell = (f"≤{target['ceiling']:.2f} to {_ist(_ultra_pace_horizon(data['reset'], data['sampled'], data.get('horizon_key', 'ultra')), '%a %d %b %H:%M')}" if target["ceiling"] is not None else "UNKNOWN")
-    return [account, f"{data['used']:g}%", burn_cell, target_cell, target["runs_out"]]
+    return [account, _used_cell(data["used"], whole), burn_cell, target_cell, target["runs_out"]]
 
 
 def _ultra_pace_note(data: dict) -> str:
@@ -4019,12 +4026,12 @@ def pace_table(now: datetime, snapshot: Path = USAGE_SNAPSHOTS, config: Path = P
         # sample (that group is idle most days, so no permanent UNAVAILABLE row). Each is isolated: a failure cannot drop Ultra.
         for head, row_re, always in ((AGY_GEMINI_HEAD, AGY_GEMINI_ROW, True), (AGY_3P_HEAD, AGY_3P_ROW, False)):
             try:
-                agy = _ultra_pace_read(now, snapshot, row_re=row_re, head=head, horizon_key="agy", label="Antigravity")
+                agy = _ultra_pace_read(now, snapshot, row_re=row_re, head=head, horizon_key="agy", label="Antigravity", whole=True)
             except Exception as exc:
                 agy = {"head": head, "unavailable": f"{type(exc).__name__}, Antigravity pace row failed"}
             if agy["unavailable"] and not always:
                 continue
-            ultra_rows.append(_ultra_pace_row(agy, head))
+            ultra_rows.append(_ultra_pace_row(agy, head, whole=True))
             ultra_notes.append(_ultra_pace_note(agy))
     try:
         return "\n".join(_pace_table_lines(_pace_resolve(now, snapshot, config, state, persist, sampled), ultra_rows, ultra_notes))

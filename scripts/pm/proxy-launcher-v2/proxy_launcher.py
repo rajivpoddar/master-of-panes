@@ -1118,7 +1118,7 @@ def start(args, req, argv, handoff):
     model = d.model
     out = output_path(args, env)
     tier = ('LOW', 'MID', 'TOP')[req.tier] if req.model == 'auto' else 'RAW'
-    note(f'tier={tier} model={model} runner={runner_of(model)} reason=first_usable launch_model={model_arg(model)}')
+    note(f'tier={tier} model={model} runner={runner_of(model)} reason={getattr(d, "note", "") or "first_usable"} launch_model={model_arg(model)}')
     if pool_of(model) == 'sarvam' and out.resolve().parent != sarvam_transcripts(env):
         raise Refusal(75, 'sarvam_output_outside_metered_transcripts')
     if args.dry_run:

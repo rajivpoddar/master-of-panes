@@ -211,6 +211,21 @@ def _switcher(env):
     return helper
 
 
+def _team_weekly(mod, email, rows, now):
+    """The dial's weekly pace for one team account (same account_detail the ultra branch uses), or None.
+
+    An ordering hint for decide() only (Burn.team_weekly_over); it never gates admission, so any gap here is just "unknown".
+    """
+    try:
+        d = mod.account_detail(f'claude:{email}:weekly', rows, 'claude', now, mod.load_horizons())
+        burn, budget = d.get('burn'), d.get('budget')
+        if d.get('decision') in ('allow', 'over_budget') and _number(burn) and _number(budget) and budget > 0:
+            return {'burn': burn, 'budget': budget}
+    except (AttributeError, KeyError, TypeError, ValueError, OSError):
+        pass
+    return None
+
+
 def _team(config, mod, dial, rows, now, age, refreshed, env):
     model = config.get('model')
     if not isinstance(model, str) or mod.model_pool(model) != 'claude':
@@ -263,6 +278,9 @@ def _team(config, mod, dial, rows, now, age, refreshed, env):
                     burn = pct * 3600 / max(elapsed, 900)
             pace = _pace(ts, pct, reset, burn, now, age)
             pace.update(observed_at=min(ts, weekly['ts']), valid_until=min(reset, weekly['reset']))
+            weekly_pace = _team_weekly(mod, email, rows, now)
+            if weekly_pace:
+                pace['weekly'] = weekly_pace
             meters[_team_key(email)] = pace
         except MeterUnavailable as exc:
             meters[_team_key(email)] = {'error': str(exc)}
@@ -594,6 +612,22 @@ class Burn:
         if not choices:
             raise MeterUnavailable('no_team_account_with_measured_headroom')
         return max(choices, key=choices.get), rows
+
+    def team_weekly_over(self):
+        """Read-only ordering hint: the pinned team account's published WEEKLY pace is over budget (the dial's Claude pool DOWN).
+
+        Used only by decide() to try Ultra first. Never gates admission or rotates; a missing, stale or errored meter reads False.
+        """
+        try:
+            now = self._now()
+            d, age = self._cached('claude', now)
+            entry = d['team_accounts'][_team_key(_team_pin())]
+            weekly, end = entry['weekly'], entry.get('valid_until')
+            if not _fresh(entry.get('observed_at'), now, age) or not _number(end) or end <= now:
+                return False
+            return _number(weekly['burn']) and _number(weekly['budget']) and weekly['budget'] > 0 and weekly['burn'] > weekly['budget']
+        except (MeterUnavailable, OSError, ValueError, TypeError, KeyError, AttributeError):
+            return False
 
     def team_rotation_preview(self, live):
         """Allow a queue row to reach the real, locked launcher; never switch here."""
