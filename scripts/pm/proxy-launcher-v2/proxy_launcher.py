@@ -25,7 +25,7 @@ sys.path.insert(0, str(SCRIPTS))  # -I excludes the script directory; add this t
 from proxy_burn import Burn, sarvam_transcripts
 from proxy_bans import restrictions
 import grok_meter
-from proxy_pools import INK, REVIEW_TYPES, Request, decide, identity, model_arg, nested_models, pool_of, resolved_type, sizing
+from proxy_pools import INK, REVIEW_TYPES, Request, decide, identity, model_arg, nested_models, pool_of, resolved_type, runner_of, sizing
 
 HOME = Path.home()
 INSTALLED = HOME / '.claude/scripts'
@@ -985,11 +985,11 @@ def start(args, req, argv, handoff):
     model = d.model
     out = output_path(args, env)
     tier = ('LOW', 'MID', 'TOP')[req.tier] if req.model == 'auto' else 'RAW'
-    note(f'tier={tier} model={model} reason=first_usable launch_model={model_arg(model)}')
+    note(f'tier={tier} model={model} runner={runner_of(model)} reason=first_usable launch_model={model_arg(model)}')
     if pool_of(model) == 'sarvam' and out.resolve().parent != sarvam_transcripts(env):
         raise Refusal(75, 'sarvam_output_outside_metered_transcripts')
     if args.dry_run:
-        note('DRY_RUN ' + json.dumps({'out': str(out), 'type': req.role, 'tier': tier, 'model': model,
+        note('DRY_RUN ' + json.dumps({'out': str(out), 'type': req.role, 'tier': tier, 'model': model, 'runner': runner_of(model),
              'nested': nested_models(req, model), 'pm_role': req.pm_role, 'cwd': str(WORKTREES / args.name)}))
         print(f'PROXY_AGENT_PATHS out={out} delivery={out}.delivery jsonl={out.with_suffix(".jsonl")}')
         return 0

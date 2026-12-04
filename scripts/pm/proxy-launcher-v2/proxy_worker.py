@@ -224,7 +224,8 @@ def worker_cmd(job, env, brief, log):
             'user' if job['pm_role'] else 'user,project', '--settings', str(path), '--append-system-prompt', body]
     if allowed.lower() not in ('', '*', 'all tools'):
         args += ['--allowedTools', allowed]
-    if pool_of(model) in ('claude', 'ultra'):
+    # Spark/Inkling too: with no flag the CLI sends output_config.effort from the user's settings effortLevel (medium), never high.
+    if pool_of(model) in ('claude', 'ultra', 'spark') and model != 'pi/' + INK:
         args += ['--effort', 'high']
     if model in (INK, 'pi/' + INK):
         args += ['--strict-mcp-config']

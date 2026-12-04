@@ -189,10 +189,12 @@ def policy_reason(req, model, no_codex=False):
 def candidates(req):
     """Walk eligible auto pools in order; exact pins bypass issue bans."""
     if req.model != 'auto':
-        return (resolve_pin(req.model),)
+        pin = resolve_pin(req.model)
+        # The Claude Code CLI is the only runner for new launches (Rajiv C0ALZJHGE49 thread 1795941578.477919, ts 1796350022.624479:
+        # "we should not be using pi at all"). A pi pin runs on the claude CLI; only --resume of a live pi lane keeps its pi runner.
+        return (INK if identity(pin) == 'pi/' + INK and not req.resume else pin,)
+    # PROXY_AGENT_PI_DEFAULT is no longer read: tier candidates never become pi/ models.
     models = TIERS[req.tier]
-    if req.role in {'hd-builder', 'hd-proof-qa'} and req.env.get('PROXY_AGENT_PI_DEFAULT', '0') != '0':
-        models = tuple('pi/' + INK if m == INK else m for m in models)
     # Every review role (pm-admission-reviewer, pm-arch-reviewer, codex-*-reviewer) skips Spark/Inkling (CTO C0ALZJHGE49 thread
     # 1796262301.674619, MoP 22ca4cf7 follow-up). An exact pin still bypasses this.
     if req.ban_source == 'handoff' or req.role.endswith('-reviewer'):
@@ -206,6 +208,11 @@ def model_arg(model):
     if model != identity(model) or model == KIMI or model in OC_PIN_ONLY:
         return model
     return model + '(high)' if pool_of(model) in {'codex', 'grok', 'sarvam', 'opencode'} else model
+
+
+def runner_of(model):
+    """The CLI that runs a lane: always claude, except a live pi/ lane (in-flight or resumed) that finishes on its pi shim."""
+    return 'pi' if identity(model).startswith('pi/') else 'claude'
 
 
 def sizing(model):
