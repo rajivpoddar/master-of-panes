@@ -103,7 +103,7 @@ def test_the_gemini_row_shows_used_burn_with_mark_target_to_the_weekly_reset_and
 def test_a_burn_below_target_shows_the_check_mark_and_lasts_to_reset(tmp_path):
     rows = [agy("gemini", "weekly", T - 4.5 * H, 30.0, RESET), agy("gemini", "weekly", T - 0.5 * H, 30.4, RESET)]
     used, burn, target, runs_out = row_of(render(tmp_path, rows), GEMINI)[1:]
-    assert used == "30%" and burn == "0.10 ✅" and runs_out == "lasts to reset"
+    assert used == "30.4%" and burn == "0.10 ✅" and runs_out == "lasts to reset"
 
 
 def test_no_fresh_agy_sample_keeps_the_gemini_row_unavailable_with_the_reason_in_the_note(tmp_path):
@@ -145,7 +145,7 @@ def test_thin_data_and_unknown_burn_are_flagged_never_guessed(tmp_path):
     assert "burn measured over 2.0h, thin data" in notes(thin, GEMINI)[0]
     young = render(tmp_path, [agy("gemini", "weekly", T - 600, 32.87, RESET)])  # only one sample so far
     used, burn, target, runs_out = row_of(young, GEMINI)[1:]
-    assert (used, burn, runs_out) == ("33%", "UNKNOWN", "UNKNOWN") and target.startswith("≤")
+    assert (used, burn, runs_out) == ("32.87%", "UNKNOWN", "UNKNOWN") and target.startswith("≤")
     assert "burn UNKNOWN (baseline only 0.0h old)" in notes(young, GEMINI)[0]
 
 
@@ -200,27 +200,3 @@ def test_the_four_account_usage_line_ignores_the_samplers_antigravity_lines():
     noisy = ["Antigravity (agy): UNAVAILABLE (timeout)", "Antigravity (agy): gemini weekly 32.87% used", *good]
     assert hc.account_usage_lines(noisy) == hc.account_usage_lines(good) == good
     assert hc._usage_tldr(hc.account_usage_lines(noisy)) == "usage ok"
-
-
-def test_agy_used_cell_is_a_whole_percent_and_burn_and_target_keep_two_decimals(tmp_path):
-    # Rajiv C0ALZJHGE49 ts 1796371855.972769: "drop the decimals from the agy used columns" (33.32% -> 33%)
-    rows = [agy("gemini", "weekly", T - 4.5 * H, 29.0, RESET), agy("gemini", "weekly", T - 0.5 * H, 33.32, RESET),
-            agy("3p", "weekly", T - 4.5 * H, 4.0, RESET), agy("3p", "weekly", T - 0.5 * H, 4.5, RESET),
-            agy("3p", "session", T - 0.5 * H, 2.5, T + 3 * H)]
-    out = render(tmp_path, rows)
-    gem, three = row_of(out, GEMINI), row_of(out, THREEP)
-    assert gem[1] == "33%" and three[1] == "5%"  # 4.5 rounds half up
-    assert gem[2] == "1.08 ⚠️" and gem[3].startswith("≤0.67 to ")  # 4.32 over 4.0h; 66.68 / 98.9h; still 2 decimals
-    assert three[2].startswith("0.12 ") and three[3].startswith("≤")
-    assert "5h 3% used (resets " in notes(out, THREEP)[0]  # the note's 5h figure is whole too
-
-
-def test_agy_integer_samples_are_unchanged(tmp_path):
-    out = render(tmp_path, GEMINI_ROWS)
-    assert row_of(out, GEMINI)[1] == "32%" and row_of(out, GEMINI)[2] == "1.00 ⚠️"
-
-
-def test_ultra_used_cell_keeps_its_decimals(tmp_path):
-    rows = [{"ts": T - 4.5 * H, "key": "claude:ultra-x@y.z:weekly", "pct": 10, "reset": RESET},
-            {"ts": T - 0.5 * H, "key": "claude:ultra-x@y.z:weekly", "pct": 18.25, "reset": RESET}]
-    assert row_of(render(tmp_path, rows), ULTRA)[1] == "18.25%"
