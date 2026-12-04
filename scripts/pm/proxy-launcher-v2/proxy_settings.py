@@ -6,6 +6,7 @@ import re
 import shlex
 import subprocess
 
+import harness_guard
 from proxy_launcher import HOME, PM_REPO, PY, atomic, helper
 from proxy_pools import INK, first_line
 
@@ -48,6 +49,16 @@ def shared_hooks():
     return hooks
 
 
+def read_block_hooks(job):
+    """hd-builder lanes: deny Read, Grep, Glob and read-only Bash while the harness read-block marker exists (turn 25 with
+    no progress). The shell test keeps the common case, no marker, free of a python start; a missing script allows."""
+    script = Path(__file__).resolve().with_name('read_block_hook.py')
+    marker = harness_guard.block_marker(job['dir'])
+    cmd = shlex.join(['bash', '-c', 'if [ -f "$2" ] && [ -f "$1" ]; then python3 -I "$1" "$2"; [ "$?" = 2 ] && exit 2; fi; exit 0',
+                      '_', str(script), str(marker)])
+    return [hook(matcher, cmd) for matcher in ('Read', 'Grep', 'Glob', 'Bash')]
+
+
 def settings(job, env, brief, log):
     tmp = Path(job['dir'])
     pi = job['model'] == 'pi/' + INK
@@ -67,7 +78,8 @@ def settings(job, env, brief, log):
     exclusions = [prefix + script + ' *' for prefix in (str(HOME / '.claude/scripts') + '/', '~/.claude/scripts/')
                   for script in ('remote-test-box.sh', 'remote-browser-box.sh', 'remote-qa-spec.sh')]
     exclusions.append(str(HOME / '.local/share/master-of-panes/current/scripts/bulk-read-lane') + ' *')
-    data = {'hooks': {'PreToolUse': shared_hooks()}, 'permissions': {'deny': [f'Bash({d})' for d in deny]},
+    pretool = shared_hooks() + (read_block_hooks(job) if job['type'] == 'hd-builder' else [])
+    data = {'hooks': {'PreToolUse': pretool}, 'permissions': {'deny': [f'Bash({d})' for d in deny]},
             'sandbox': {'enabled': pi, 'failIfUnavailable': pi, 'autoAllowBashIfSandboxed': True,
                         'allowUnsandboxedCommands': False, 'enableWeakerNetworkIsolation': True, 'excludedCommands': exclusions,
                         'filesystem': {'allowWrite': roots, 'denyWrite': [], 'denyRead': []}}}

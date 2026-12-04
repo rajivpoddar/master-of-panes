@@ -281,6 +281,14 @@ class Lane:
                 'from your latest Read (or a python/sed patch), or state the blocker and stop.')
         self.send_stream_input(text)
 
+    def set_read_block(self, on):
+        """Write or remove the hd-builder read-block marker that the lane's read_block_hook.py checks."""
+        marker = harness_guard.block_marker(self.job['dir'])
+        if on:
+            marker.write_text(harness_guard.BLOCK_MESSAGE + '\n')
+        else:
+            marker.unlink(missing_ok=True)
+
     def send_stream_input(self, text):
         data = (json.dumps({'type': 'user', 'message': {'role': 'user', 'content': text}}) + '\n').encode()
         with self.input_lock:
@@ -534,9 +542,13 @@ class Lane:
             continuation = Path(j['dir']) / 'continue.md'
             continuation.write_text('Continue the existing task. End with the required RESULT block and DONE:, BLOCKED:, or HANDOFF:.\n')
             # Builders: silent + zero-edit. Every other lane: silent + whole-lane wall clock (lane_started_at spans resumes).
+            try:
+                self.set_read_block(False)  # a resumed lane counts turns again from zero; a stale marker must not block it
+            except OSError:
+                pass
             self.harness = harness_guard.make_guard(j['name'], j['type'], self.env, lane_age=harness_guard.lane_age_s(j['name'], self.env),
                                                     head_fn=self.lane_head, model=j['model'], diff_fn=self.lane_tracked_diff,
-                                                    nudge_fn=self.steer)
+                                                    nudge_fn=self.steer, warn_fn=self.send_stream_input, block_fn=self.set_read_block)
             for idx in range(min(limit + 1, 6) if j['type'] == 'hd-builder' else limit + 1):
                 segment_dir = Path(j['dir'])
                 out, events = (self.out, self.jsonl) if not idx else (segment_dir / f'result-{idx}.md', segment_dir / f'events-{idx}.jsonl')

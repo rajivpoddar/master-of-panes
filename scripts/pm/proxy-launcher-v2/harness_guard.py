@@ -15,11 +15,19 @@ turns are expected (the background call returns at once), so the no-tool-call to
 from the silent timeout to this value. A dead stream is still "silent" at PROXY_SILENT_TIMEOUT_S,
 and the lane wall clock still bounds everything.
 PROXY_ZERO_EDIT_TURNS   default 60 for any named-model lanes, 25 for unknown lanes, BUILDER lanes only. Fires when that many turns
-have closed with no successful Edit or Write result and no git commit that moved
-the lane worktree HEAD. A failed Edit, a commit command whose result is an error,
-or a commit that did not move HEAD (for example --dry-run) does not count. One
-turn is one assistant message id: the CLI splits thinking, text and tool_use for
-the same turn across lines.
+have closed with no progress. Progress is a successful Edit or Write result, a git commit that moved the lane
+worktree HEAD, a successful git push, or a remote box run (remote-box-run.sh, remote-browser-box.sh,
+remote-test-box.sh run or redgreen) that executed, even when the run itself exited non-zero (a proof or CI-triage
+lane runs boxes to find failures). A failed Edit, a commit command whose result is an error, a commit that did not
+move HEAD (for example --dry-run), a push --dry-run, or a box call the tool or a hook refused does not count.
+One turn is one assistant message id: the CLI splits thinking, text and tool_use for the same turn across lines.
+Reads for the turn-12 steer are Read, Grep, Glob and read-only Bash (sed without -i, grep, cat, rg, head, tail, ls,
+git log/show/diff and the like, no redirect, no command substitution): read_only_command().
+hd-builder lanes only (Rajiv C0ALZJHGE49 ts 1796398693.674389): with no progress the guard steers at turn 12 (existing
+nudge) and at turn 18 (warn), and at turn 25 writes the read-block marker (block_marker(job dir)). The lane PreToolUse hook
+read_block_hook.py then denies Read, Grep, Glob and read-only Bash with "make your first Edit/Write or exit RESULT:
+BLOCKED" until the first progress removes the marker. Edit, Write and any other Bash stay allowed. The zero-edit stop
+above is unchanged.
 PROXY_GUARD_WALL_MIN    default 60 minutes (120 for hd-builder and remote browser QA lane types
 remote-qa-runner and hd-proof-qa). An explicit value always wins. Wall clock for the
 whole lane, counted from the manifest lane_started_at, so continuations and
@@ -28,6 +36,7 @@ resumes share one clock. It fires even while a tool is still running.
 import json
 import os
 import re
+import shlex
 import time
 from pathlib import Path
 
@@ -35,6 +44,17 @@ EDIT_TOOLS = frozenset({'edit', 'write'})
 _GIT_COMMIT = re.compile(
     r'(?:^|&&|\|\||[;&|`(])\s*(?:[\w.]+=\S*\s+)*git\b'
     r'(?:\s+-C\s+\S+|\s+--git-dir=\S+|\s+-[A-Za-z](?:\s+\S+)?)*\s+commit\b'
+)
+_GIT_PUSH = re.compile(
+    r'(?:^|&&|\|\||[;&|`(])\s*(?:[\w.]+=\S*\s+)*git\b'
+    r'(?:\s+-C\s+\S+|\s+--git-dir=\S+|\s+-[A-Za-z](?:\s+\S+)?)*\s+push\b'
+)
+# A remote box run: the script is the command (after a path and an optional shell), or the documented $RTB variable.
+_BOX_RUN = re.compile(
+    r'(?:^|&&|\|\||[;&|`(])\s*(?:[\w.]+=\S*\s+)*(?:(?:bash|sh|zsh)\s+)?(?:'
+    r'"?(?:\S*/)?"?(?:remote-box-run\.sh|remote-browser-box\.sh)\b'
+    r'|"?(?:\S*/)?remote-test-box\.sh"?\s+(?:run|redgreen)\b'
+    r'|"?\$\{?RTB\}?"?\s+(?:run|redgreen)\b)'
 )
 # A result counts only when the tool did not flag it and the text is not an error.
 _ERROR_TEXT = re.compile(
@@ -155,8 +175,12 @@ def nudge_model(model, env):
     return any(name in served_models(url) for url in urls)
 
 
-def make_guard(name, lane_type, env, started=None, lane_age=0.0, head_fn=None, model=None, diff_fn=None, nudge_fn=None):
+def make_guard(name, lane_type, env, started=None, lane_age=0.0, head_fn=None, model=None, diff_fn=None, nudge_fn=None,
+               warn_fn=None, block_fn=None):
     """The Guard for this lane, or None when the lane is unguarded.
+
+    hd-builder lanes also get `warn_fn(text)` (the turn-18 steer, only where the turn-12 nudge exists) and
+    `block_fn(on)` (write or remove the read-block marker at turn 25 with no progress).
 
     `started` is the guard clock now (time.monotonic by default); `lane_age` is how
     long the lane already ran, so the wall deadline is lane_started + wall.
@@ -168,17 +192,115 @@ def make_guard(name, lane_type, env, started=None, lane_age=0.0, head_fn=None, m
     silent_s, zero_turns = limits(env, model)
     patient_s = patient_limit(env, silent_s)
     if scope == 'builder':
+        nudging = nudge_model(model, env)
+        strict = lane_type == 'hd-builder'
         return Guard(silent_s=silent_s, zero_turns=zero_turns, patient_s=patient_s, started=started, head_fn=head_fn, scope=scope,
-                     wall_s=wall_limit(env, lane_type) if lane_type == 'hd-builder' else None,
+                     wall_s=wall_limit(env, lane_type) if strict else None,
                      wall_origin=started - max(0.0, float(lane_age)), diff_fn=diff_fn,
                      nudge=((lambda reads: nudge_pi(name, env, reads)) if str(model or '').startswith('pi/') else nudge_fn)
-                     if nudge_model(model, env) else None)
+                     if nudging else None,
+                     strict=strict, warn=warn_fn if strict and nudging else None, block_fn=block_fn if strict else None)
     return Guard(silent_s=silent_s, zero_turns=0, started=started, scope=scope, patient_s=patient_s,
                  wall_s=wall_limit(env, lane_type), wall_origin=started - max(0.0, float(lane_age)))
 
 
 def git_commit(command):
     return bool(_GIT_COMMIT.search(command or ''))
+
+
+def git_push(command):
+    """A git push that can publish work. A --dry-run publishes nothing."""
+    command = command or ''
+    return bool(_GIT_PUSH.search(command)) and not re.search(r'(?:^|\s)(?:--dry-run|-n)(?:\s|$)', command)
+
+
+def box_run(command):
+    return bool(_BOX_RUN.search(command or ''))
+
+
+# Programs whose every use is a read. sed is read-only without -i (a sed w or e command is not detected); find
+# is read-only without the actions below; git only for the subcommands in _GIT_READ.
+_READ_PROGRAMS = frozenset({'cat', 'head', 'tail', 'ls', 'grep', 'egrep', 'fgrep', 'rg', 'wc', 'jq', 'echo', 'pwd', 'cd',
+                            'true', 'sed', 'find', 'git'})
+_GIT_READ = frozenset({'log', 'show', 'diff', 'status', 'blame', 'ls-files', 'ls-tree', 'grep', 'rev-parse', 'cat-file',
+                       'merge-base', 'show-ref'})
+_FIND_ACTIONS = frozenset({'-delete', '-exec', '-execdir', '-ok', '-okdir', '-fprint', '-fprint0', '-fls', '-fprintf'})
+_GIT_GLOBAL_WITH_VALUE = frozenset({'-C', '-c', '--git-dir', '--work-tree', '--namespace'})
+
+
+def _read_only_segment(tokens):
+    while tokens and re.fullmatch(r'[A-Za-z_]\w*=.*', tokens[0]):
+        tokens = tokens[1:]
+    if not tokens:
+        return False
+    program, args = os.path.basename(tokens[0]), tokens[1:]
+    if program not in _READ_PROGRAMS:
+        return False
+    if program == 'sed':
+        return not any(re.fullmatch(r'-[A-Za-z]*i.*|--in-place.*', a) for a in args)
+    if program == 'find':
+        return not any(a in _FIND_ACTIONS for a in args)
+    if program == 'git':
+        while args and args[0].startswith('-'):
+            args = args[2:] if args[0] in _GIT_GLOBAL_WITH_VALUE else args[1:]
+        return bool(args) and args[0] in _GIT_READ and not any(a.startswith('--output') for a in args)
+    return True
+
+
+def read_only_command(command):
+    """True only when every part of a Bash command is a read: sed (no -i), grep, rg, cat, head, tail, ls, wc, find,
+    git log/show/diff/status and similar, joined by && || ; |. Any redirect other than 2>&1 or >/dev/null, a
+    heredoc, a newline, a background &, a subshell or a command substitution makes it not read-only. A false answer
+    is the safe one: it never blocks or counts a call."""
+    if not isinstance(command, str) or not command.strip() or '\n' in command or '`' in command:
+        return False
+    try:
+        lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        tokens = list(lexer)
+    except ValueError:
+        return False
+    segments, current, i = [], [], 0
+    while i < len(tokens):
+        token = tokens[i]
+        following = tokens[i + 1] if i + 1 < len(tokens) else ''
+        if token in ('&&', '||', ';', '|'):
+            segments.append(current)
+            current = []
+        elif token in ('>', '>>', '>&'):
+            if not ((token == '>&' and (following.isdigit() or following == '-'))
+                    or (token in ('>', '>>') and following == '/dev/null')):
+                return False
+            if current and current[-1].isdigit():
+                current.pop()  # the 2 of 2>&1
+            i += 1
+        elif token and all(c in '();<>|&' for c in token):
+            return False
+        else:
+            current.append(token)
+        i += 1
+    segments.append(current)
+    return all(_read_only_segment(segment) for segment in segments)
+
+
+def read_only_tool(name, args):
+    """True for a read-only tool call: Read, Grep, Glob, or a Bash call that read_only_command accepts."""
+    lowered = str(name or '').lower()
+    if lowered in ('read', 'grep', 'glob'):
+        return True
+    return lowered == 'bash' and isinstance(args, dict) and read_only_command(args.get('command'))
+
+
+# hd-builder lanes (Rajiv C0ALZJHGE49 ts 1796398693.674389): steer at turn 12 and 18, block reads at turn 25 with no progress.
+WARN_TURN = 18
+BLOCK_TURN = 25
+BLOCK_MESSAGE = 'make your first Edit/Write or exit RESULT: BLOCKED'
+BLOCK_MARKER = 'read-block'
+
+
+def block_marker(job_dir):
+    """The file whose presence makes the lane PreToolUse hook (read_block_hook.py) deny read-only tools."""
+    return Path(job_dir) / BLOCK_MARKER
 
 
 def _result_text(block):
@@ -208,6 +330,12 @@ def _result_failed(block):
     if flag is True or (isinstance(flag, str) and flag.lower() == 'true'):
         return True
     return bool(_ERROR_TEXT.search(_result_text(block)))
+
+
+def _result_executed(block):
+    """A remote box call counts as work done unless it never ran: a tool or hook refusal. A run that exited non-zero
+    (the CLI prefixes "Exit code N") still counts, since failing tests are what a triage lane runs boxes to find."""
+    return not _result_failed(block) or bool(re.match(r'\s*Exit code \d+', _result_text(block)))
 
 
 def _result_counts(kind, block):
@@ -262,7 +390,7 @@ def nudge_pi(name, env, reads):
 
 class Guard:
     def __init__(self, silent_s, zero_turns, started=None, wall_s=None, wall_origin=None, head_fn=None, scope='builder',
-                 diff_fn=None, nudge=None, patient_s=None):
+                 diff_fn=None, nudge=None, patient_s=None, strict=False, warn=None, block_fn=None):
         self.silent_s = float(silent_s)
         # No-tool-call tolerance once edited or backgrounded; None keeps the old behaviour.
         self.patient_s = max(self.silent_s, float(patient_s)) if patient_s else self.silent_s
@@ -283,6 +411,11 @@ class Guard:
         self.head_fn = head_fn
         self.diff_fn = diff_fn
         self.nudge = nudge
+        # hd-builder only: a second steer at WARN_TURN and a read block at BLOCK_TURN while there is no progress.
+        self.strict = bool(strict)
+        self.warn = warn
+        self.block_fn = block_fn
+        self.blocked = False
         self.reads = 0
         self.last_head = self._head()
         self.inflight = 0
@@ -420,24 +553,37 @@ class Guard:
                 self.nudge(self.reads)
             except OSError:
                 pass  # A failed nudge never changes the existing stop policy.
+        if self.strict and not self.edited and not self.reason:
+            if self.closed == WARN_TURN and self.warn:
+                try:
+                    self.warn(f'You have read {self.reads} files in {self.closed} turns with no Edit/Write or box run. At turn '
+                              f'{BLOCK_TURN} read-only tools are blocked. Make your first Edit/Write now, or exit with RESULT: BLOCKED.')
+                except OSError:
+                    pass
+            if self.closed >= BLOCK_TURN and not self.blocked:
+                self._set_block(True)
         if self.zero_turns and not self.edited and self.closed >= self.zero_turns and not self.reason:
             self.reason = 'zero-edit'
 
     def _tool(self, block, now):
         name = str(block.get('name') or '')
-        if name.lower() == 'read':
-            self.reads += 1
         self.last_tool_at = now
         self.inflight += 1
         self.call_n += 1
         args = block.get('input') if isinstance(block.get('input'), dict) else {}
         command = args.get('command') if isinstance(args.get('command'), str) else args.get('cmd')
+        if read_only_tool(name, {'command': command}):
+            self.reads += 1
         if name.lower() == 'monitor' or str(args.get('run_in_background')).lower() == 'true':
             self.background = True
         if name.lower() in EDIT_TOOLS:
             kind = 'edit'
         elif isinstance(command, str) and git_commit(command):
             kind = 'commit'
+        elif isinstance(command, str) and git_push(command):
+            kind = 'push'
+        elif isinstance(command, str) and box_run(command):
+            kind = 'boxrun'
         elif name.lower() == 'bash' and self.diff_fn:
             kind = 'bash'
         else:
@@ -467,6 +613,20 @@ class Guard:
             return self.pending.pop()
         return None
 
+    def _progress(self):
+        """Real work: disarms the zero-edit stop and lifts the read block."""
+        self.edited = True
+        if self.blocked:
+            self._set_block(False)
+
+    def _set_block(self, on):
+        self.blocked = on
+        if self.block_fn:
+            try:
+                self.block_fn(on)
+            except OSError:
+                pass  # A marker that cannot be written leaves reads allowed; the zero-edit stop still applies.
+
     def _release_results(self, event, now):
         message = event.get('message') if isinstance(event.get('message'), dict) else {}
         content = message.get('content')
@@ -476,12 +636,18 @@ class Guard:
         solo = len(results) == 1
         for block in results:
             spec = self._take_pending(block, solo)
-            if spec and not _result_failed(block):
-                if spec['kind'] == 'edit' or (spec['kind'] == 'commit' and self._commit_moved_head()):
-                    self.edited = True
+            if not spec:
+                continue
+            if spec['kind'] == 'boxrun':
+                if _result_executed(block):
+                    self._progress()
+            elif not _result_failed(block):
+                if spec['kind'] in ('edit', 'push') or (spec['kind'] == 'commit' and self._commit_moved_head()):
+                    self._progress()
                 elif spec['kind'] == 'bash':
                     try:
-                        self.edited = bool(self.diff_fn()) or self.edited
+                        if self.diff_fn():
+                            self._progress()
                     except Exception:
                         pass
         if results:

@@ -772,10 +772,11 @@ def test_patient_no_tool_call_after_edit_or_background_call():
     _text_turn(edited, 99, 2399)
     assert edited.poll(2399) == ''
     assert edited.poll(2400) == 'no-tool-call'
-    # run_in_background Bash returns at once; later waiting turns are tolerated the same way.
+    # run_in_background Bash returns at once; later waiting turns are tolerated the same way. (Not a box-run command: a box
+    # run is progress and sets edited, which this case must not.)
     bg = hg.Guard(silent_s=720, zero_turns=0, started=0, patient_s=2400)
     bg.feed({'type': 'assistant', 'message': {'id': 'b1', 'content': [{'type': 'tool_use', 'name': 'Bash',
-             'input': {'command': 'remote-box-run.sh -- x', 'run_in_background': True}}]}}, 0)
+             'input': {'command': 'npm run build', 'run_in_background': True}}]}}, 0)
     bg.feed({'type': 'user', 'message': {'content': [{'type': 'tool_result', 'content': 'started'}]}}, 1)
     assert bg.background and not bg.edited
     _text_turn(bg, 2, 1500)
