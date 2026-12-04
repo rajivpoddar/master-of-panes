@@ -64,7 +64,7 @@ QA = re.compile(
     rf"(?:PASS|REVISE|BLOCK|FAIL|NEEDS_REVISION)(?: (?:at |head=){SHA})?$"
 )
 QA_PASS = re.compile(rf"^DONE: proof complete at {SHA} - .*\bCodex QA (?:PASS|APPROVE), ready for PM 12b$")
-TOKEN = re.compile(r"^REVIEW_ROUND_RECEIPT: ([0-9a-f]{32})$", re.M)
+TOKEN = re.compile(r"\bREVIEW_ROUND_RECEIPT: ([0-9a-f]{32})\b")
 S153_ROUND_TWO = "s153:round-2"  # Cached history evidence, not a receipt ID.
 S153_DISPOSITION = re.compile(rf"^PM 12b: PASS at {SHA} \(S153 disposition\)$")
 S153_REVISE = "Reviewer verdict at this head was REVISE with REVIEW_CAP_2 (round 2)"

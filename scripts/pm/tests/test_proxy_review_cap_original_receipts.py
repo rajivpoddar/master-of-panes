@@ -58,6 +58,21 @@ class OriginalReceiptTests(unittest.TestCase):
         self.assertEqual(receipts, {'10': self.token})
         self.assertEqual(cap.round_counts('12b', receipts, [self.record], self.now), (1, 1, 1))
 
+    def test_receipts_pair_mid_line(self):
+        line = f'REVIEW_ROUND_RECEIPT: {self.token}'
+        first = f'PM 12b: PASS at {self.head}.'
+        cases = [
+            (first + '\n' + line, {'10': self.token}),  # whole-line receipt pairs
+            (first + ' ' + line, {'10': self.token}),  # mid-line receipt pairs
+            (first + ' ' + line + ' trailing text', {'10': self.token}),  # trailing text pairs
+            (first + '\n' + line + f'\nREVIEW_ROUND_RECEIPT: {"b" * 32}', {'10': None}),  # two tokens unpaired
+            ('note quoting REVIEW_ROUND_RECEIPT: ' + self.token + '\nbody', {}),  # non-verdict adds no round
+        ]
+        for body, expected in cases:
+            with self.subTest(body=body):
+                self.assertEqual(cap.read_receipts('12b', [[self.comment(body)]]), expected)
+        self.assertEqual(cap.round_counts('12b', cap.read_receipts('12b', [[self.comment(first + ' ' + line)]]), [self.record], self.now), (1, 1, 1))
+
     def test_two_different_receipt_lines_pair_nothing(self):
         both = self.comment(self.body + f'\n{self.receipt_line}\nREVIEW_ROUND_RECEIPT: {"b" * 32}')
         self.assertEqual(cap.read_receipts('12b', [[both]]), {'10': None})
