@@ -27,8 +27,11 @@ def stub(path: Path, log: Path, *, run_rc=0, sleep_s=0):
     path.chmod(0o700)
 
 
-def env(stub_path: Path):
-    return {**os.environ, 'REMOTE_TEST_BOX': str(stub_path), 'REMOTE_BOX_RUN_POLL_S': '0.1'}
+def env(stub_path: Path, agent_name=None):
+    base = {k: v for k, v in os.environ.items() if k != 'PROXY_AGENT_NAME'}
+    if agent_name:
+        base['PROXY_AGENT_NAME'] = agent_name
+    return {**base, 'REMOTE_TEST_BOX': str(stub_path), 'REMOTE_BOX_RUN_POLL_S': '0.1'}
 
 
 def test_exit_releases_the_lease_and_prints_the_result(tmp_path):
@@ -76,3 +79,62 @@ def test_term_and_int_release_the_lease(tmp_path):
         out, err = proc.communicate(timeout=10)
         assert proc.returncode == rc, (proc.returncode, out, err)
         assert log.read_text().count('DOWN') == 1
+
+
+def test_lane_env_overrides_a_mismatched_owner(tmp_path):
+    log = tmp_path / 'stub.log'
+    bin = tmp_path / 'rtb'
+    stub(bin, log)
+    done = subprocess.run(['bash', str(SCRIPT), '--owner', 'proxy-dead-predecessor', '--pr', '5', '--', 'echo', 'hi'],
+                          capture_output=True, text=True, env=env(bin, 'proxy-live-lane'))
+    assert done.returncode == 0, done.stderr
+    assert 'OWNER_OVERRIDDEN given=proxy-dead-predecessor using=proxy-live-lane' in done.stderr
+    text = log.read_text()
+    assert 'up --owner proxy-live-lane --pr 5' in text
+    assert 'proxy-dead-predecessor' not in text
+
+
+def test_lane_env_with_matching_owner_logs_nothing(tmp_path):
+    log = tmp_path / 'stub.log'
+    bin = tmp_path / 'rtb'
+    stub(bin, log)
+    done = subprocess.run(['bash', str(SCRIPT), '--owner', 'proxy-live-lane', '--', 'echo', 'hi'],
+                          capture_output=True, text=True, env=env(bin, 'proxy-live-lane'))
+    assert done.returncode == 0, done.stderr
+    assert 'OWNER_OVERRIDDEN' not in done.stderr
+    assert 'up --owner proxy-live-lane' in log.read_text()
+
+
+def test_no_lane_env_keeps_the_given_owner(tmp_path):
+    log = tmp_path / 'stub.log'
+    bin = tmp_path / 'rtb'
+    stub(bin, log)
+    done = subprocess.run(['bash', str(SCRIPT), '--owner', 'pm-given', '--', 'echo', 'hi'],
+                          capture_output=True, text=True, env=env(bin))
+    assert done.returncode == 0, done.stderr
+    assert 'OWNER_OVERRIDDEN' not in done.stderr
+    assert 'up --owner pm-given' in log.read_text()
+
+
+def _owner_identity(tmp_path, requested, agent_name):
+    """Run the real owner_identity() from remote-test-box.sh in isolation."""
+    src = (SCRIPT.parent / 'remote-test-box.sh').read_text().splitlines()
+    start = next(i for i, l in enumerate(src) if l.startswith('owner_identity() {'))
+    end = next(i for i in range(start + 1, len(src)) if src[i] == '}')
+    harness = tmp_path / 'h.sh'
+    harness.write_text('log() { echo "[rtb] $*" >&2; }\ncaller_identity() { return 1; }\n'
+                       + '\n'.join(src[start:end + 1]) + f'\nowner_identity "{requested}"\n')
+    e = {k: v for k, v in os.environ.items() if k != 'PROXY_AGENT_NAME'}
+    if agent_name:
+        e['PROXY_AGENT_NAME'] = agent_name
+    return subprocess.run(['bash', str(harness)], capture_output=True, text=True, env=e)
+
+
+def test_owner_identity_override_and_passthrough(tmp_path):
+    r = _owner_identity(tmp_path, 'proxy-dead', 'proxy-live')
+    assert r.stdout.strip() == 'proxy-live'
+    assert 'OWNER_OVERRIDDEN given=proxy-dead using=proxy-live' in r.stderr
+    r = _owner_identity(tmp_path, 'pm-agent', 'proxy-live')
+    assert r.stdout.strip() == 'proxy-live' and 'OWNER_OVERRIDDEN' not in r.stderr
+    r = _owner_identity(tmp_path, 'pool-bake', None)
+    assert r.stdout.strip() == 'pool-bake' and 'OWNER_OVERRIDDEN' not in r.stderr

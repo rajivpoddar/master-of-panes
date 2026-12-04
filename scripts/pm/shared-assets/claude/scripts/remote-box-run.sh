@@ -30,6 +30,21 @@ for arg in "$@"; do
   fi
 done
 
+# Owner override: a proxy lane's effective owner is its own PROXY_AGENT_NAME, never
+# an --owner copied from a dead predecessor's handoff (the box watchdog and the
+# dead-ticket guard would treat the live lane as dead). Unset env: keep --owner.
+if [[ -n "${PROXY_AGENT_NAME:-}" ]]; then
+  for ((i = 0; i < ${#lease[@]}; i++)); do
+    if [[ "${lease[i]}" == "--owner" && $((i + 1)) -lt ${#lease[@]} ]]; then
+      if [[ "${lease[i+1]}" != "$PROXY_AGENT_NAME" ]]; then
+        echo "OWNER_OVERRIDDEN given=${lease[i+1]} using=${PROXY_AGENT_NAME}" >&2
+        lease[i+1]="$PROXY_AGENT_NAME"
+      fi
+      break
+    fi
+  done
+fi
+
 finish_print() {
   local rc="$1"
   echo "exit=${rc}"
