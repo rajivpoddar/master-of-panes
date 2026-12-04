@@ -637,11 +637,15 @@ class GraphQLTransportRetryTests(unittest.TestCase):
                 rps.graphql_http(self._query(), timeout=5, deadline=rps.monotonic() - 1)
 
 def _listing(directory):
-    """Names + mtime_ns of every entry under directory ({} when it does not exist)."""
+    """Names + mtime_ns of every entry under directory ({} when it does not exist).
+
+    rate-limit.json is skipped: every gh_budget caller on the host (live selector, other
+    agents) refreshes that probe, and the selector's snapshot store never writes it.
+    """
     d = pathlib.Path(directory)
     if not d.is_dir():
         return {}
-    return {e.name: e.stat().st_mtime_ns for e in d.iterdir()}
+    return {e.name: e.stat().st_mtime_ns for e in d.iterdir() if e.name != "rate-limit.json"}
 
 
 _WRITER_CHILD = (

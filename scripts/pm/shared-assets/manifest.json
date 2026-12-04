@@ -1460,7 +1460,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-issue-triage-tests",
-      "sha256": "3eb5ed0818e2645d254aacbf16834e5d97da213d4a6f48b0c0db27f20ce9cc69",
+      "sha256": "9fb2edc2094dc88e3c7d548ad5905fcbfd245a5f52d91207a2f2e8b5dcd25f0a",
       "source_path": "claude/scripts/test_ready_pool_select.py"
     },
     {
