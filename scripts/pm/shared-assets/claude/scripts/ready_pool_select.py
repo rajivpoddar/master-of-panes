@@ -185,6 +185,37 @@ def ready_pool_value(body: str, field: str) -> str:
 _CLAUDE_BINARIES = {"/opt/homebrew/bin/claude", str(Path.home() / ".local/bin/claude"), str(Path.home() / ".claude/local/claude")}
 
 
+def _agy_shim() -> Path | None:
+    """The exact verified agy-lane/claude shim under the active MoP release, or None."""
+    try:
+        release = (Path.home() / ".local/share/master-of-panes/current").resolve(strict=True)
+        shim = (release / "scripts/pm/shared-assets/claude/scripts/agy-lane/claude").resolve()
+        return shim if shim.is_file() else None
+    except OSError:
+        return None
+
+
+def _effective_argv(cmd: str, shim: Path | None) -> list[str] | None:
+    """Claude-shaped argv for the V2/legacy claude binary and for the agy-lane shim.
+
+    Agy lanes run as `python3 -I <agy-lane/claude> -p --name proxy-X ...` from the launcher;
+    only the exact shim path under the MoP release counts, never any file named claude.
+    """
+    argv = cmd.split()
+    if not argv:
+        return None
+    if argv[0] in _CLAUDE_BINARIES:
+        argv = argv[1:]
+    elif len(argv) >= 3 and argv[1] == "-I" and shim is not None and Path(argv[2]).resolve() == shim:
+        argv = argv[3:]
+    elif shim is not None and Path(argv[0]).resolve() == shim:
+        argv = argv[1:]
+    else:
+        return None
+    return argv if argv and argv[0] == "-p" else None
+
+
+
 def _brief_issue_refs(text: str) -> set[int]:
     """The owning task(s) a launch brief names.
 
@@ -294,11 +325,12 @@ def _live_proxy_briefs() -> dict[str, set[int]]:
                 bound_windows.add(bound)
             alive_windows.add(re.sub(r"^px-(?=px-)", "", name))
     seen: dict[str, list[int]] = {}
+    shim = _agy_shim()
     for pid, (_ppid, cmd) in procs.items():
         # CTO REVISE ts 1794422312.335049 #2: the EXECUTABLE token must be the real
         # claude binary in -p mode; a mention inside another program's argv never counts.
-        argv = cmd.split()
-        if len(argv) < 4 or argv[0] not in _CLAUDE_BINARIES or argv[1] != "-p" or "--name" not in argv:
+        argv = _effective_argv(cmd, shim)
+        if not argv or "--name" not in argv:
             continue
         i = argv.index("--name") + 1
         if i < len(argv) and re.fullmatch(r"(?:px|proxy)-[A-Za-z0-9_-]+", argv[i]):

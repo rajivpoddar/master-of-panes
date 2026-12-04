@@ -266,6 +266,18 @@ def test_the_translator_maps_a_tool_step_seen_only_at_its_end_and_ignores_unknow
     assert tr.feed({"event": "unknown"}) == [] and tr.feed({"event": "step_update", "step_update": {"step_type": "thinking"}}) == []
 
 
+def test_repeated_terminal_tool_step_updates_emit_exactly_one_tool_result():
+    tr = shim.Translator("agy/x")
+    ev = {"event": "step_update", "step_update": {"conversation_id": "c1", "step_index": 3, "state": "DONE", "step_type": "tool",
+          "tool_name": "run_command", "tool_info": {"parameters": {"CommandLine": "ls"}, "output": "ok"}}}
+    out1 = tr.feed(ev)
+    assert len([e for e in out1 if e["type"] == "user"]) == 1
+    assert tr.feed(ev) == []
+    ev2 = {"event": "step_update", "step_update": {"conversation_id": "c1", "step_index": 3, "state": "ERROR", "step_type": "tool",
+           "tool_name": "run_command", "tool_info": {"parameters": {"CommandLine": "ls"}, "error": "x"}}}
+    assert tr.feed(ev2) == []
+
+
 def test_the_final_text_is_the_last_response_that_ends_on_a_marker():
     tr = shim.Translator("agy/x")
     for text in ("RESULT {}\nDONE: first\n", "acknowledged steering\n"):

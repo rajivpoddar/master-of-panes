@@ -133,6 +133,7 @@ class Translator:
         self.conv = ""
         self.text = {}  # step_index -> accumulated agent_response text
         self.tools = {}  # step_index -> claude tool id (a tool_use was emitted)
+        self.tools_done = set()  # step_indices that already emitted their tool_result
         self.response_idx = 0  # the model response the following tool steps belong to
         self.turns = 0
         self.user_inputs = 0  # user_input steps seen (the first is the initial prompt)
@@ -170,7 +171,8 @@ class Translator:
                     name, params = claude_tool(su.get("tool_name") or info.get("name"), info.get("parameters"))
                     self.tools[idx] = f"agy-{self.conv[:8] or 'x'}-t{idx}"
                     out.append(self.assistant([{"type": "tool_use", "id": self.tools[idx], "name": name, "input": params}]))
-                if state not in ("ACTIVE", "PENDING", "RUNNING", "WAITING"):
+                if state not in ("ACTIVE", "PENDING", "RUNNING", "WAITING") and idx not in self.tools_done:
+                    self.tools_done.add(idx)
                     out.append({"type": "user", "message": {"role": "user", "content": [{
                         "type": "tool_result", "tool_use_id": self.tools[idx], "content": tool_output(info), "is_error": state != "DONE"}]}})
             elif step == "user_input" and state == "DONE":
@@ -402,7 +404,8 @@ def main(argv):
     def stop_child(signum, _frame):
         try:
             proc.terminate()
-        except OSError:
+            proc.wait(timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
             pass
         sys.exit(128 + signum)
 

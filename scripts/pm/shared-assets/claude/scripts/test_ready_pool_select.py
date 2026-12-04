@@ -829,6 +829,31 @@ class LiveProxyBriefCustodyTests(unittest.TestCase):
         self.assertEqual(self.legacy(), {"px-foo": {13361}})
         self.assertEqual(self.legacy(brief_newer=True), {"px-foo": set()})
 
+    def test_agy_lane_counts_as_custody_and_unrelated_python3_claude_does_not(self):
+        shim = self.root / "agy-shim-claude"
+        shim.write_text("#!/usr/bin/env python3\n")
+        old_shim = rps._agy_shim
+        rps._agy_shim = lambda: shim.resolve()
+        try:
+            import tempfile
+            base = pathlib.Path(tempfile.mkdtemp(dir=self.root))
+            job = base / "proxy-agent-job.abc123"
+            job.mkdir()
+            briefp = base / "brief.md"
+            briefp.write_text(self.BRIEF)
+            (job / "prompt.md").write_text("STEER\n\n" + briefp.read_text() + "\n\nCONTRACT\n")
+            (job / "settings.json").write_text("{}")
+            (job / "job.json").write_text(json.dumps({"name": "proxy-agy-1", "dir": str(job), "brief": str(briefp)}))
+            self._stamp(job / "prompt.md", job / "settings.json", job / "job.json", briefp)
+            ps = (f"50 1 99:00 python3 -I /m/proxy_worker.py {job}/job.json\n"
+                  f"100 50 10:00 python3 -I {shim} -p --name proxy-agy-1 --model agy/x --settings {job / 'settings.json'} --x y\n")
+            self.assertEqual(self.run_scan(ps, "px-agy-1\t0\tproxy-agy-1\n"), {"proxy-agy-1": {13361}})
+            ps = (f"50 1 99:00 python3 -I /m/proxy_worker.py {job}/job.json\n"
+                  "100 50 10:00 python3 claude -p --name proxy-agy-1 --settings /m/x\n")
+            self.assertEqual(self.run_scan(ps, "px-agy-1\t0\tproxy-agy-1\n"), {})
+        finally:
+            rps._agy_shim = old_shim
+
 
 if __name__ == "__main__":
     unittest.main()
