@@ -55,20 +55,20 @@ def _argv(tmp_path, monkeypatch, model, model_arg=None):
 
 
 @pytest.mark.parametrize('model, arg, effort', (
-    (INK, INK, 'max'),
+    (INK, INK, 'high'),
     ('claude-sonnet-5-5', 'claude-sonnet-5-5', 'high'),
     ('ultra/claude-sonnet-5-5', 'ultra/claude-sonnet-5-5', 'high'),
 ))
 def test_each_pool_passes_its_own_effort_so_settings_cannot_set_medium(tmp_path, monkeypatch, model, arg, effort):
-    # Spark must send max: a request-level effort overrides the Spark server default (reasoning_effort max).
+    # Spark must send high (Rajiv ts 1796398693.674389, was max): a request-level effort overrides the Spark server default (reasoning_effort max).
     argv = _argv(tmp_path, monkeypatch, model, arg)
     assert argv[0] == '/bin/echo'
     i = argv.index('--effort')
     assert argv[i + 1] == effort and argv.count('--effort') == 1
 
 
-def test_pool_effort_table_is_spark_max_and_claude_ultra_high():
-    assert pw.POOL_EFFORT == {'claude': 'high', 'ultra': 'high', 'spark': 'max'}
+def test_pool_effort_table_is_high_for_spark_claude_and_ultra():
+    assert pw.POOL_EFFORT == {'claude': 'high', 'ultra': 'high', 'spark': 'high'}
     assert pw.pool_of(INK) == 'spark' and pw.pool_of('claude-sonnet-5-5') == 'claude'
     assert pw.pool_of('ultra/claude-sonnet-5-5') == 'ultra'
 
