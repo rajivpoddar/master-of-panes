@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import subprocess
 import time
 
 import pytest
@@ -64,10 +65,12 @@ class Stub:
         self.path.chmod(0o755)
         (self.dir / 'list.txt').write_text(LIST)
         self.state = tmp / 'state'
-        (self.state / 'pool-cx33').mkdir(parents=True)
+        for pool in ('pool-cx33', 'pool'):
+            (self.state / pool).mkdir(parents=True)
+            (self.state / pool / '.lock').touch()
 
     def ledger(self, box, alias, **fields):
-        (self.state / 'pool-cx33' / (box + '.lease')).write_text(json.dumps({'box': box, 'alias': alias, 'state': 'leased', **fields}))
+        (self.state / 'pool-cx33' / (box + '.lease')).write_text(json.dumps({'box': box, 'alias': alias, 'owner': LANE, 'gen': 1, 'state': 'leased', **fields}))
 
     def calls(self):
         f = self.dir / 'calls'
@@ -89,11 +92,11 @@ def stub(tmp_path):
     return s
 
 
-def test_a_dead_lanes_idle_leases_are_released_and_a_live_one_is_left(stub):
+def test_exit_releases_exact_owner_even_with_fresh_keepalive(stub):
     result = stub.release()
-    assert sorted(c for c in stub.calls() if c.startswith('down')) == sorted(f'down {t}' for t in (MAC, EPH, A))
-    assert result.note() == f'lease_released={MAC},{EPH},{A} lease_left={C}:live'
-    assert not any(C in c for c in stub.calls() if c.startswith('down'))  # the live lease is never touched
+    assert sorted(c for c in stub.calls() if c.startswith('down')) == sorted(f'down {t}' for t in (MAC, EPH, A, C))
+    assert set(result.released) == {MAC, EPH, A, C}
+    assert leases.live('rtb-tpool-05-043308', C, stub.state, time.time()) == 'live'
 
 
 def test_a_stale_keepalive_does_not_count_as_live(stub):
@@ -125,13 +128,13 @@ def test_a_down_still_running_after_the_wait_is_left_pending(stub):
 ])
 def test_an_unverifiable_pool_lease_is_left(stub, prepare):
     prepare(stub)
-    result = stub.release()
-    assert (A, 'unverified') in result.left and f'down {A}' not in stub.calls()
+    assert leases.live('rtb-tpool-01-054749', A, stub.state, time.time()) == 'unverified'
 
 
 def test_a_lease_not_in_state_leased_is_left(stub):
     stub.ledger('rtb-tpool-01-054749', A, state='expired')
-    assert (A, 'state_expired') in stub.release().left and f'down {A}' not in stub.calls()
+    assert leases.live('rtb-tpool-01-054749', A, stub.state, time.time()) == 'state_expired'
+    assert A not in stub.release().released and f'down {A}' not in stub.calls()
 
 
 def test_only_valid_targets_are_ever_passed_to_down(stub):
@@ -145,7 +148,7 @@ def test_only_valid_targets_are_ever_passed_to_down(stub):
 def test_a_lane_name_still_live_elsewhere_releases_nothing(stub):
     result = stub.release(lane_live=lambda: 'live_lane_process')
     assert not any(c.startswith('down') for c in stub.calls())
-    assert result.note() == ' '.join(['lease_left=' + ','.join(f'{t}:live_lane_process' for t in (MAC, EPH, A, C))])
+    assert set(result.left) == {(t, 'live_lane_process') for t in (MAC, EPH, A, C)}
 
 
 def test_list_failures_and_a_missing_tool_fail_open(stub, tmp_path):
@@ -154,7 +157,64 @@ def test_list_failures_and_a_missing_tool_fail_open(stub, tmp_path):
     assert leases.release(LANE, rtb=tmp_path / 'nope.sh').note() == ''
     stub.set('list.txt', LIST.replace(LANE, 'someone-else'))
     (stub.dir / 'list-fails').unlink()
-    assert stub.release().note() == ''
+    assert set(stub.release().released) == {A, C}  # ledger, not listing, owns pool attribution
+
+
+def test_other_and_qa_owners_are_never_released(stub):
+    stub.ledger('rtb-tpool-01-054749', A, owner=LANE + '-other')
+    stub.ledger('rtb-tpool-05-043308', C, owner='qa-runner')
+    result = stub.release()
+    assert A not in result.released and C not in result.released
+    assert f'down {A}' not in stub.calls() and f'down {C}' not in stub.calls()
+    assert not leases.pool_owned(stub.state, 'qa-runner')[0]
+
+
+def test_down_fences_old_generation_and_verified_reset_frees_box(tmp_path):
+    root = Path.home() / '.claude/scripts'
+    source = (root / 'remote-test-box.sh').read_text()
+    functions = source.split('sub="${1:-}"; shift || true')[0].replace('\nmain() {\n', '\n', 1)
+    (tmp_path / 'functions.sh').write_text(functions)
+    fence = tmp_path / 'fence'
+    fence.mkdir()
+    (fence / 'gen').write_text('159')
+    pool = tmp_path / 'pool'
+    pool.mkdir()
+    box = 'rtb-pool-03-115937'
+    (pool / 'members').write_text(box + '\n')
+    (pool / (box + '.gen')).write_text('159')
+    (pool / (box + '.lease')).write_text(json.dumps(dict(box=box, alias=A, owner=LANE, gen=159, state='leased', leased_at=1, last_cmd=1, last_keepalive=int(time.time()), expires_at=1, prio=2)))
+    reset = (root / 'rtb-pool-reset.sh').read_text().split('# ---- 2. fail-closed')[0]
+    reset = reset.replace('R=/var/lib/rtb', 'R=' + str(fence)).replace('^(|[XRF]?[0-9]+|NONE)$', '^([XRF]?[0-9]+|NONE)?$')
+    (tmp_path / 'cas.sh').write_text(reset + '\necho POOL_RESET_OK\n')
+    bindir = tmp_path / 'bin'
+    bindir.mkdir()
+    for name, body in [('flock', 'exit 0'), ('systemd-run', 'touch "$T/acted"')]:
+        p = bindir / name
+        p.write_text('#!/bin/sh\n' + body + '\n')
+        p.chmod(0o755)
+    script = '''source "$T/functions.sh"
+pssh() { cat "$T/fence/gen"; }
+mux_close() { :; }
+rtb_provider_receipt() { :; }
+pool_burst_destroy() { :; }
+pool_reset() {
+  POOL_RESET_OUT=$(bash "$T/cas.sh" "$2" "$3" "$4" "$5") || return $?
+  printf 'F%s' "$4" > "$T/fence/gen"
+}
+cmd_down "$A"
+'''
+    env = dict(os.environ, T=str(tmp_path), A=A, RTB_STATE=str(tmp_path), RTB_POOL_KIND='browser', RTB_LEASE_PY=str(root / 'rtb-pool-lease.py'), PATH=str(bindir) + ':' + os.environ['PATH'])
+    down = subprocess.run(['bash', '-c', script], env=env, capture_output=True, text=True)
+    assert down.returncode == 0, down.stderr
+    assert not (pool / (box + '.lease')).exists()
+    assert (fence / 'gen').read_text() == 'F160'
+    exec_source = source.split('cat > /usr/local/sbin/rtb-exec <<"EOF"\n', 1)[1].split('\nEOF', 1)[0]
+    exec_source = exec_source.replace('/var/lib/rtb', str(fence))
+    exe = tmp_path / 'rtb-exec'
+    exe.write_text(exec_source)
+    result = subprocess.run(['bash', str(exe), '159', 'touch', str(tmp_path / 'acted')], env=env, capture_output=True, text=True)
+    assert result.returncode == 75 and 'RTB_FENCED' in result.stderr
+    assert not (tmp_path / 'acted').exists()
 
 
 # --- the worker's finish(): the note reaches the PROXY_STOP line; every exit releases except unknown custody; the switch keeps them ---
@@ -182,7 +242,7 @@ def make_lane(tmp_path, monkeypatch, stub, **job_env):
 def test_finish_releases_the_lanes_leases_and_reports_them_on_the_stop_line(stub, tmp_path, monkeypatch):
     lane, seen, jobdir = make_lane(tmp_path, monkeypatch, stub)
     assert lane.finish(143) == 143
-    assert seen.read_text() == f'lease_released={MAC},{EPH},{A} lease_left={C}:live'
+    assert set(seen.read_text().removeprefix('lease_released=').split(',')) == {MAC, EPH, A, C}
     assert json.loads((jobdir / 'receipt.json').read_text())['rc'] == 143
 
 

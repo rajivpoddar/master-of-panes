@@ -4,14 +4,13 @@
 On 4 Dec 2026 six of eight cx33 pool boxes were held by dead (wall-capped) lanes while 19 runs queued; the pool's own idle sweep needs
 15 idle minutes plus a reap tick. The worker calls release() after the lane's process groups are gone and before the PROXY_STOP relay,
 so the outcome rides the PROXY_STOP line (via PROXY_AGENT_STOP_WT):
-- remote-test-box.sh list, rows whose OWNER column is exactly this lane (pool rows in state leased, and Mac or ephemeral boxes);
-- pool lease whose ledger shows a keepalive newer than 10 minutes (a foreground remote job was running: tracked_rssh renews every 300 s),
-  or whose ledger cannot be read: LIVE, left alone (the pool's idle sweep and TTL still bound it);
-- otherwise remote-test-box.sh down <lease alias | Mac or ephemeral box>; a non-zero exit (preempted, pending, quarantined, failed) or a
+- exact-owner active pool leases are read under their ledger locks; QA leases are excluded;
+- remote-test-box.sh down <lease alias | Mac or ephemeral box>; a non-zero exit (preempted, pending, quarantined, failed) or a
   call still running after the wait is left as it is and noted. down is never retried and never killed.
 A lane name still held by another live process (same-name relaunch) releases nothing.
 Fails open: no remote-test-box.sh, an unreadable list or any error adds no more than a note.
 """
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -66,6 +65,34 @@ def live(box, alias, state_root, now):
     return 'unverified'
 
 
+def pool_owned(state_root, lane):
+    """Snapshot exact-owner leases under the canonical pool locks; never mutate the ledger."""
+    found, errors = [], []
+    if not lane or lane.startswith('qa-'):
+        return found, errors
+    for pool in ('pool-cx33', 'pool'):
+        directory = Path(state_root) / pool
+        try:
+            with (directory / '.lock').open('r') as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                for path in directory.glob('*.lease'):
+                    try:
+                        record = json.loads(path.read_text())
+                    except (OSError, ValueError):
+                        errors.append((pool, 'unreadable'))
+                        continue
+                    if not isinstance(record, dict):
+                        errors.append((pool, 'unreadable'))
+                        continue
+                    alias = record.get('alias')
+                    if (record.get('owner') == lane and record.get('state') in ('leased', 'running')
+                            and isinstance(alias, str) and ALIAS.fullmatch(alias)):
+                        found.append((alias, pool))
+        except (OSError, BlockingIOError):
+            errors.append((pool, 'unavailable'))
+    return found, errors
+
+
 class Result:
     def __init__(self, released=(), left=()):
         self.released, self.left = list(released), list(left)
@@ -91,20 +118,23 @@ def release(lane, *, rtb=None, env=None, state_root=None, wait_s=150, now=None, 
         return Result(left=[('list', 'unavailable')])
     if listing.returncode:
         return Result(left=[('list', 'unavailable')])
-    held = owned(listing.stdout, lane)
+    if not lane or lane.startswith('qa-'):
+        return Result()
+    pools, left = pool_owned(state_root or env.get('RTB_STATE') or STATE, lane)
+    # Keep the existing Mac/ephemeral behavior; pool ownership comes only from locked ledgers.
+    held = [(target, '') for target, box in owned(listing.stdout, lane) if not box] + pools
     why = lane_live() if held and lane_live else ''
-    if why:  # another process already runs a lane with this name: its leases are not ours to release
-        return Result(left=[(target, why) for target, _ in held])
-    started, left = [], []
-    for target, box in held:
-        why = live(box, target, state_root or env.get('RTB_STATE') or STATE, time.time() if now is None else now) if box else ''
-        if why:
-            left.append((target, why))
-            continue
+    if why:  # another process already runs a lane with this name
+        return Result(left=left + [(target, why) for target, _ in held])
+    started = []
+    for target, pool in held:
         try:
-            # down gets its own session, so the worker's exit neither signals nor waits for a release that is still resetting a box.
+            # Explicit kind avoids a false idempotent success in the wrong ledger.
+            down_env = dict(env)
+            if pool:
+                down_env['RTB_POOL_KIND'] = 'test' if pool == 'pool-cx33' else 'browser'
             started.append((target, subprocess.Popen([str(rtb), 'down', target], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                                      stderr=subprocess.DEVNULL, env=env, start_new_session=True)))
+                                                      stderr=subprocess.DEVNULL, env=down_env, start_new_session=True)))
         except OSError:
             left.append((target, 'down_unavailable'))
     deadline = time.monotonic() + wait_s
