@@ -362,6 +362,7 @@ def main():
     p.add_argument('--predecessor-out', default='')
     p.add_argument('--inherited-head', default='')
     p.add_argument('--escalations', default='')
+    p.add_argument('--pm-session', default='')  # PM session that launched this lane (steering line; kept across resumes)
     a = p.parse_args()
     if a.cmd == 'quota':
         last_event = None
@@ -562,6 +563,7 @@ def main():
         data['predecessor_out'] = a.predecessor_out or previous.get('predecessor_out') or ''
         data['inherited_head'] = a.inherited_head or previous.get('inherited_head') or ''
         data['escalations'] = int_or(a.escalations, int_or(previous.get('escalations'), 0))
+        data['pm_session'] = a.pm_session or previous.get('pm_session') or ''
         data.update(brief_refs(brief_text, a.name))
         data['suppress_until'] = deadline
         # Lane state machine + lease: queued until the child process is confirmed (running); lease renewed only by objective progress.

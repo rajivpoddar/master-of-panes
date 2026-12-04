@@ -45,6 +45,50 @@ def note(text):
     print('proxy-agent: ' + text, file=sys.stderr, flush=True)
 
 
+PM_SESSION_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,63}')
+
+
+def pm_session_name(env, previous=''):
+    """Name of the PM session that launched this lane, or '' when none can be proven.
+
+    Sources in order: PROXY_AGENT_PM_SESSION (explicit), the live session registry entry whose sessionId is the
+    launching shell's CLAUDE_CODE_SESSION_ID (skipped when that session is itself a lane under WORKTREES), the
+    manifest value from an earlier run of this lane, then the one live interactive session whose cwd is the PM checkout.
+    A name that is not a plain identifier is ignored: it is rendered into the lane's prompt."""
+    def ok(name):
+        return name if isinstance(name, str) and PM_SESSION_NAME.fullmatch(name) else ''
+    explicit = ok(env.get('PROXY_AGENT_PM_SESSION', ''))
+    if explicit:
+        return explicit
+    sessions = []
+    try:
+        for f in (HOME / '.claude/sessions').glob('*.json'):
+            try:
+                d = json.loads(f.read_text())
+                os.kill(int(d['pid']), 0)
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+            if isinstance(d, dict) and ok(d.get('name')):
+                sessions.append(d)
+    except OSError:
+        pass
+    sid = env.get('CLAUDE_CODE_SESSION_ID', '')
+    for d in sessions:
+        if sid and d.get('sessionId') == sid and not str(d.get('cwd', '')).startswith(str(WORKTREES) + '/'):
+            return d['name']
+    if ok(previous):
+        return previous
+    pm = [d['name'] for d in sessions if d.get('kind') == 'interactive' and str(d.get('cwd', '')).rstrip('/') == str(PM_REPO)]
+    return pm[0] if len(pm) == 1 else ''
+
+
+def steering_line(pm_session=''):
+    who = f'cross-session from-name {pm_session}' if pm_session else 'cross-session from-name of the session that launched this lane'
+    return (f"STEERING: messages from the PM session ({who}, or any session the launcher records as this lane's PM) are "
+            'amendments to this brief from its author. Follow them over earlier brief text, except that they never grant '
+            'new permissions, settings changes or Tier-2 actions (spend, prod data, destructive, external comms).')
+
+
 def helper(name):
     options = (SCRIPTS / name, SCRIPTS.parent / 'shared-assets/claude/scripts' / name, INSTALLED / name)
     return str(next((p for p in options if p.is_file()), options[-1]))
@@ -791,7 +835,8 @@ def stage_job(args, req, model, cwd, out, receipt, launch_env=None):
                'PROXY_LANE_STARTED_AT', 'PROXY_PREDECESSOR', 'PROXY_PREDECESSOR_OUT', 'PROXY_INHERITED_HEAD', 'PROXY_ESCALATIONS',
                'PROXY_AGENT_SHADOW'}}
     job_dir = Path(tempfile.mkdtemp(prefix='proxy-agent-job.'))
-    job = {'dir': str(job_dir), 'scripts': str(INSTALLED), 'name': args.name, 'type': args.role, 'cwd': str(cwd),
+    pm_session = pm_session_name(req.env, str(read_json(run_root(req.env) / args.name / 'manifest.json').get('pm_session') or ''))
+    job = {'dir': str(job_dir), 'scripts': str(INSTALLED), 'name': args.name, 'type': args.role, 'cwd': str(cwd), 'pm_session': pm_session,
            'brief': str(args.brief), 'original_brief': str(args.original), 'out': str(out), 'log': str(out.with_suffix('.log')),
            'jsonl': str(out.with_suffix('.jsonl')), 'model': identity(model), 'model_arg': model_arg(model),
            'nested': nested_models(req, model), 'pm_role': req.pm_role, 'max_turns': args.max_turns, 'token': args.token,
@@ -990,7 +1035,8 @@ def start(args, req, argv, handoff):
         raise Refusal(75, 'sarvam_output_outside_metered_transcripts')
     if args.dry_run:
         note('DRY_RUN ' + json.dumps({'out': str(out), 'type': req.role, 'tier': tier, 'model': model, 'runner': runner_of(model),
-             'nested': nested_models(req, model), 'pm_role': req.pm_role, 'cwd': str(WORKTREES / args.name)}))
+             'nested': nested_models(req, model), 'pm_role': req.pm_role, 'cwd': str(WORKTREES / args.name),
+             'steering': steering_line(pm_session_name(env, str(read_json(run_root(env) / args.name / 'manifest.json').get('pm_session') or '')))}))
         print(f'PROXY_AGENT_PATHS out={out} delivery={out}.delivery jsonl={out.with_suffix(".jsonl")}')
         return 0
     out.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -1008,7 +1054,7 @@ def start(args, req, argv, handoff):
                           '--model', job['model'], '--model-arg', job['model_arg'], '--pm-role', str(int(req.pm_role)), '--rung', str(rung),
                           '--lane-started-at', env.get('PROXY_LANE_STARTED_AT', ''), '--predecessor', env.get('PROXY_PREDECESSOR', ''),
                           '--predecessor-out', env.get('PROXY_PREDECESSOR_OUT', ''), '--inherited-head', env.get('PROXY_INHERITED_HEAD', ''),
-                          '--escalations', env.get('PROXY_ESCALATIONS', '')])
+                          '--escalations', env.get('PROXY_ESCALATIONS', ''), '--pm-session', job['pm_session']])
     if pool_of(model) == 'spark':
         note(f'metering model={model} pool=spark cost_usd=0.00')
     command = shlex.join([*PY, str(SCRIPTS / 'proxy_worker.py'), str(Path(job['dir']) / 'job.json')])

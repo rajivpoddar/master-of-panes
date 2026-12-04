@@ -19,7 +19,7 @@ import time
 SCRIPTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS))
 from proxy_burn import Burn
-from proxy_launcher import HOME, PM_REPO, PY, atomic, helper, lock, number
+from proxy_launcher import HOME, PM_REPO, PY, atomic, helper, lock, number, steering_line
 from proxy_pools import INK, pool_of, sizing
 from proxy_settings import settings
 import grok_meter
@@ -186,7 +186,7 @@ def make_prompt(job, env, original, log):
     values = {'lane': job['name'], 'type': job['type']}
     contract = CONTRACT.read_text().replace('LANE_AND_TYPE', json.dumps(values)[:-1])
     with prompt.open('w', encoding='utf-8') as p:
-        p.write(Path(job['brief']).read_text() + '\n\n' + contract)
+        p.write(steering_line(job.get('pm_session', '')) + '\n\n' + Path(job['brief']).read_text() + '\n\n' + contract)
         if job['review_receipt']:
             if job['type'] == 'hd-proof-qa':
                 p.write('\nFor a completed QA verdict, post exactly one PR comment starting with hd-proof-qa: <PASS|REVISE|BLOCK|FAIL> at <reviewed SHA>.')
