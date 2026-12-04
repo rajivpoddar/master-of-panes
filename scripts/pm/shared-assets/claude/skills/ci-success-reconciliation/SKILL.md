@@ -5,6 +5,8 @@ description: Reconcile a terminal green HeyDonna CI and E2E event into the typed
 
 Load Skill(pm-proof-release) first (PM rules moved verbatim from buddhi, 4 Dec, Rajiv ts 1796370164.254599).
 
+Load Skill(incident-exceptions) first (PM rules moved verbatim from buddhi, 4 Dec, Rajiv ts 1796367670.192249).
+
 # CI Success Reconciliation
 
 ## Rajiv product/process decision gate

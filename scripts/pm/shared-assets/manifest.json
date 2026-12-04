@@ -24,7 +24,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-review-agents",
-      "sha256": "316dc03f7dcdcfb1dc02b7a10f86abbc9c3adfa7fe13f3a6b2157d7945700401",
+      "sha256": "35e1fc5add62b31fe4d5f17ea3de8c3784a9f2cd7449ef8f480497899f0788c1",
       "source_path": "claude/agents/codex-plan-reviewer.md"
     },
     {
@@ -33,7 +33,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-builder-agents",
-      "sha256": "b8bbe4820ce3e10a333b30db53952bd7841ac00ebeda6ab0b2569613a1cee485",
+      "sha256": "26702cea8dccbabd3ac759d0b396c74a7b603dec9cad8ed10eb6b4950581d320",
       "source_path": "claude/agents/hd-builder.md"
     },
     {
@@ -60,7 +60,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-review-agents",
-      "sha256": "1a2806c1ba76f3ee1d7c4d23173c272f9d7f0f4e214856e907a8adf9a6b99339",
+      "sha256": "e663e9ec5b8c01a8f156d6c37dc0ab9b45a4227667e8af0e37d32d3b7149508a",
       "source_path": "claude/agents/pm-admission-reviewer.md"
     },
     {
@@ -69,7 +69,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-qa-tooling",
-      "sha256": "325a42b04e4ff86dc65b5c653e643adc3de39439b9f818e9b68d5c1ba7c3a425",
+      "sha256": "8b01f50455fd5c787b5e42dd4d6d82a330d1a49a17f0dbc42002d2ca0b29431b",
       "source_path": "claude/agents/remote-qa-runner.md"
     },
     {
@@ -420,7 +420,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-pm-buddhi",
-      "sha256": "818e926bbe4da012193324c3dc4c7acd197d3cedf7adc84d4bdc4fe339610cb9",
+      "sha256": "b1e6c8643ee4024966a3b4722f41492179624d2cca4acc5d1d40941ef687135f",
       "source_path": "claude/rules/20-buddhi-pm.md"
     },
     {
@@ -1685,7 +1685,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-ci-success-reconciliation",
-      "sha256": "5075b8b37b1d79d22ece97ae009a3328d2346edfe871c0072e55be78398044ca",
+      "sha256": "905d92dbdbebe45bc0b2da302fa17c89e0faf0caa4914502ddc08ec0f8082e6d",
       "source_path": "claude/skills/ci-success-reconciliation/SKILL.md"
     },
     {
