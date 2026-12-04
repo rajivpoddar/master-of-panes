@@ -26,7 +26,6 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from types import SimpleNamespace
 
 SCRIPTS = Path(__file__).resolve().parent
 HOME = Path.home()
@@ -129,27 +128,9 @@ def launcher_v2():
     return _MODS['v2']
 
 
-def legacy_launch(argv):
-    """The v1 launcher's positional grammar (`proxy-agent.sh.v1`): `--resume NAME ...` or `<type> <brief> [--resume NAME] ...`. Rejects anything else."""
-    model = model_of(argv) or 'auto'
-    if argv and argv[0] == '--resume':
-        if len(argv) < 2 or argv[1].startswith('--'):
-            raise ValueError('malformed_resume')
-        return SimpleNamespace(role=None, brief=None, resume=argv[1], model=model, rung=1)
-    if len(argv) < 2 or argv[0].startswith('--') or argv[1].startswith('--'):
-        raise ValueError('expected <type> <brief> as the first two words')
-    resume = None
-    if len(argv) > 2 and argv[2] == '--resume':
-        if len(argv) < 4 or argv[3].startswith('--'):
-            raise ValueError('malformed_resume')
-        resume = argv[3]
-    return SimpleNamespace(role=argv[0], brief=Path(argv[1]), resume=resume, model=model, rung=1)
-
-
-def parse_launch(argv, v2=True):
-    """The ONE parse of a queued row's launch argv, used for brief validation, v2_request and resume validation. v2 shares the launcher's own
-    parser (options may lead, trail or sit between role and brief); v1 keeps its positional grammar. Raises ValueError for malformed argv."""
-    return launcher_v2().parse_launch(argv) if v2 else legacy_launch(argv)
+def parse_launch(argv):
+    """Parse queued argv with the same grammar as the launcher."""
+    return launcher_v2().parse_launch(argv)
 
 
 def launch_of(entry, env=None):
@@ -160,13 +141,13 @@ def launch_of(entry, env=None):
     try:
         routed, argv = v2_argv(entry, os.environ if env is None else env)
         owner = 'v2' if routed['PROXY_LAUNCHER_V2'] == '1' else 'v1'
-    except (OSError, ValueError):
-        pass
-    ns = parse_launch(argv, owner == 'v2')
-    if owner == 'v2':
-        why = launcher_v2().shape_error(ns)
-        if why:
-            raise ValueError(why)
+    except (OSError, ValueError) as exc:
+        if str(exc) == 'V1 retired; relaunch fresh':
+            raise
+    ns = parse_launch(argv)
+    why = launcher_v2().shape_error(ns)
+    if why:
+        raise ValueError(why)
     return owner, ns
 
 
@@ -527,33 +508,7 @@ class Capacity:
             if decision.preempt:
                 return True, 'v2_launcher_preemption:' + decision.preempt[1]
             return False, 'v2_hold:' + ','.join(f'{model}:{reason}' for model, reason in decision.reasons)
-        # Legacy resumes normally carry an exact pin; fall back to their manifest when omitted.
-        pin = dispatch().option(argv, '--model') or entry['model']
-        if not pin or pin == 'auto':
-            resume = dispatch().option(argv, '--resume')
-            if resume:
-                pin = (pre().manifest_of(resume) or {}).get('model', '')
-        pool = pre().pool_of(pin) if pin else ''
-        if pool == 'grok':
-            v2 = launcher_v2()
-            pending, live_names = [], set()
-            try:
-                live = v2.live_pools(env, exclude=self.exclude, ps_text=self.ps_text,
-                                     grok_pending=pending, grok_names=live_names).get('grok', 0)
-            except (OSError, ValueError, subprocess.SubprocessError):
-                return False, 'grok_live_unavailable'
-            if live < 0:
-                return False, 'grok_live_unavailable'
-            issue = str(entry.get('issue') or '')
-            reason = v2.grok_meter.refusal(env, entry['name'], issue, p0=entry.get('priority') == 'P0',
-                                           pending=pending, live=live, live_names=live_names)
-            if reason:
-                return False, reason
-        elif pool == 'spark':
-            cap = launcher_v2().spark_limit(env)
-            if self.pool_live.get(pool, 0) >= cap:
-                return False, f"pool_full:{pool}:{self.pool_live.get(pool, 0)}/{cap}"
-        return True, ('pool:' + pool) if pool else 'unknown_pool'
+        return False, 'launcher_route_refused:V1 retired; relaunch fresh'
 
     def took(self, entry):
         pool = pre().pool_of(entry['model']) if entry['model'] else ''

@@ -35,13 +35,6 @@ def test_default_shim_resume_ownership_and_queue_parity(tmp_path, monkeypatch):
     for name in ('proxy-agent-v2.sh', 'proxy_dispatch.py'):
         shutil.copy2(SCRIPT_DIR / name, scripts / name)
     shim = scripts / 'proxy-agent-v2.sh'
-    legacy = installed / 'proxy-agent.sh.v1'
-    legacy.write_text('#!/bin/sh\nprintf "v1:%s\\n" "$*"\n')
-    legacy.chmod(0o700)
-    release_legacy = scripts.parent / 'shared-assets/claude/scripts/proxy-agent.sh'
-    release_legacy.parent.mkdir(parents=True)
-    release_legacy.write_text('#!/bin/sh\nprintf "v1-current:%s\\n" "$*"\n')
-    release_legacy.chmod(0o700)
     (scripts / 'proxy_launcher.py').write_text('import sys\nprint("v2:" + " ".join(sys.argv[1:]))\n')
     runs = tmp_path / 'runs'
     env = {**os.environ, 'HOME': str(tmp_path), 'PROXY_AGENT_RUN_STATE_DIR': str(runs)}
@@ -55,9 +48,9 @@ def test_default_shim_resume_ownership_and_queue_parity(tmp_path, monkeypatch):
     assert invoke('builder', 'brief').stdout.strip() == 'v2:builder brief'
     manifest('legacy-auto', model='auto')
     manifest('legacy-worktree', cwd='/tmp/legacy-worktree', model='old-model')
-    assert invoke('--resume', 'legacy-auto').stdout.strip() == 'v1-current:--resume legacy-auto'
-    assert invoke('builder', 'brief', '--resume', 'legacy-worktree', '--model', 'old-model').stdout.strip() == (
-        'v1-current:builder brief --resume legacy-worktree --model old-model')
+    for args in (('--resume', 'legacy-auto'), ('builder', 'brief', '--resume', 'legacy-worktree', '--model', 'old-model')):
+        result = invoke(*args)
+        assert result.returncode == 2 and 'V1 retired; relaunch fresh' in result.stderr
     manifest('modern', launcher_v2='/tmp/proxy-agent-v2.sh', model_arg='exact-model')
     assert invoke('--resume', 'modern').stdout.strip() == 'v2:--resume modern --model exact-model'
     result = invoke('--resume', 'missing')
@@ -90,15 +83,9 @@ def test_default_shim_resume_ownership_and_queue_parity(tmp_path, monkeypatch):
     drain_entry = installed / 'proxy-queue-drain.py'
     shutil.copy2(LEGACY / 'phase-d/drain/proxy-queue-drain.py', drain_entry)
     (scripts / 'proxy-queue-drain.py').write_text('print("v2 drain")\n')
-    (installed / 'proxy-queue-drain.py.v1').write_text('print("v1 drain")\n')
     def drain_version():
         return subprocess.check_output([sys.executable, '-I', str(drain_entry)], env=env, text=True, timeout=5).strip()
     assert drain_version() == 'v2 drain'
-    replacement = default.with_suffix('.next')
-    shutil.copy2(legacy, replacement)
-    replacement.replace(default)
-    assert invoke('builder', 'brief').stdout.strip() == 'v1:builder brief'
-    assert drain_version() == 'v1 drain'
 
 
 def fast_spark(_live):

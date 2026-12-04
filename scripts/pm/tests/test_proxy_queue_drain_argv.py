@@ -100,16 +100,14 @@ def test_malformed_argv_is_rejected(tmp_path, brief, words):
     assert drain.brief_path(row(tmp_path, words)) == ''
 
 
-def test_v1_keeps_its_positional_grammar(tmp_path, brief):
+def test_v1_resume_fails_closed(tmp_path, brief):
     runs = tmp_path / 'runs'
-    manifest(runs, 'lane-a')  # no launcher_v2: the legacy launcher owns this lane
-    ok = resume_row(tmp_path, runs, ['hd-builder', 'brief.md', '--resume', 'lane-a', '--model', MODEL])
-    assert drain.launch_of(ok)[0] == 'v1'
-    assert drain.brief_problem(ok) is None
-    lead = resume_row(tmp_path, runs, ['--model', MODEL, '--resume', 'lane-a'])
-    assert drain.brief_problem(lead).startswith('argv_malformed:')
-    bare = resume_row(tmp_path, runs, ['--resume', 'lane-a', '--model', MODEL], brief=str(brief))
-    assert drain.brief_problem(bare) is None
+    manifest(runs, 'lane-a')
+    for words in (['hd-builder', 'brief.md', '--resume', 'lane-a', '--model', MODEL],
+                  ['--model', MODEL, '--resume', 'lane-a'], ['--resume', 'lane-a']):
+        entry = resume_row(tmp_path, runs, words, brief=str(brief))
+        assert 'V1 retired; relaunch fresh' in drain.brief_problem(entry)
+        assert 'V1 retired; relaunch fresh' in drain.launch(entry, {})[1]
 
 
 def test_launcher_and_queue_share_one_grammar(tmp_path, brief):

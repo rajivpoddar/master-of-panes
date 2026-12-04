@@ -35,15 +35,15 @@ def route(argv, env):
         if not isinstance(data, dict) or data.get('name') != resume:
             raise ValueError('invalid_manifest')
         owner = data.get('launcher_v2')
-        if owner is None:
-            return 'v1', list(argv)
-        if not isinstance(owner, str) or not owner:
+        if owner is not None and (not isinstance(owner, str) or not owner):
             raise ValueError('invalid_manifest_owner')
         pin = data.get('model_arg')
-        if not isinstance(pin, str) or not pin or pin == 'auto':
+        if owner is not None and (not isinstance(pin, str) or not pin or pin == 'auto'):
             raise ValueError('invalid_manifest_model')
     except (OSError, UnicodeError, ValueError, TypeError) as exc:
         raise ValueError('unreadable_or_invalid_resume_manifest') from exc
+    if owner is None:
+        raise ValueError('V1 retired; relaunch fresh')
     model = option(argv, '--model')
     if model is not None and model != pin:
         raise ValueError('resume_model_mismatch')
@@ -57,10 +57,6 @@ def main():
         print('proxy-agent: ' + str(exc), file=sys.stderr)
         return 2
     scripts = Path(__file__).resolve().parent
-    if owner == 'v1':
-        # Run the release-owned V1 implementation for legacy resumes. Leave the byte-exact .v1 rollback backup alone.
-        legacy = scripts.parent / 'shared-assets/claude/scripts/proxy-agent.sh'
-        os.execv(str(legacy), [str(legacy), *argv])
     os.execv(sys.executable, [sys.executable, '-IB', str(scripts / 'proxy_launcher.py'), *argv])
 
 

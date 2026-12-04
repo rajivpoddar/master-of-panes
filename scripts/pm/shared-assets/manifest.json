@@ -882,7 +882,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-proxy-launcher",
-      "sha256": "9c7d74154da36a23c60bd2d438c5c310955eca076809f2d875ef5ca11220e1c4",
+      "sha256": "a5e5e98bb50697a5e8bbaca43a172095121acb6e2143caf727e9207a26e2a20b",
       "source_path": "claude/scripts/phase-d/drain/proxy-queue-drain.py"
     },
     {
