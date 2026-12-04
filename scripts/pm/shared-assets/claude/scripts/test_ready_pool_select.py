@@ -11,7 +11,31 @@ import pathlib
 import unittest
 import json
 import subprocess
+import sys
+import tempfile
 from unittest.mock import patch
+
+# The live selector reads ~/.claude/state/gh-graphql-cache. main() stores whatever issues it
+# ranked there, fixtures included (issue 21: t100..t104 poisoned the live cache on 4 Dec).
+# Resolve the real dir BEFORE isolation so a test can prove it stayed untouched.
+REAL_CACHE_DIR = pathlib.Path.home() / ".claude" / "state" / "gh-graphql-cache"
+_ISOLATION = {}
+
+
+def setUpModule():
+    # Every test in this module runs against a per-run cache dir. The pytest conftest
+    # (scripts/pm/tests) does not cover this unittest module, so isolate here.
+    tmp = tempfile.TemporaryDirectory(prefix="rps-test-cache-")
+    patcher = patch.dict(os.environ, {"GH_BUDGET_CACHE": tmp.name})
+    patcher.start()
+    _ISOLATION.update(tmp=tmp, patcher=patcher)
+
+
+def tearDownModule():
+    _ISOLATION["patcher"].stop()
+    _ISOLATION["tmp"].cleanup()
+    _ISOLATION.clear()
+
 
 _spec = importlib.util.spec_from_file_location(
     "ready_pool_select", pathlib.Path(__file__).with_name("ready_pool_select.py"))
@@ -484,7 +508,9 @@ class GraphQLTransportRetryTests(unittest.TestCase):
     def setUp(self):
         # These tests stub the transport; never let them write fixture issues into the
         # shared GitHub cache that live selection reads.
-        os.environ["GH_BUDGET_DISABLE"] = "1"
+        patcher = patch.dict(os.environ, {"GH_BUDGET_DISABLE": "1"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def _query(self, page_size=100):
         return ("query($cursor:String){repository(owner:\"Scribie\",name:\"heydonna-app\"){"
@@ -609,6 +635,102 @@ class GraphQLTransportRetryTests(unittest.TestCase):
              patch.object(rps, "run_lookup", side_effect=OSError("gh unavailable")):
             with self.assertRaises(TimeoutError):
                 rps.graphql_http(self._query(), timeout=5, deadline=rps.monotonic() - 1)
+
+def _listing(directory):
+    """Names + mtime_ns of every entry under directory ({} when it does not exist)."""
+    d = pathlib.Path(directory)
+    if not d.is_dir():
+        return {}
+    return {e.name: e.stat().st_mtime_ns for e in d.iterdir()}
+
+
+_WRITER_CHILD = (
+    "import contextlib, importlib.util, io, pathlib, sys\n"
+    "scripts = pathlib.Path(sys.argv[1])\n"
+    "sys.path.insert(0, str(scripts))\n"
+    "spec = importlib.util.spec_from_file_location('rps_child', scripts / 'ready_pool_select.py')\n"
+    "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)\n"
+    "with contextlib.redirect_stdout(io.StringIO()):\n"
+    "    m.load_open_prs = lambda *a, **k: []  # no live gh call; the store still runs\n"
+    "    m.main(['--issues-json', sys.argv[2], '--no-dependency-check'])\n"
+)
+
+
+def cache_isolation_violations(run_writer, isolated_dir, real_dir):
+    """Run the selector's writer path and return every way the cache isolation failed.
+
+    Structural over directories (no list of tests or call sites): the snapshot main() stores
+    must land under isolated_dir, and real_dir (names + mtime_ns) must be unchanged.
+    """
+    before = _listing(real_dir)
+    run_writer()
+    problems = []
+    if not any(n.startswith("ready-pool-open-issues") for n in _listing(isolated_dir)):
+        problems.append(f"snapshot did not land under {isolated_dir}")
+    if _listing(real_dir) != before:
+        problems.append(f"{real_dir} changed")
+    return problems
+
+
+class CacheIsolationTests(unittest.TestCase):
+    """Issue 21: the writer path (main with --issues-json) must never reach the live cache."""
+
+    def setUp(self):
+        f = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
+        with f:
+            json.dump([issue(7001, ["P1", "status:todo"])], f)
+        self.fixture = f.name
+        self.addCleanup(os.unlink, f.name)
+        # A stray GH_BUDGET_DISABLE=1 would skip the store and hide the very write we test.
+        env = patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("GH_BUDGET_DISABLE", None)
+
+    def test_writer_path_lands_in_isolated_dir_and_leaves_real_cache_untouched(self):
+        import io, contextlib
+        isolated = os.environ.get("GH_BUDGET_CACHE")
+        self.assertTrue(isolated, "GH_BUDGET_CACHE unset: module cache isolation is off")
+        self.assertNotEqual(pathlib.Path(isolated).resolve(), REAL_CACHE_DIR.resolve())
+
+        def run():
+            # Stub only the live `gh pr list`; the issues snapshot store is the code under test.
+            with contextlib.redirect_stdout(io.StringIO()), \
+                    patch.object(rps, "load_open_prs", return_value=[]):
+                rps.main(["--issues-json", self.fixture, "--no-dependency-check"])
+
+        self.assertEqual(cache_isolation_violations(run, isolated, REAL_CACHE_DIR), [])
+
+    def test_check_fails_when_isolation_is_off(self):
+        # Negative fixture, run in a subprocess whose HOME and cache are sentinel temp dirs,
+        # so the real cache is never touched. Without GH_BUDGET_CACHE the selector writes
+        # under HOME, which is exactly the poisoning path the check must catch.
+        with tempfile.TemporaryDirectory(prefix="rps-sentinel-") as home, \
+                tempfile.TemporaryDirectory(prefix="rps-unused-isolated-") as isolated:
+            sentinel_real = pathlib.Path(home) / ".claude" / "state" / "gh-graphql-cache"
+            env = {k: v for k, v in os.environ.items()
+                   if k not in ("GH_BUDGET_CACHE", "GH_BUDGET_DISABLE")}
+            env["HOME"] = home
+            # main() fails closed without a readable park ledger, so give the sentinel HOME an
+            # empty one at the path the selector reads (Path.home() / PM_OPS_DB).
+            ledger = pathlib.Path(home) / pathlib.Path(rps.PM_OPS_DB).relative_to(pathlib.Path.home())
+            ledger.parent.mkdir(parents=True)
+            import contextlib, sqlite3
+            with contextlib.closing(sqlite3.connect(ledger)) as conn:
+                conn.execute("CREATE TABLE obligations (id INTEGER, kind TEXT, target_type TEXT, "
+                             "target_id TEXT, pr INTEGER, issue INTEGER, title TEXT, status TEXT)")
+
+            def run():
+                subprocess.run(
+                    [sys.executable, "-c", _WRITER_CHILD,
+                     str(pathlib.Path(__file__).resolve().parent), self.fixture],
+                    env=env, check=True, capture_output=True, timeout=120)
+
+            problems = cache_isolation_violations(run, isolated, sentinel_real)
+            self.assertEqual(len(problems), 2, problems)
+            self.assertTrue(any(n.startswith("ready-pool-open-issues")
+                                for n in _listing(sentinel_real)))
+
 
 class LiveProxyBriefCustodyTests(unittest.TestCase):
     """_live_proxy_briefs custody for V2 (`proxy-*`, proxy_worker.py job dir) and legacy (`px-*`, run.sh) lanes.
