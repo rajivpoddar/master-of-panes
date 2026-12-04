@@ -104,6 +104,11 @@ def _live(lane, ps_text, panes_text, own_pane):
     return ''
 
 
+def lane_live(lane, own_pane=None):
+    """'' when no other lane owns this name, else why (the shared rule for worktree and lease release)."""
+    return _live(lane, None, None, os.environ.get('TMUX_PANE', '') if own_pane is None else own_pane)
+
+
 def _stream(repo, argv, dest, env=None):
     """Write a git command's stdout to dest, bounded. False (and no file) on failure, empty output or over the bound."""
     fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)

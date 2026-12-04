@@ -215,7 +215,7 @@ def make_lane(repo, tmp_path, monkeypatch, stop_exit=0):
     monkeypatch.setattr(wtr.Path, 'home', classmethod(lambda cls: repo.base))
     job = {'name': name, 'type': 'claude', 'model': 'm', 'token': 't', 'dir': str(jobdir), 'cwd': str(path),
            'out': str(jobdir / 'out.md'), 'jsonl': str(jobdir / 'e.jsonl'), 'log': str(jobdir / 'log'), 'original_brief': str(jobdir / 'b'),
-           'env': {'PROXY_QUEUE_DRAIN': '0'}}
+           'env': {'PROXY_QUEUE_DRAIN': '0', 'PROXY_AGENT_RTB': '/nonexistent/remote-test-box.sh'}}
     lane = worker.Lane(job, jobdir / 'job.json')
     lane.log.write_text('')
     return lane, path, seen, jobdir

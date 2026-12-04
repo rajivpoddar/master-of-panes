@@ -1,0 +1,119 @@
+#!/usr/bin/env python3
+"""Release a lane's remote test-box leases when the lane exits (PM follow-up to Rajiv D0AMF0XE6TS thread 1796385656.188549).
+
+On 4 Dec 2026 six of eight cx33 pool boxes were held by dead (wall-capped) lanes while 19 runs queued; the pool's own idle sweep needs
+15 idle minutes plus a reap tick. The worker calls release() after the lane's process groups are gone and before the PROXY_STOP relay,
+so the outcome rides the PROXY_STOP line (via PROXY_AGENT_STOP_WT):
+- remote-test-box.sh list, rows whose OWNER column is exactly this lane (pool rows in state leased, and Mac or ephemeral boxes);
+- pool lease whose ledger shows a keepalive newer than 10 minutes (a foreground remote job was running: tracked_rssh renews every 300 s),
+  or whose ledger cannot be read: LIVE, left alone (the pool's idle sweep and TTL still bound it);
+- otherwise remote-test-box.sh down <lease alias | Mac or ephemeral box>; a non-zero exit (preempted, pending, quarantined, failed) or a
+  call still running after the wait is left as it is and noted. down is never retried and never killed.
+A lane name still held by another live process (same-name relaunch) releases nothing.
+Fails open: no remote-test-box.sh, an unreadable list or any error adds no more than a note.
+"""
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import time
+
+RTB = Path.home() / '.claude/scripts/remote-test-box.sh'
+STATE = Path.home() / '.cache/rtb-state'
+ALIAS = re.compile(r'rtbl-[0-9a-f]{16}-[0-9]{6}')
+BOX = re.compile(r'rtb-(?!t?pool-)[A-Za-z0-9][A-Za-z0-9._-]{0,80}')  # Mac / ephemeral name; a bare pool server is never a down target
+POOL = re.compile(r'rtb-t?pool-[0-9]{2}-[0-9]{6}')
+FRESH_KEEPALIVE_S = 600
+
+
+def owned(list_text, lane):
+    """[(target, pool_box)] for every held box whose OWNER column is exactly lane; pool_box is '' for a Mac or ephemeral box."""
+    found = []
+    for row in list_text.splitlines():
+        cols = row.split()
+        if len(cols) < 3 or cols[0] in ('BOX', 'POOL_BOX'):
+            continue
+        if POOL.fullmatch(cols[0]):
+            # POOL_BOX STATE OWNER TTL ALIAS PRIO; a borrowed lease reads "borrowed (test)"
+            state, rest = ('leased', cols[2:]) if cols[1] == 'leased' else ('borrowed', cols[3:]) if cols[1:3] == ['borrowed', '(test)'] else ('', [])
+            alias = next((c for c in rest if ALIAS.fullmatch(c)), '')
+            if state and rest and rest[0] == lane and alias:
+                found.append((alias, cols[0]))
+        elif BOX.fullmatch(cols[0]) and cols[2] == lane:
+            found.append((cols[0], ''))
+    return found
+
+
+def live(box, alias, state_root, now):
+    """'' when the pool lease can be released, else why it is left."""
+    for pool in ('pool-cx33', 'pool'):
+        path = Path(state_root) / pool / (box + '.lease')
+        try:
+            record = json.loads(path.read_text())
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError):
+            return 'unverified'
+        if not isinstance(record, dict) or record.get('alias') != alias:
+            continue
+        if record.get('state') != 'leased':
+            return 'state_' + re.sub(r'[^a-z_]', '', str(record.get('state')))[:20]
+        kept = record.get('last_keepalive')
+        if type(kept) not in (int, float) and kept is not None:
+            return 'unverified'
+        return 'live' if kept and now - kept < FRESH_KEEPALIVE_S else ''
+    return 'unverified'
+
+
+class Result:
+    def __init__(self, released=(), left=()):
+        self.released, self.left = list(released), list(left)
+
+    def note(self):
+        parts = []
+        if self.released:
+            parts.append('lease_released=' + ','.join(self.released))
+        if self.left:
+            parts.append('lease_left=' + ','.join(f'{target}:{why}' for target, why in self.left))
+        return ' '.join(parts)
+
+
+def release(lane, *, rtb=None, env=None, state_root=None, wait_s=150, now=None, lane_live=None):
+    rtb = Path(rtb) if rtb else RTB
+    if not os.access(rtb, os.X_OK):
+        return Result()  # no test-box tooling on this host
+    env = dict(os.environ if env is None else env)
+    try:
+        listing = subprocess.run([str(rtb), 'list'], capture_output=True, text=True, errors='replace', timeout=90, env=env,
+                                 stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return Result(left=[('list', 'unavailable')])
+    if listing.returncode:
+        return Result(left=[('list', 'unavailable')])
+    held = owned(listing.stdout, lane)
+    why = lane_live() if held and lane_live else ''
+    if why:  # another process already runs a lane with this name: its leases are not ours to release
+        return Result(left=[(target, why) for target, _ in held])
+    started, left = [], []
+    for target, box in held:
+        why = live(box, target, state_root or env.get('RTB_STATE') or STATE, time.time() if now is None else now) if box else ''
+        if why:
+            left.append((target, why))
+            continue
+        try:
+            # down gets its own session, so the worker's exit neither signals nor waits for a release that is still resetting a box.
+            started.append((target, subprocess.Popen([str(rtb), 'down', target], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                                      stderr=subprocess.DEVNULL, env=env, start_new_session=True)))
+        except OSError:
+            left.append((target, 'down_unavailable'))
+    deadline = time.monotonic() + wait_s
+    released = []
+    for target, proc in started:
+        try:
+            code = proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            left.append((target, 'down_pending'))
+            continue
+        (released.append(target) if code == 0 else left.append((target, f'down_rc_{code}')))
+    return Result(released, left)

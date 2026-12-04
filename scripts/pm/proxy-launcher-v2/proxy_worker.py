@@ -24,6 +24,7 @@ from proxy_pools import INK, pool_of, sizing
 from proxy_settings import settings
 import grok_meter
 import harness_guard
+import proxy_lane_leases
 import proxy_wt_reclaim
 
 NO_CONTINUE = ('pm-lock-release', 'prod-', 'manual-lease-release', 'customer-artifact-investigator',
@@ -615,6 +616,18 @@ class Lane:
             with self.log.open('a', encoding='utf-8') as log:
                 self.log_line(log, line)
 
+    def release_leases(self):
+        """Remote test-box leases this lane still owns, released before the stop relay; returns the PROXY_STOP note text."""
+        if self.env.get('PROXY_AGENT_KEEP_LEASES') == '1':
+            return ''
+        try:
+            return proxy_lane_leases.release(self.job['name'], rtb=self.env.get('PROXY_AGENT_RTB'), env=self.env,
+                                             wait_s=number(self.env, 'PROXY_AGENT_LEASE_DOWN_WAIT_S', 150, lo=1),
+                                             lane_live=lambda: proxy_wt_reclaim.lane_live(self.job['name'])).note()
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            print('PROXY_AGENT_WARN reason=lease_release_' + type(exc).__name__, file=sys.stderr)
+            return ''
+
     def finish(self, rc):
         j = self.job
         env = {**self.env, 'PROXY_AGENT_RUN_TOKEN': j['token'], 'PROXY_AGENT_RUN_NAME': j['name'],
@@ -634,8 +647,9 @@ class Lane:
                 self.log_line(log, 'PROXY_AGENT_UNKNOWN_CUSTODY survivors=' + text)
             return 2
         plan = self.reclaim_plan()
-        if plan is not None and plan.note():
-            env['PROXY_AGENT_STOP_WT'] = plan.note()  # proxy-agent-stop.sh appends it to the PROXY_STOP line
+        note = ' '.join(n for n in (plan.note() if plan is not None else '', self.release_leases()) if n)
+        if note:
+            env['PROXY_AGENT_STOP_WT'] = note  # proxy-agent-stop.sh appends it to the PROXY_STOP line: worktree=..., lease_released=..., lease_left=...
         cmd = ['/bin/bash', helper('proxy-agent-stop.sh'), j['name'], str(rc), str(self.out), str(self.out) + '.delivery',
                helper('proxy-run-state.py')]
         try:
