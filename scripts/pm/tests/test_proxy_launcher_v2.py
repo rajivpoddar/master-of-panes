@@ -859,6 +859,30 @@ def test_start_refuses_to_run_a_lane_in_the_pm_checkout(tmp_path, monkeypatch, c
     assert exc.value.rc == 2 and 'reserve' not in reserved  # nothing was reserved or staged for it
 
 
+def test_start_logs_why_earlier_candidates_were_skipped_when_a_later_model_is_chosen(tmp_path, monkeypatch, capsys):
+    repo, root, _git = lane_fixture(tmp_path, monkeypatch)
+    brief = tmp_path / 'brief.md'
+    brief.write_text('ISSUE: none\n')
+    args = parse(['customer-artifact-investigator', str(brief), '--out', str(tmp_path / 'result.md'), '--dry-run'],
+                 {'PROXY_AGENT_NAME': 'proxy-lane-a'})
+    req = Request('customer-artifact-investigator', 'auto', 1, brief.read_text(), {'PROXY_AGENT_RUN_STATE_DIR': str(tmp_path / 'runs')})
+    skipped = []
+    for name, value in {'host_gate': lambda _e: None, 'state': lambda *_a, **_k: SimpleNamespace(returncode=0),
+                        'choose': lambda *_a, **_k: SimpleNamespace(refused=False, offer='', model=TERRA, preempt=None, reasons=tuple(skipped)),
+                        'cwd_for': lambda *_a: root / args.name, 'agent_doc': lambda *_a: brief,
+                        'review': lambda _a, action: ''}.items():
+        monkeypatch.setattr(launcher, name, value)
+    assert launcher.start(args, req, [], []) == 0
+    assert 'REJECTED_CANDIDATES' not in capsys.readouterr().err  # nothing was skipped: no extra line
+    skipped += [('claude-sonnet-5-5', 'over_weekly_pace weekly_burn=2.9300 weekly_ceiling=0.4200 rotation=no_team_account_with_measured_headroom'),
+                ('ultra/claude-sonnet-5-5', 'cooldown_until=1800000000')]
+    assert launcher.start(args, req, [], []) == 0
+    err = capsys.readouterr().err
+    assert ('proxy-agent: REJECTED_CANDIDATES claude-sonnet-5-5:over_weekly_pace weekly_burn=2.9300 weekly_ceiling=0.4200 '
+            'rotation=no_team_account_with_measured_headroom | ultra/claude-sonnet-5-5:cooldown_until=1800000000') in err
+    assert f'model={TERRA} ' in err  # the selection line is unchanged
+
+
 def test_resuming_a_lane_whose_stored_cwd_is_the_pm_checkout_is_refused(tmp_path, monkeypatch):
     import proxy_dispatch
     repo, root, _git = lane_fixture(tmp_path, monkeypatch)

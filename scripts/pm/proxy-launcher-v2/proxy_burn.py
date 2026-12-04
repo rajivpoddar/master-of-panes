@@ -28,6 +28,11 @@ cooldowns; it does not use the retired TUI or a static concurrency ceiling.
 Ultra and PM session meters treat a missing 5h row as an idle window when the weekly row is fresh, because
 the usage endpoint omits windows that are not open.
 
+A Claude team account must pass BOTH its 5h pace and the burn dial's own weekly/horizon pace (per-account
+proxy-burn-shadow pool_status: weekly burn vs (100 - weekly used%) / hours to the horizon). The 5h window alone
+admitted accounts far over their weekly budget (Rajiv DM D0AMF0XE6TS ts 1796389113.220999). Both gates run at
+launch admission and at every segment-boundary recheck; rotation only picks an account that passes both.
+
 Damping projects measured burn + (live + 1) * per_lane_rate. It does not
 reserve concurrent admissions: the caller must serialize count/check/admit.
 The optional max_age_seconds is bounded to 600 seconds (default 600).
@@ -211,6 +216,21 @@ def _switcher(env):
     return helper
 
 
+def _team_weekly(mod, email, rows, now):
+    """(burn, budget) in %/h of one team account's weekly window paced to its horizon.
+
+    Same per-account numbers the burn dial and the hourly table use (pool_status), so admission refuses an
+    account the dial already calls over pace. A window with nothing used is a known zero burn: the one-hour
+    anchor has no same-window history right after a reset, and an unknown there must not stop live lanes."""
+    horizons = mod.load_horizons()
+    d = mod.pool_status('claude', [email], rows, now, horizons)['accounts'][0][1]
+    if d.get('decision') == 'unknown' and d.get('pct') == 0 and _number(d.get('reset')):
+        return 0.0, mod.pace_budget(0, d['reset'], now, mod.active_horizon('claude', horizons, now))[0]
+    if d.get('decision') not in ('allow', 'over_budget') or not all(_number(d.get(k)) for k in ('burn', 'budget')):
+        raise MeterUnavailable('team_weekly_pace_unknown')
+    return d['burn'], d['budget']
+
+
 def _team(config, mod, dial, rows, now, age, refreshed, env):
     model = config.get('model')
     if not isinstance(model, str) or mod.model_pool(model) != 'claude':
@@ -262,7 +282,9 @@ def _team(config, mod, dial, rows, now, age, refreshed, env):
                 if 0 <= elapsed <= 5 * 3600:
                     burn = pct * 3600 / max(elapsed, 900)
             pace = _pace(ts, pct, reset, burn, now, age)
-            pace.update(observed_at=min(ts, weekly['ts']), valid_until=min(reset, weekly['reset']))
+            weekly_burn, weekly_budget = _team_weekly(mod, email, rows, now)
+            pace.update(observed_at=min(ts, weekly['ts']), valid_until=min(reset, weekly['reset']),
+                        weekly_burn=weekly_burn, weekly_budget=weekly_budget)
             meters[_team_key(email)] = pace
         except MeterUnavailable as exc:
             meters[_team_key(email)] = {'error': str(exc)}
@@ -496,7 +518,17 @@ class Burn:
         key = _team_key(pin)
         if pin in exhausted or self._marks('claude').get(key, 0) > now:
             raise MeterUnavailable('team_account_exhausted')
-        return self._pressure(d.get('team_accounts', {}).get(key, {}), d.get('per_lane_rate'), live, now, age)
+        pace = d.get('team_accounts', {}).get(key, {})
+        effective, budget = self._pressure(pace, d.get('per_lane_rate'), live, now, age)
+        # The 5h pressure above is not enough: an account can be far under its 5h pace and far over its weekly/horizon
+        # pace. A cache entry without the weekly numbers predates this gate and fails closed until the next refresh.
+        weekly_burn, weekly_ceiling = pace.get('weekly_burn'), pace.get('weekly_budget')
+        if not _number(weekly_burn) or not _number(weekly_ceiling) or weekly_burn < 0 or weekly_ceiling < 0:
+            raise MeterUnavailable('team_weekly_pace_missing')
+        if weekly_burn > weekly_ceiling:
+            # Not 'over_budget': decide() would treat that as a full pool worth preempting a lower lane for.
+            raise MeterUnavailable(f'over_weekly_pace weekly_burn={weekly_burn:.4f} weekly_ceiling={weekly_ceiling:.4f}')
+        return effective, budget
 
     def _team_exhausted(self, now):
         path = Path.home() / '.claude/state/proxy-claude-exhausted.json'

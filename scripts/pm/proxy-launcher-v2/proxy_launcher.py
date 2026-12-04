@@ -1119,6 +1119,8 @@ def start(args, req, argv, handoff):
     out = output_path(args, env)
     tier = ('LOW', 'MID', 'TOP')[req.tier] if req.model == 'auto' else 'RAW'
     note(f'tier={tier} model={model} runner={runner_of(model)} reason=first_usable launch_model={model_arg(model)}')
+    if d.reasons:  # why each earlier candidate was skipped, so "why this model" has evidence after a successful pick
+        note('REJECTED_CANDIDATES ' + ' | '.join(f'{m}:{r}' for m, r in d.reasons))
     if pool_of(model) == 'sarvam' and out.resolve().parent != sarvam_transcripts(env):
         raise Refusal(75, 'sarvam_output_outside_metered_transcripts')
     if args.dry_run:

@@ -23,6 +23,14 @@ def fixture_burn(tmp_path, **pools):
     return meter.Burn({'PROXY_BURN_V2_CACHE': str(cache), 'PROXY_AGENT_STATE_DIR': str(tmp_path)}, now=NOW)
 
 
+def weekly_pace(decision='allow', burn=.1, budget=1.0, pct=50):
+    """pool_status stand-in for the dial's per-account weekly/horizon pace; the real one is exercised in
+    test_proxy_burn_team_weekly.py. Here the weekly pace is within budget, so these cases still test the 5h meter."""
+    return dict(load_horizons=lambda: {}, pool_status=lambda pool, accounts, rows, now, horizons=None: {
+        'accounts': [(accounts[0], {'decision': decision, 'burn': burn, 'budget': budget, 'pct': pct,
+                                    'reset': NOW + 3600})]})
+
+
 def route(burn, pin):
     return decide(Request('claude', pin, 1, '', {}), burn, {}, lambda _: False, 0,
                   spark_throughput=lambda _: (False, 'disabled'))
@@ -72,7 +80,7 @@ def test_zero_cloud_caps_do_not_gate_any_v2_pool_but_cooldowns_and_spark_do(tmp_
     sample = {'observed_at': NOW, 'valid_until': NOW + 600, 'budget': 10, 'burn': .1}
     simple = {**sample, 'per_lane_rate': .1}
     windows = {key: sample for key in meter.OC_WINDOWS}
-    team = {**simple, 'team_accounts': {meter._team_key('fixture'): sample}}
+    team = {**simple, 'team_accounts': {meter._team_key('fixture'): {**sample, 'weekly_burn': .1, 'weekly_budget': 10}}}
     burn = fixture_burn(tmp_path, codex=simple, ultra=simple, claude=team,
                         opencode={**simple, 'windows': windows},
                         sarvam={'observed_at': NOW, 'seeded_at': NOW - 1, 'remaining_inr': 100,
@@ -174,14 +182,14 @@ def test_team_measures_5h_not_weekly_then_switches_to_max_verified_headroom(tmp_
     for email, (then, pct) in pcts.items():
         key = f'claude:{email}:session'
         rows[key] = {'key': key, 'pct': pct, 'ts': NOW, 'reset': NOW + 1800}
-        # A large weekly percentage is not a weekly pace veto on a replacement.
+        # A large weekly PERCENTAGE is not a veto on a replacement; only its weekly PACE is (weekly_pace() is within budget).
         rows[f'claude:{email}:weekly'] = {'pct': 98, 'ts': NOW, 'reset': NOW + 3600}
         if email != 'unknown':
             history.append({**rows[key], 'pct': then, 'ts': NOW - 1800})
     logfile = tmp_path / 'history.jsonl'
     logfile.write_text(''.join(json.dumps(r) + '\n' for r in history))
     mod = SimpleNamespace(LOG=str(logfile), model_pool=lambda _: 'claude', read_config=lambda _: {},
-                          bindings=lambda *_: ('claude', ['over']))
+                          bindings=lambda *_: ('claude', ['over']), **weekly_pace())
     data = meter._team({'model': 'sonnet'}, mod, SimpleNamespace(CONFIG='unused'), rows, NOW, 600, NOW, {})
     burn = fixture_burn(tmp_path, claude={**data, 'per_lane_rate': 1})
     assert not burn.check('claude', 0)[0]  # measured 40, +1 lane exceeds the 40pp/h ceiling
@@ -208,7 +216,7 @@ def test_team_uses_session_average_and_idle_weekly_sample_without_history(tmp_pa
                              reserved=lambda: set(), readback_account=lambda _: True)
     monkeypatch.setattr(meter, '_switcher', lambda _: helper)
     mod = SimpleNamespace(LOG=str(tmp_path / 'no-history'), model_pool=lambda _: 'claude',
-                          read_config=lambda _: {}, bindings=lambda *_: ('claude', ['fixture']))
+                          read_config=lambda _: {}, bindings=lambda *_: ('claude', ['fixture']), **weekly_pace())
     rows = {'claude:fixture:weekly': {'ts': NOW, 'pct': 12, 'reset': NOW + 3 * 86400},
             'claude:fixture:session': {'ts': NOW, 'pct': 8, 'reset': NOW + 2 * 3600}}
     def sample():
@@ -254,7 +262,7 @@ def test_team_treats_stale_historical_5h_row_as_idle(tmp_path, monkeypatch):
                              reserved=lambda: set(), readback_account=lambda _: True)
     monkeypatch.setattr(meter, '_switcher', lambda _: helper)
     mod = SimpleNamespace(LOG=str(tmp_path / 'no-history'), model_pool=lambda _: 'claude',
-                          read_config=lambda _: {}, bindings=lambda *_: ('claude', ['fixture']))
+                          read_config=lambda _: {}, bindings=lambda *_: ('claude', ['fixture']), **weekly_pace())
     key = meter._team_key('fixture')
     rows = {'claude:fixture:weekly': {'ts': NOW, 'pct': 0, 'reset': NOW + 7 * 86400},
             'claude:fixture:session': {'ts': NOW - 4 * 86400, 'pct': 63, 'reset': NOW - 4 * 86400 + 3600}}
