@@ -2018,7 +2018,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-proxy-skill",
-      "sha256": "f2bdc1bb71c8504fea48e2c03f172164fff11037d7b5f0fb7382cf163a7a81a6",
+      "sha256": "94622b53a5bc7df57da91f5fb266b58b92f5f25b3febfc9f396126fe00a2fe4b",
       "source_path": "claude/skills/proxy-agent/SKILL.md"
     },
     {
