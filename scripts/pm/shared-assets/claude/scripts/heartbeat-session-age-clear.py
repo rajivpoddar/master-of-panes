@@ -85,7 +85,7 @@ def _mcp_children_running() -> int | None:
     try:
         proc = subprocess.run(
             ["ps", "-ax", "-o", "command="],
-            check=False, capture_output=True, text=True, timeout=10,
+            check=False, capture_output=True, text=True, errors="replace", timeout=10,
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -132,7 +132,7 @@ def _post_alert(text: str, channel: str = ALERT_CHANNEL) -> bool:
     sender = os.environ.get("PM_ALERT_SLACK_SEND") or str(Path.home() / ".claude" / "scripts" / "slack-send.sh")
     try:
         done = subprocess.run(
-            [sender, "-c", channel, "-f"], input=text, capture_output=True, text=True,
+            [sender, "-c", channel, "-f"], input=text, capture_output=True, text=True, errors="replace",
             timeout=20, check=False, env={**os.environ, "SLACK_SEND_AS": "alerts"},
         )
     except (OSError, subprocess.SubprocessError):

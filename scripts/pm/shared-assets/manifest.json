@@ -693,7 +693,7 @@
       "dependency_status": "closed",
       "mode": 493,
       "ownership_class": "shared-claude-heartbeat-session-age-clear",
-      "sha256": "865923baad63033f8763b8b373151bcba792713c2e246cb5ffd42325cf4d2af7",
+      "sha256": "3548fddb087a49729cb691014f662da2ae14452b184ee86298371b5031135f8b",
       "source_path": "claude/scripts/heartbeat-session-age-clear.py"
     },
     {
