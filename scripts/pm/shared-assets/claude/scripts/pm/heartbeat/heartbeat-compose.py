@@ -3835,30 +3835,36 @@ ULTRA_THIN_HOURS = 3.0
 ULTRA_RECENT_HOURS = 3.0
 
 
-def _ultra_target(used: float, rate: float | None, sampled: float, reset: float | None) -> dict:
+def _ultra_target(used: float, rate: float | None, sampled: float, reset: float | None, weekly_reset: float | None = None) -> dict:
     """Target %/h, burn-vs-target verdict and runs-out time for the Ultra route. Same basis as _pace_clause: the horizon is the
-    weekly reset and every figure runs from the sample time. Missing input reads UNKNOWN, never a number.
+    pace reset and every figure runs from the sample time. Missing input reads UNKNOWN, never a number.
 
-    ABOVE and "lasts to reset" come from the one rate-vs-target comparison, so they cannot disagree. The prose line
-    (_ultra_target_clause) and the table row (_ultra_pace_row) both render from this dict.
-    Keys: ceiling (None without a live weekly reset), verdict (ABOVE|BELOW|UNKNOWN), runs_out (the table cell), detail (the
+    The runs-out cell ALWAYS carries the projected time sampled + (100 - used) / rate (Rajiv C0ALZJHGE49 ts 1796403573.313299: "they
+    should show the estimated time like claude and codex"), in the same "%a %d %b %H:%M IST" shape as the Claude/Codex rows. It gets
+    " (after reset)" when that time lies past the account's weekly reset (weekly_reset, else reset), and reads "n/a (no burn)"
+    when the burn is zero or unknown (no rate to project). The verdict (ABOVE/BELOW) still comes from the one rate-vs-target
+    comparison, so the check mark and the cell cannot disagree. The prose line (_ultra_target_clause) and the table row
+    (_ultra_pace_row) both render from this dict.
+    Keys: ceiling (None without a live reset), verdict (ABOVE|BELOW|UNKNOWN), runs_out (the table cell), detail (the
     clause text after the arrow)."""
     if reset is None or reset <= sampled:
         return {"ceiling": None, "verdict": "UNKNOWN", "runs_out": "UNKNOWN", "detail": None}
     ceiling = (100 - used) / ((reset - sampled) / 3600)
     if rate is None:
-        return {"ceiling": ceiling, "verdict": "UNKNOWN", "runs_out": "UNKNOWN", "detail": "UNKNOWN, runs out UNKNOWN"}
+        return {"ceiling": ceiling, "verdict": "UNKNOWN", "runs_out": "n/a (no burn)", "detail": "UNKNOWN, runs out n/a (no burn)"}
     if used >= 100:
         return {"ceiling": ceiling, "verdict": "ABOVE", "runs_out": "limit reached", "detail": "ABOVE, limit reached"}
-    if rate <= ceiling:
-        return {"ceiling": ceiling, "verdict": "BELOW", "runs_out": "lasts to reset", "detail": "BELOW, lasts to reset"}
-    runs_out = _ist(min(sampled + (100 - used) / rate * 3600, reset), "%a %d %b %H:%M")
-    return {"ceiling": ceiling, "verdict": "ABOVE", "runs_out": runs_out, "detail": f"ABOVE, runs out {runs_out} at this burn"}
+    verdict = "BELOW" if rate <= ceiling else "ABOVE"
+    if rate <= 0:
+        return {"ceiling": ceiling, "verdict": verdict, "runs_out": "n/a (no burn)", "detail": f"{verdict}, runs out n/a (no burn)"}
+    eta = sampled + (100 - used) / rate * 3600
+    runs_out = _ist(eta, "%a %d %b %H:%M") + (" (after reset)" if eta > (weekly_reset if weekly_reset is not None else reset) else "")
+    return {"ceiling": ceiling, "verdict": verdict, "runs_out": runs_out, "detail": f"{verdict}, runs out {runs_out} at this burn"}
 
 
-def _ultra_target_clause(used: float, rate: float | None, sampled: float, reset: float | None) -> str:
+def _ultra_target_clause(used: float, rate: float | None, sampled: float, reset: float | None, weekly_reset: float | None = None) -> str:
     """The Ultra prose line's target clause, rendered from _ultra_target."""
-    target = _ultra_target(used, rate, sampled, reset)
+    target = _ultra_target(used, rate, sampled, reset, weekly_reset)
     if target["ceiling"] is None:
         return "target UNKNOWN (no live weekly reset), runs out UNKNOWN"
     return f"target {target['ceiling']:.2f} %/h → {target['detail']}"
@@ -3944,8 +3950,8 @@ def _ultra_pace_read(now: datetime, snapshot: Path = USAGE_SNAPSHOTS, caps_file:
             rate = (used - base[1]) / hours
             burn = f"burn {rate:.2f} %/h over {hours:.1f}h" + (", thin data" if hours < ULTRA_THIN_HOURS else "")
         return {"head": head, "unavailable": None, "five_hour": five_hour, "weekly_part": weekly_part, "burn": burn,
-                "target": _ultra_target_clause(used, rate, sampled, _ultra_pace_horizon(reset, sampled, horizon_key)),
-                "t": _ultra_target(used, rate, sampled, _ultra_pace_horizon(reset, sampled, horizon_key)),
+                "target": _ultra_target_clause(used, rate, sampled, _ultra_pace_horizon(reset, sampled, horizon_key), reset),
+                "t": _ultra_target(used, rate, sampled, _ultra_pace_horizon(reset, sampled, horizon_key), reset),
                 "age_hours": (ts_now - sampled) / 3600, "used": used, "rate": rate, "hours": hours,
                 "thin": rate is not None and hours < ULTRA_THIN_HOURS, "sampled": sampled, "reset": reset,
                 "horizon_key": horizon_key}

@@ -4,8 +4,8 @@ Rajiv C0ALZJHGE49 thread 1796366797.228739, ts 1796367019.074819: "how to add th
 Hermetic: a tmp usage log, a missing burn-horizons file, no network, no Slack. Rows are logged as usage-snapshot.py writes
 them (agy:gemini:session|weekly, agy:3p:session|weekly; pct = USED percent, reset = epoch).
 
-Ultra behaviour stays byte-identical: when BASE_COMPOSE_PATH names the pre-change composer (the active release copy), the Ultra
-row and note of both composers are compared on the same log.
+Runs out at (Rajiv C0ALZJHGE49 ts 1796403573.313299): always the projected time; " (after reset)" past the weekly reset;
+"n/a (no burn)" with zero or unknown burn. The old byte-identical-Ultra test is retired with this intentional contract change.
 """
 import importlib.util
 import json
@@ -97,13 +97,32 @@ def test_the_gemini_row_shows_used_burn_with_mark_target_to_the_weekly_reset_and
     used, burn, target, runs_out = row_of(out, GEMINI)[1:]
     assert used == "32%" and burn == "1.00 ⚠️"  # 1.00 > 0.69
     assert target == "≤0.69 to Tue 08 Dec 19:54 IST"  # RESET = 2026-12-08T14:24Z, written out by hand
-    assert runs_out.endswith("IST") and runs_out != "lasts to reset"  # 68 / 1.00 = 68h < 98.9h to the reset
+    assert runs_out.endswith("IST") and "(after reset)" not in runs_out  # 68 / 1.00 = 68h < 98.9h to the reset
+    # projected from the sample (T-0.5h) + 68h = T+67.5h = 2026-12-07T07:30Z = Mon 07 Dec 13:00 IST
+    assert runs_out == "Mon 07 Dec 13:00 IST"
 
 
-def test_a_burn_below_target_shows_the_check_mark_and_lasts_to_reset(tmp_path):
+def test_before_reset_after_reset_and_zero_burn_always_show_the_projected_time(tmp_path):
+    # Rajiv C0ALZJHGE49 ts 1796403573.313299: Ultra/agy rows used to say "lasts to reset"; now the ETA is always printed.
+    # after the reset: 0.10 %/h from 30.4% -> 69.6 / 0.1 = 696h; sample T-0.5h -> T+695.5h = 2027-01-02T11:30Z, long past RESET
+    slow = [agy("gemini", "weekly", T - 4.5 * H, 30.0, RESET), agy("gemini", "weekly", T - 0.5 * H, 30.4, RESET)]
+    assert row_of(render(tmp_path, slow), GEMINI)[4] == "Sat 02 Jan 17:00 IST (after reset)"
+    # zero burn (flat usage over the 4h window) and unknown burn (one sample) have no rate to project
+    flat = [agy("gemini", "weekly", T - 4.5 * H, 30.0, RESET), agy("gemini", "weekly", T - 0.5 * H, 30.0, RESET)]
+    zero = row_of(render(tmp_path, flat), GEMINI)
+    assert zero[2] == "0.00 ✅" and zero[4] == "n/a (no burn)"
+    # the Ultra row follows the same rule: ETA before the reset has no suffix (8% over 4h = 2.0 %/h; 82 / 2 = 41h)
+    ultra = row_of(render(tmp_path, ULTRA_ROWS), ULTRA)
+    assert ultra[4] == "Sun 06 Dec 10:00 IST" and "lasts to reset" not in ultra
+    # the single-line form carries the same cell text
+    line = hc.ultra_pace_line(NOW, tmp_path / "usage-snapshots.jsonl")
+    assert "runs out Sun 06 Dec 10:00 IST at this burn" in line
+
+
+def test_a_burn_below_target_shows_the_check_mark_and_the_eta_marked_after_reset(tmp_path):
     rows = [agy("gemini", "weekly", T - 4.5 * H, 30.0, RESET), agy("gemini", "weekly", T - 0.5 * H, 30.4, RESET)]
     used, burn, target, runs_out = row_of(render(tmp_path, rows), GEMINI)[1:]
-    assert used == "30%" and burn == "0.10 ✅" and runs_out == "lasts to reset"
+    assert used == "30%" and burn == "0.10 ✅" and runs_out.endswith(" IST (after reset)")
 
 
 def test_no_fresh_agy_sample_keeps_the_gemini_row_unavailable_with_the_reason_in_the_note(tmp_path):
@@ -145,7 +164,7 @@ def test_thin_data_and_unknown_burn_are_flagged_never_guessed(tmp_path):
     assert "burn measured over 2.0h, thin data" in notes(thin, GEMINI)[0]
     young = render(tmp_path, [agy("gemini", "weekly", T - 600, 32.87, RESET)])  # only one sample so far
     used, burn, target, runs_out = row_of(young, GEMINI)[1:]
-    assert (used, burn, runs_out) == ("33%", "UNKNOWN", "UNKNOWN") and target.startswith("≤")
+    assert (used, burn, runs_out) == ("33%", "UNKNOWN", "n/a (no burn)") and target.startswith("≤")
     assert "burn UNKNOWN (baseline only 0.0h old)" in notes(young, GEMINI)[0]
 
 
@@ -158,19 +177,6 @@ def test_an_agy_window_that_has_not_started_writes_no_rows_and_a_1970_reset_is_n
 def test_the_plain_and_3h_style_paths_are_unchanged_without_the_ultra_flag(tmp_path):
     out = render(tmp_path, ULTRA_ROWS + GEMINI_ROWS, ultra=False)
     assert "Antigravity" not in out and "Ultra" not in out
-
-
-def test_the_ultra_row_and_note_are_byte_identical_to_the_pre_change_composer(tmp_path):
-    base_path = os.environ.get("BASE_COMPOSE_PATH")
-    if not base_path:
-        pytest.skip("BASE_COMPOSE_PATH not set")
-    base = _load("heartbeat_compose_agy_base", base_path)
-    for rows in (ULTRA_ROWS, [], ULTRA_ROWS + GEMINI_ROWS):
-        new_out, old_out = render(tmp_path, rows), render(tmp_path, rows, module=base)
-        assert row_of(new_out, ULTRA) == row_of(old_out, ULTRA)
-        assert notes(new_out, "Ultra") == notes(old_out, "Ultra")
-        no_agy = [ln for ln in new_out.splitlines() if "Antigravity" not in ln]
-        assert no_agy == old_out.splitlines()  # the agy rows and notes are additions only
 
 
 def test_no_at_sign_or_login_in_any_agy_line(tmp_path):
