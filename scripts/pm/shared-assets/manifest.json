@@ -420,7 +420,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-pm-buddhi",
-      "sha256": "b1e6c8643ee4024966a3b4722f41492179624d2cca4acc5d1d40941ef687135f",
+      "sha256": "847dd399d1f2c22582621e56b502257d43a8c3aac17b7bbf765ebc6d223a7c6a",
       "source_path": "claude/rules/20-buddhi-pm.md"
     },
     {
