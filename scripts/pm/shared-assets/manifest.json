@@ -1071,7 +1071,7 @@
       "dependency_status": "closed",
       "mode": 493,
       "ownership_class": "shared-claude-hourly-heartbeat",
-      "sha256": "a3994c0266686375c71c121fcf815c984854bc7a9b45c1ed6f59544c41be3a9a",
+      "sha256": "51f0d49723d82b8c5f5461ce84158dbdccbb5a88ef28d214eafcbe0d0df851ee",
       "source_path": "claude/scripts/pm/heartbeat/heartbeat-compose.py"
     },
     {

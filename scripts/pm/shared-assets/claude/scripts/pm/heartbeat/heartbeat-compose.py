@@ -2879,8 +2879,9 @@ def proxies_table(doc: dict | None) -> list[str]:
 
 
 # Rajiv C0ALZJHGE49 thread 1794184422.765479, ts 1794186319.204389: the heartbeat
-# tracks these four accounts only. Antigravity/Gemini/Grok stay in the proxy quota
-# cache; they are not part of this report.
+# tracks these four accounts only (account_usage_lines / _usage_tldr). Grok stays in the proxy
+# quota cache. Antigravity (agy) is NOT here: the 1h pace table carries its own rows since Rajiv
+# C0ALZJHGE49 thread 1796366797.228739, ts 1796367019.074819 (see AGY_ROWS).
 USAGE_ACCOUNTS = (
     ("Claude", "dev@scribie.com"),
     ("Claude", "rajiv@scribie.com"),
@@ -3819,6 +3820,13 @@ def _pace_table_lines(resolved: list[tuple], extra_rows: list | tuple = (), extr
 # account, dev-scribie parked). Display name only; the login e-mail never reaches the report.
 ULTRA_ROUTE_HEAD = "Ultra route (rpoddar)"
 ULTRA_PACE_ROW = re.compile(r"^claude:ultra-[^\s:]+:(?P<window>session|weekly)$")
+# Antigravity (agy) rows of the 1h pace table (Rajiv C0ALZJHGE49 thread 1796366797.228739, ts 1796367019.074819: "how to add the agy
+# usage stats in the first table?"). usage-snapshot.py logs agy:gemini:session|weekly and agy:3p:session|weekly (the "Claude and GPT
+# models" group; no row while that window has not started). Same reader as the Ultra route, own key regex and head.
+AGY_GEMINI_HEAD = "Antigravity: Gemini (agy)"
+AGY_3P_HEAD = "Antigravity: Claude/GPT (agy)"
+AGY_GEMINI_ROW = re.compile(r"^agy:gemini:(?P<window>session|weekly)$")
+AGY_3P_ROW = re.compile(r"^agy:3p:(?P<window>session|weekly)$")
 # 25 Nov (Rajiv D0AMF0XE6TS thread 1795576437.379619, ts 1795596913.805979): the Ultra line reports burn AND target/ETA. The target
 # and ETA use the Pace rows' method (observation-time basis, weekly reset as the horizon). Whole-percent steps dominate a short
 # baseline, so the Ultra line flags the rate "thin data" under 3h (the team Pace rows keep PACE_THIN_HOURS).
@@ -3856,14 +3864,14 @@ def _ultra_target_clause(used: float, rate: float | None, sampled: float, reset:
     return f"target {target['ceiling']:.2f} %/h → {target['detail']}"
 
 
-def _ultra_pace_horizon(reset: float | None, sampled: float) -> float | None:
-    """Pace reset for the Ultra row: the "ultra" entry of burn-horizons.json (Rajiv C0ALZJHGE49 thread 1796321235.734069, ts
+def _ultra_pace_horizon(reset: float | None, sampled: float, key: str = "ultra") -> float | None:
+    """Pace reset for the Ultra row: the "ultra" entry (or `key`; agy has none, so it reads no override) of burn-horizons.json (Rajiv C0ALZJHGE49 thread 1796321235.734069, ts
     1796321820.737489: pace the Ultra account to Sun 6 Dec 10:30 IST) when it lies after the sample and before the weekly reset,
     else the weekly reset. Never raises; a missing or bad file leaves the weekly reset."""
     try:
         path = os.environ.get("PROXY_BURN_HORIZONS") or os.path.join(os.path.expanduser("~"), ".claude/state/burn-horizons.json")
         with open(path) as handle:
-            stamp = json.load(handle).get("ultra")
+            stamp = json.load(handle).get(key)
         horizon = datetime.fromisoformat(stamp.strip().replace("Z", "+00:00")).timestamp()
         if reset is not None and sampled < horizon < reset:
             return horizon
@@ -3872,14 +3880,15 @@ def _ultra_pace_horizon(reset: float | None, sampled: float) -> float | None:
     return reset
 
 
-def _ultra_pace_read(now: datetime, snapshot: Path = USAGE_SNAPSHOTS, caps_file: Path | None = None) -> dict:
+def _ultra_pace_read(now: datetime, snapshot: Path = USAGE_SNAPSHOTS, caps_file: Path | None = None, *,
+                     row_re: re.Pattern = ULTRA_PACE_ROW, head: str = ULTRA_ROUTE_HEAD, horizon_key: str = "ultra",
+                     label: str = "Ultra") -> dict:
     """Everything the Ultra route shows, read once from the usage log. Never raises. Both renderers (ultra_pace_line, the
     1h report's table row + note) work from this dict, so they cannot disagree.
 
     Keys: head; unavailable (None, or the reason: no fresh weekly sample / the read failed); else five_hour, weekly_part,
     burn (the prose burn clause), target (the prose target clause), age_hours, used, rate (None = UNKNOWN), hours (baseline
     age), thin, sampled, reset, plus the _ultra_target keys under t."""
-    head = ULTRA_ROUTE_HEAD
     try:
         ts_now = now.timestamp()
         latest: dict[str, tuple] = {}
@@ -3890,7 +3899,7 @@ def _ultra_pace_read(now: datetime, snapshot: Path = USAGE_SNAPSHOTS, caps_file:
                     row = json.loads(raw)
                 except ValueError:
                     continue
-                match = ULTRA_PACE_ROW.match(row.get("key", "")) if isinstance(row, dict) and isinstance(row.get("key"), str) else None
+                match = row_re.match(row.get("key", "")) if isinstance(row, dict) and isinstance(row.get("key"), str) else None
                 ts, pct = row.get("ts") if match else None, row.get("pct") if match else None
                 if not match or not _pace_number(ts) or not _pace_number(pct) or not 0 <= pct <= 100:
                     continue
@@ -3905,7 +3914,7 @@ def _ultra_pace_read(now: datetime, snapshot: Path = USAGE_SNAPSHOTS, caps_file:
                     weekly_rows.append(sample + (row["key"],))
         weekly = latest.get("weekly")
         if weekly is None or not 0 <= ts_now - weekly[0] <= USAGE_SAMPLE_MAX_AGE:
-            return {"head": head, "unavailable": f"no Ultra usage sample in the last {USAGE_SAMPLE_MAX_AGE // 3600}h"}
+            return {"head": head, "unavailable": f"no {label} usage sample in the last {USAGE_SAMPLE_MAX_AGE // 3600}h"}
         sampled, used, reset = weekly
         session = latest.get("session")
         if session is None or not 0 <= ts_now - session[0] <= USAGE_SAMPLE_MAX_AGE or (session[2] is not None and session[2] <= ts_now):
@@ -3934,12 +3943,13 @@ def _ultra_pace_read(now: datetime, snapshot: Path = USAGE_SNAPSHOTS, caps_file:
             rate = (used - base[1]) / hours
             burn = f"burn {rate:.2f} %/h over {hours:.1f}h" + (", thin data" if hours < ULTRA_THIN_HOURS else "")
         return {"head": head, "unavailable": None, "five_hour": five_hour, "weekly_part": weekly_part, "burn": burn,
-                "target": _ultra_target_clause(used, rate, sampled, _ultra_pace_horizon(reset, sampled)),
-                "t": _ultra_target(used, rate, sampled, _ultra_pace_horizon(reset, sampled)),
+                "target": _ultra_target_clause(used, rate, sampled, _ultra_pace_horizon(reset, sampled, horizon_key)),
+                "t": _ultra_target(used, rate, sampled, _ultra_pace_horizon(reset, sampled, horizon_key)),
                 "age_hours": (ts_now - sampled) / 3600, "used": used, "rate": rate, "hours": hours,
-                "thin": rate is not None and hours < ULTRA_THIN_HOURS, "sampled": sampled, "reset": reset}
+                "thin": rate is not None and hours < ULTRA_THIN_HOURS, "sampled": sampled, "reset": reset,
+                "horizon_key": horizon_key}
     except Exception as exc:
-        return {"head": head, "unavailable": f"{type(exc).__name__}, Ultra usage read failed"}
+        return {"head": head, "unavailable": f"{type(exc).__name__}, {label} usage read failed"}
 
 
 def ultra_pace_line(now: datetime, snapshot: Path = USAGE_SNAPSHOTS, caps_file: Path | None = None) -> str:
@@ -3962,17 +3972,17 @@ def ultra_pace_line(now: datetime, snapshot: Path = USAGE_SNAPSHOTS, caps_file: 
 ULTRA_ROW_ACCOUNT = f"Claude: {ULTRA_ROUTE_HEAD}"
 
 
-def _ultra_pace_row(data: dict) -> list[str]:
+def _ultra_pace_row(data: dict, account: str = ULTRA_ROW_ACCOUNT) -> list[str]:
     """The Ultra route's pace-table row: Account | Used | Burn %/h | Target %/h | Runs out at, the same cell shapes as the
     account rows (burn = rate + ✅/⚠️, target = "≤ceiling to <weekly reset>"). No fresh sample reads UNAVAILABLE in every
     cell, the reason is in the note below the table; an unknown burn or target reads UNKNOWN, never a number."""
     if data["unavailable"]:
-        return [ULTRA_ROW_ACCOUNT, *["UNAVAILABLE"] * 4]
+        return [account, *["UNAVAILABLE"] * 4]
     target, rate = data["t"], data["rate"]
     marker = {"BELOW": " ✅", "ABOVE": " ⚠️"}.get(target["verdict"], "")
     burn_cell = f"{rate:.2f}{marker}" if rate is not None else "UNKNOWN"
-    target_cell = (f"≤{target['ceiling']:.2f} to {_ist(_ultra_pace_horizon(data['reset'], data['sampled']), '%a %d %b %H:%M')}" if target["ceiling"] is not None else "UNKNOWN")
-    return [ULTRA_ROW_ACCOUNT, f"{data['used']:g}%", burn_cell, target_cell, target["runs_out"]]
+    target_cell = (f"≤{target['ceiling']:.2f} to {_ist(_ultra_pace_horizon(data['reset'], data['sampled'], data.get('horizon_key', 'ultra')), '%a %d %b %H:%M')}" if target["ceiling"] is not None else "UNKNOWN")
+    return [account, f"{data['used']:g}%", burn_cell, target_cell, target["runs_out"]]
 
 
 def _ultra_pace_note(data: dict) -> str:
@@ -4005,6 +4015,17 @@ def pace_table(now: datetime, snapshot: Path = USAGE_SNAPSHOTS, config: Path = P
         except Exception as exc:
             data = {"head": ULTRA_ROUTE_HEAD, "unavailable": f"{type(exc).__name__}, Ultra pace row failed"}
             ultra_rows, ultra_notes = [_ultra_pace_row(data)], [_ultra_pace_note(data)]
+        # Antigravity rows follow the Ultra row (1h report only). Gemini is always present; Claude/GPT only with a fresh weekly
+        # sample (that group is idle most days, so no permanent UNAVAILABLE row). Each is isolated: a failure cannot drop Ultra.
+        for head, row_re, always in ((AGY_GEMINI_HEAD, AGY_GEMINI_ROW, True), (AGY_3P_HEAD, AGY_3P_ROW, False)):
+            try:
+                agy = _ultra_pace_read(now, snapshot, row_re=row_re, head=head, horizon_key="agy", label="Antigravity")
+            except Exception as exc:
+                agy = {"head": head, "unavailable": f"{type(exc).__name__}, Antigravity pace row failed"}
+            if agy["unavailable"] and not always:
+                continue
+            ultra_rows.append(_ultra_pace_row(agy, head))
+            ultra_notes.append(_ultra_pace_note(agy))
     try:
         return "\n".join(_pace_table_lines(_pace_resolve(now, snapshot, config, state, persist, sampled), ultra_rows, ultra_notes))
     except Exception as exc:
