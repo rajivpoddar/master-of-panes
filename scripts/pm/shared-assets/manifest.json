@@ -1269,7 +1269,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-proxy-launcher",
-      "sha256": "b7a9476f259ec0fe65e5f7dacc28823eb9762c5a5b371c77f51cd5afd727ce18",
+      "sha256": "2b183526404b81463dbb3b192ddec3ac5c4ade8621d95a3823170d6f791bd191",
       "source_path": "claude/scripts/proxy-run-state.py"
     },
     {
