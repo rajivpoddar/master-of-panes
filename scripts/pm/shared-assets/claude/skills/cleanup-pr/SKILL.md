@@ -1,6 +1,8 @@
 <!-- caveman-boundary: inserted 2026-04-19 -->
 > **Caveman boundary:** Output from this skill goes to **GitHub PR body + merge commit + cleanup comments**. Write full, professional, grammatical English. If caveman mode is active in the session, treat this skill as an Auto-Clarity exception (see `~/.claude/plugins/marketplaces/caveman/rules/caveman-activate.md`). No fragments, no dropped articles, no abbreviations.
 
+Load Skill(pm-proof-release) first (PM rules moved verbatim from buddhi, 4 Dec, Rajiv ts 1796370164.254599).
+
 # Cleanup PR
 
 > **Post-cutover transition contract:** Follow `/Users/rajiv/Downloads/projects/heydonna-app/.claude/skills/pm-cleanup-pr/SKILL.md` for all cleanup state transitions. Its journaled `/Users/rajiv/.claude/scripts/pm-cleanup-pr.py` caller supersedes every legacy instruction below invoking `pm-state-replace.sh`, `pm-transition.sh`, or `pm-transition-alert.sh`. Do not invoke those retired helpers or apply terminal labels by hand. Once mandatory cleanup is complete, submit the exact merged PR/head/merge-commit/linked-issue tuple using `post_merge_terminal: true, thread_reply: false`, or the documented issue-less mode. Follow its typed outcome and readback. There is no post-cutover transition-thread mapping: do not block on or fabricate one. Include the tracker in the runner report; post to an independently verified existing thread when available. All other cleanup and customer communication requirements remain in force.

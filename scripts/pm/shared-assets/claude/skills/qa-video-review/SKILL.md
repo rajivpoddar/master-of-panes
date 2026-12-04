@@ -3,6 +3,8 @@ name: qa-video-review
 description: Review ProofShot QA recordings for evidence gaps and scenario faithfulness, then post the PM verdict and corrections to the same Slack thread.
 ---
 
+Load Skill(pm-proof-release) first (PM rules moved verbatim from buddhi, 4 Dec, Rajiv ts 1796370164.254599).
+
 # QA video review
 
 Use after a browser QA video is posted. This is PM-owned analysis; the recording and frames are evidence, not a substitute for the brief or exact-head ACs.

@@ -3,6 +3,8 @@ name: ci-success-reconciliation
 description: Reconcile a terminal green HeyDonna CI and E2E event into the typed PM state machine. Use when HeyDonna Alerts posts CI + E2E success, the CI-success watchdog reports a green PR still in qa-passed-awaiting-ci or blocked by stale CI state, or pr-state-sweep emits PR_READY_PROMOTION_REQUIRED. Verifies exact-head workflows and readiness, then records one durable CTO merge-ready handoff or an explicit fail-closed blocker disposition.
 ---
 
+Load Skill(pm-proof-release) first (PM rules moved verbatim from buddhi, 4 Dec, Rajiv ts 1796370164.254599).
+
 # CI Success Reconciliation
 
 ## Rajiv product/process decision gate

@@ -5,6 +5,7 @@ description: PM processing of the posted "Hourly — HH:MM IST" heartbeat report
 
 Load Skill(incident-exceptions) first (PM rules moved verbatim from buddhi, 4 Dec, Rajiv ts 1796367670.192249).
 Load Skill(pm-scheduled-duties) first (PM rules moved verbatim from buddhi, 4 Dec, Rajiv ts 1796367670.192249).
+Load Skill(pm-proof-release) first (PM rules moved verbatim from buddhi, 4 Dec, Rajiv ts 1796370164.254599).
 
 # Hourly Report Processing
 
