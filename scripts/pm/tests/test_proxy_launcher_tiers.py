@@ -73,21 +73,25 @@ REVIEW_ROLES = ('pm-admission-reviewer', 'pm-arch-reviewer', 'codex-plan-reviewe
 
 
 @pytest.mark.parametrize('role', REVIEW_ROLES)
-def test_review_roles_never_get_inkling_but_keep_their_tier_order(role):
+def test_review_roles_get_inkling_first_and_keep_their_tier_order(role):
     r = req(role)
-    got = candidates(r)
-    assert INK not in got and 'pi/' + INK not in got and all(pool_of(m) != 'spark' for m in got)
-    assert got == tuple(m for m in TIERS[r.tier] if m != INK)
-    # also under P0/rung escalation and the pi default env
+    assert candidates(r) == TIERS[r.tier] and candidates(r)[0] == INK
     for rr in (req(role, 'PRIORITY: P0'), req(role, rung=2), Request(role, 'auto', 1, '', {'PROXY_AGENT_PI_DEFAULT': '1'})):
-        assert all(pool_of(m) != 'spark' for m in candidates(rr))
+        assert candidates(rr) == TIERS[rr.tier] and candidates(rr)[0] == INK
 
 
 @pytest.mark.parametrize('role', REVIEW_ROLES)
-def test_review_roles_never_get_inkling_even_with_spark_open(role):
+def test_review_roles_take_inkling_with_spark_open(role):
     ok = dict.fromkeys(('opencode', 'claude', 'ultra', 'codex', 'grok', 'sarvam'), (True, 'ok'))
     d = decide(req(role), Meter(**ok), {}, lambda m: True, 10, spark_throughput=lambda n: (True, 'ok'))
-    assert d.model not in (INK, 'pi/' + INK) and pool_of(d.model) != 'spark'
+    assert d.model == INK
+
+
+@pytest.mark.parametrize('role', REVIEW_ROLES)
+def test_spark_full_falls_through_to_next_pool_for_review_roles(role):
+    ok = dict.fromkeys(('opencode', 'claude', 'ultra', 'codex', 'grok', 'sarvam'), (True, 'ok'))
+    d = decide(req(role), Meter(**ok), {'spark': 10}, lambda m: True, 10, spark_throughput=lambda n: (True, 'ok'))
+    assert d.model in TIERS[req(role).tier][1:] and pool_of(d.model) != 'spark'  # Opus is policy-refused for non-lockout builders
 
 
 @pytest.mark.parametrize('role', ('hd-builder', 'hd-proof-qa', 'mop-main-repair', 'cleanup-pr-runner', 'hd-planner', 'pm-ops-tooling'))
@@ -97,7 +101,7 @@ def test_non_review_roles_still_get_inkling_first_with_spark_open(role):
     assert decide(req(role), Meter(**ok), {}, lambda m: True, 10, spark_throughput=lambda n: (True, 'ok')).model == INK
 
 
-def test_exact_pin_still_bypasses_the_reviewer_spark_skip():
+def test_exact_pin_names_one_model_for_a_reviewer():
     assert candidates(req('pm-admission-reviewer', model=INK)) == (INK,)
 
 
@@ -126,9 +130,16 @@ def test_handoff_ban_skips_inkling_in_every_tier():
         assert got == tuple(m for m in TIERS[req(role, brief).tier] if m != INK)
 
 
-def test_save_v2_ban_skips_inkling_and_keeps_claude_ultra_codex_only():
+def test_save_v2_ban_keeps_inkling_first_and_claude_ultra_codex_after_it():
     got = candidates(req('hd-builder', 'WORKSTREAM: save-v2', ban_source='save-v2'))
-    assert got == (OPUS, SONNET, ULTRA[1], FABLE, SOL)
+    assert got == (INK, OPUS, SONNET, ULTRA[1], FABLE, SOL)
+
+
+@pytest.mark.parametrize('brief', ('WORKSTREAM: save-v2', 'WORKSTREAM: save-lockout', 'WORK_FLAVOR: sync-lockout', 'WORKSTREAM: m88',
+                                   'WORKSTREAM: billing-metering', 'MODE: IMPLEMENT\nSPECIALIST: sync-manager-specialist'))
+def test_no_workstream_skips_inkling(brief):
+    assert candidates(req('hd-builder', brief))[0] == INK
+    assert candidates(req('hd-builder', brief, ban_source='save-v2'))[0] == INK
 
 
 class Meter:

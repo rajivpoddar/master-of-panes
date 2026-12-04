@@ -37,7 +37,8 @@ BY_MODEL = {model: pool for pool in POOLS for model in pool.models}
 ALIASES = dict(zip(('haiku', 'sonnet', 'opus', 'fable', 'luna', 'terra', 'sol', 'astra', 'grok'),
                    (HAIKU, SONNET, OPUS, FABLE, LUNA, TERRA, SOL, ASTRA, GROK)))
 # Tier 0 Light/Ops, Tier 1 Standard full-workflow, Tier 2 Frontier/high-risk (CTO C0ALZJHGE49 thread 1796262301.674619, ts 1796267067.081959;
-# Rajiv ts 1796266986.532909: Spark serves only the fine-tuned Inkling). The handoff and save-v2 bans skip Inkling in candidates().
+# Rajiv ts 1796266986.532909: Spark serves only the fine-tuned Inkling). Inkling is first in every tier for every role and workstream
+# (Rajiv D0AMF0XE6TS ts 1796379047.500769); only the per-issue handoff ban (a model that stalled with zero progress) skips it in candidates().
 TIERS = (
     (INK, *OC, *SAR, LUNA, HAIKU),
     (INK, SONNET, ULTRA[1], TERRA, GROK, *OC, *SAR),
@@ -195,12 +196,12 @@ def candidates(req):
         return (INK if identity(pin) == 'pi/' + INK and not req.resume else pin,)
     # PROXY_AGENT_PI_DEFAULT is no longer read: tier candidates never become pi/ models.
     models = TIERS[req.tier]
-    # Every review role (pm-admission-reviewer, pm-arch-reviewer, codex-*-reviewer) skips Spark/Inkling (CTO C0ALZJHGE49 thread
-    # 1796262301.674619, MoP 22ca4cf7 follow-up). An exact pin still bypasses this.
-    if req.ban_source == 'handoff' or req.role.endswith('-reviewer'):
+    # Only the per-issue handoff ban (a model that stalled with zero progress on this issue) drops Inkling. No role, review role or
+    # workstream (save-v2, save/sync/billing) skips it (Rajiv D0AMF0XE6TS ts 1796379047.500769: "all lanes should go to inkling first").
+    if req.ban_source == 'handoff':
         models = tuple(m for m in models if pool_of(m) != 'spark')
     elif req.ban_source == 'save-v2':
-        models = tuple(m for m in models if pool_of(m) in {'claude', 'ultra', 'codex'})
+        models = tuple(m for m in models if pool_of(m) in {'spark', 'claude', 'ultra', 'codex'})
     return models
 
 

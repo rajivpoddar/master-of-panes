@@ -10,7 +10,7 @@ Authority: Rajiv directive D0AMF0XE6TS thread `1796095682.694099`, reply `179610
 | --- | --- |
 | 0 Light/Ops — cleanup, triage, backlog, CI-status/log checks, box-only proof runs, main-red-skip, heartbeat/digest | eligible Inkling → paid OpenCode (deepseek-v4.1-flash, glm-5.3) → Sarvam serverless → Luna → Claude Haiku |
 | 1 Standard full-workflow — P2/P3 hd-builder, hd-proof-qa, pm-admission-reviewer, mop-main-repair, pm-ops-tooling, default | eligible Inkling → Claude Sonnet → Ultra Sonnet → Terra → Grok → paid OpenCode → Sarvam serverless |
-| 2 Frontier/high-risk — P0/P1 hd-builder, save/sync and billing builders, hd-investigator, explore-issue-agent, pm-arch-reviewer, standalone hd-planner, growth/blog | eligible Inkling (skipped on save-v2 and handoff bans) → scoped Opus (P0/P1 lockout only) → Claude Sonnet → Ultra Sonnet → Fable → Sol → Grok |
+| 2 Frontier/high-risk — P0/P1 hd-builder, save/sync and billing builders, hd-investigator, explore-issue-agent, pm-arch-reviewer, standalone hd-planner, growth/blog | eligible Inkling (skipped only by a per-issue handoff ban; save-v2, save/sync/billing and review roles take it first, Rajiv D0AMF0XE6TS ts 1796379047.500769) → scoped Opus (P0/P1 lockout only) → Claude Sonnet → Ultra Sonnet → Fable → Sol → Grok |
 
 Spark serves only the fine-tuned Inkling (`inkling-2-mini`, `pi/inkling-2-mini`); Ornith and Qwen are removed, so a pin of either is refused as an unsupported model (CTO C0ALZJHGE49 thread 1796262301.674619, ts 1796267067.081959; Rajiv ts 1796266986.532909).
 
