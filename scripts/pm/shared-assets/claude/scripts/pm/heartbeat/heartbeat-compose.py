@@ -3922,7 +3922,7 @@ def _ultra_pace_read(now: datetime, snapshot: Path = USAGE_SNAPSHOTS, caps_file:
             five_hour = "5h n/a (no current 5h window from the usage endpoint)"
         else:
             five_hour = f"5h {_used_cell(session[1], whole)} used" + (f" (resets {_ist(session[2], '%H:%M')})" if session[2] is not None else "")
-        weekly_part = f"weekly {used:g}% used" + (f" (resets {_ist(reset, '%a %d %b %H:%M')})" if reset is not None and reset > sampled else "")
+        weekly_part = f"weekly {_used_cell(used, whole)} used" + (f" (resets {_ist(reset, '%a %d %b %H:%M')})" if reset is not None and reset > sampled else "")
         # Recent window (PM addendum, 28 Nov): the burn behind "Runs out at" is the trailing ULTRA_RECENT_HOURS rate, not the
         # average since the start of the week (a 71h average hid a burst). Same-account baseline rule: only rows of the SAME
         # credential key as the sample and the SAME weekly window count, so an account swap or a weekly roll never mixes in.

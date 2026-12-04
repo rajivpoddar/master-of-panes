@@ -213,6 +213,11 @@ def test_agy_used_cell_is_a_whole_percent_and_burn_and_target_keep_two_decimals(
     assert gem[2] == "1.08 ⚠️" and gem[3].startswith("≤0.67 to ")  # 4.32 over 4.0h; 66.68 / 98.9h; still 2 decimals
     assert three[2].startswith("0.12 ") and three[3].startswith("≤")
     assert "5h 3% used (resets " in notes(out, THREEP)[0]  # the note's 5h figure is whole too
+    # the single-line form's weekly figure is whole for agy too (and keeps its decimals without whole=True)
+    log = tmp_path / "usage-snapshots.jsonl"
+    kw = dict(row_re=hc.AGY_GEMINI_ROW, head=hc.AGY_GEMINI_HEAD, horizon_key="agy", label="Antigravity")
+    assert hc._ultra_pace_read(NOW, log, whole=True, **kw)["weekly_part"].startswith("weekly 33% used")
+    assert hc._ultra_pace_read(NOW, log, **kw)["weekly_part"].startswith("weekly 33.32% used")
 
 
 def test_agy_integer_samples_are_unchanged(tmp_path):
