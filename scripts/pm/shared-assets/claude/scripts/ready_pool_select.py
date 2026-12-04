@@ -603,6 +603,42 @@ def parse_dependencies(blockers: str, wake: str) -> list[tuple[int, str]] | None
     return list(refs.items())
 
 
+def header_dependencies(blockers: str) -> list[tuple[int, str]] | None:
+    """Parse only the structured blockers field; ambiguous text fails closed."""
+    text = (blockers or '').strip()
+    if text.lower() in ('', 'none', 'null', 'n/a', '[]'):
+        return []
+    if text.startswith('[') and text.endswith(']'):
+        text = text[1:-1].strip()
+    # Preserve the shipped parent annotation and dated PM-ruling notation. Neither
+    # names another dependency; any other unrecognized fragment remains an error.
+    text = re.sub(r'(?i)\s*\(\s*part\s+of\s+#\d+\s*\)', '', text)
+    parts = re.split(r'(?i)\s+and\s+|\s*,\s*|\s*;\s*', text)
+    refs = []
+    for part in parts:
+        part = part.strip()
+        if re.fullmatch(r'(?i)PM split ruling \d{4}-\d{2}-\d{2}', part):
+            continue
+        match = _DEP_RE.fullmatch(part)
+        if match:
+            prefix, number, condition = match.groups()
+            refs.append((int(number), _kind_from_condition(condition, prefix)))
+            continue
+        # Older headers append a description to one explicit issue. Never guess
+        # at direction, alternatives, or multiple references in such prose.
+        annotation = re.fullmatch(r'(?i)(?:(pr|pull request|issue)\s+)?#(\d+)\s+([\w ()-]+)', part)
+        if not annotation or re.search(r'(?i)\b(?:blocks?|blocked|depends?|not|unless|or)\b', annotation.group(3)):
+            return None
+        prefix, number, _ = annotation.groups()
+        kind = _kind_from_condition(None, prefix)
+        for candidate, verb_re in _WAKE_KINDS:
+            if verb_re.search(annotation.group(3)):
+                kind = candidate
+                break
+        refs.append((int(number), kind))
+    return refs or None
+
+
 def prose_dependencies(text: str) -> list[tuple[int, str]]:
     """Extract only explicitly stated dependencies, not parent or incidental references."""
     text = re.sub(r'(?i)\b(?:part\s+of|parent|umbrella)\s*:?[ \t]*#\d+', '', text or '')
@@ -1109,8 +1145,8 @@ def native_candidates(issues: list[dict[str, Any]], extra: list[dict[str, Any]])
 
 
 def evaluate_dependency(c: dict[str, Any], cache: dict, offline: bool = False) -> None:
-    issue_body = c.pop('issue_body', '')
-    comment_text = c.pop('comment_text', '')
+    c.pop('issue_body', None)
+    c.pop('comment_text', None)
     # Canonical blockers are authoritative even when an advisory label is missing.
     if str(c.get("blockers") or "").strip().lower() not in {"", "none", "null", "n/a", "[]"}:
         c["blocking_labels"] = sorted(set(c.get("blocking_labels") or []) | {"pm-blocked:dependency"})
@@ -1124,13 +1160,6 @@ def evaluate_dependency(c: dict[str, Any], cache: dict, offline: bool = False) -
         except _NATIVE_ERRORS:
             native = None
         cache[("native", c["issue"])] = native
-        if not parse_dependencies(c.get("blockers", ""), c.get("wake_condition", "")):
-            node = graphql_nodes([int(c["issue"])], comments=True).get(int(c["issue"]))
-            comment_nodes = node.get("comments") if isinstance(node, dict) else None
-            if isinstance(comment_nodes, dict) and isinstance(comment_nodes.get("nodes"), list):
-                comment_text = "\n".join(x.get("body", "") for x in comment_nodes["nodes"] if isinstance(x, dict))
-            else:
-                comment_text = ""
         cache[fresh_done] = True
     elif fresh:
         native = cache.get(("native", c["issue"]))
@@ -1144,18 +1173,13 @@ def evaluate_dependency(c: dict[str, Any], cache: dict, offline: bool = False) -
         c['blocking_labels'] = sorted(set(c.get('blocking_labels') or []) | {'pm-blocked:dependency'})
     if "pm-blocked:dependency" not in c.get("blocking_labels", []):
         return
-    refs = parse_dependencies(c.get("blockers", ""), c.get("wake_condition", ""))
-    malformed = refs is None
-    from_body = False
-    if not refs:
-        refs = prose_dependencies(issue_body + '\n' + comment_text)
-        from_body = bool(refs)
-    if malformed and not refs:
-        c['dependency_reason'] = 'no_dependency_declared'
+    refs = header_dependencies(c.get("blockers", ""))
+    if refs is None:
+        c['dependency_reason'] = 'dependency_parse_error'
         return
-    refs = refs or []
+    refs = [(n, kind) for n, kind in refs if n != c['issue']]
     known = {n for n, _ in refs}
-    refs.extend((n, kind) for n, kind in (native or []) if n not in known)
+    refs.extend((n, kind) for n, kind in (native or []) if n != c['issue'] and n not in known)
     if fresh and cache.get(fresh_done) is True and not cache.get(("fresh_states", int(c.get("issue") or -1))):
         for number, kind in refs:
             cache.pop((number, kind), None)
@@ -1220,8 +1244,6 @@ def evaluate_dependency(c: dict[str, Any], cache: dict, offline: bool = False) -
         c["dependency_reason"] = "LOOKUP_FAILED" if any(item["state"] == "LOOKUP_FAILED" for item in unresolved) else "open_or_unverified_dependency"
     elif set(c["blocking_labels"]) == {"pm-blocked:dependency"}:
         c["dependency_unblocked"] = True
-        if from_body:
-            c["dependency_reason"] = "dependency_resolved_from_body"
     else:
         c["dependency_reason"] = "other_blocking_labels"
 
@@ -1321,28 +1343,13 @@ def _capture_dependencies(issues: list[dict]) -> dict:
 
 
 def _prefetch_dependencies_uncached(issues: list[dict], cache: dict) -> None:
-    missing = []
-    for issue in issues:
-        if 'pm-blocked:dependency' not in issue_holds(issue) or '_dependency_comments' in issue:
-            continue  # already prefetched (fast --check re-evaluates the picked issue per chunk)
-        c = candidate(issue, 'new_issue')
-        if not parse_dependencies(c['blockers'], c['wake_condition']):
-            missing.append(int(issue['number']))
-    for issue in issues:
-        if int(issue['number']) in missing:
-            issue['_dependency_comments'] = ''
-    nodes = graphql_nodes(missing, comments=True)
-    for issue in issues:
-        node = nodes.get(int(issue['number']))
-        if node:
-            issue['_dependency_comments'] = '\n'.join(x.get('body', '') for x in node['comments']['nodes'])
     refs = set()
     for issue in issues:
         c = candidate(issue, classify(issue) or 'new_issue')
         if 'pm-blocked:dependency' not in c['blocking_labels'] and not c['blockers']:
             continue
-        parsed = parse_dependencies(c['blockers'], c['wake_condition']) or prose_dependencies(c['issue_body'] + '\n' + c['comment_text'])
-        refs.update(parsed)
+        parsed = header_dependencies(c['blockers'])
+        refs.update((n, kind) for n, kind in (parsed or []) if n != c['issue'])
     states = graphql_nodes(sorted({n for n, _ in refs}))
     for number, kind in refs:
         node = states.get(number)
@@ -1807,20 +1814,15 @@ def node_satisfied(node: dict | None, kind: str) -> bool:
 
 
 def declared_deps(node: dict | None) -> list[tuple[int, str]]:
-    """Declared blockers of an OPEN issue node, mirroring evaluate_dependency() (structured
-    `blockers:` or a normalized dependency hold; prose body fallback). Comments are not read
-    for transitive nodes. PRs and closed nodes are leaves."""
+    """Return header and fetched native blockers of an open issue, never prose."""
     if not node or node["is_pr"] or node["state"] != "OPEN" or node_satisfied(node, "default"):
         return []
     body = node["body"]
-    dependency_hold = "pm-blocked:dependency" in issue_holds(node)
-    blockers = ready_pool_value(body, "blockers")
-    if blockers.strip().lower() in NONE_VALUES and not dependency_hold:
-        return []
-    refs = parse_dependencies(blockers, ready_pool_value(body, "wake_condition"))
-    if not refs and dependency_hold:
-        refs = prose_dependencies(body)
-    return refs or []
+    refs = header_dependencies(ready_pool_value(body, "blockers"))
+    if refs is None:
+        raise ValueError("invalid transitive dependency header")
+    refs += node.get("_native_dependencies", [])
+    return list(dict.fromkeys((n, kind) for n, kind in refs if n != node.get('number')))
 
 
 def fetch_dependency_graph(gated: list[dict[str, Any]], max_depth: int = DEP_HELL_MAX_DEPTH
@@ -1838,8 +1840,29 @@ def fetch_dependency_graph(gated: list[dict[str, Any]], max_depth: int = DEP_HEL
         failures += f
         nodes.update(got)
         frontier = set()
+        transitive = [n for n in todo if n not in gated_edges and isinstance(nodes.get(n), dict)
+                      and not nodes[n]['is_pr'] and nodes[n]['state'] == 'OPEN']
+        native = {}
+        for start in range(0, len(transitive), 50):
+            batch = transitive[start:start + 50]
+            try:
+                native.update(_prefetch_native_batch(batch))
+            except _NATIVE_ERRORS:
+                native.update({n: None for n in batch})
         for n in todo:
-            deps = gated_edges[n] if n in gated_edges else declared_deps(nodes.get(n))
+            if n in transitive:
+                refs = native.get(n)
+                if refs is None:
+                    failures += 1
+                    nodes[n]['_dependency_error'] = True
+                    continue
+                nodes[n]['_native_dependencies'] = refs
+            try:
+                deps = gated_edges[n] if n in gated_edges else declared_deps(nodes.get(n))
+            except (ValueError, TypeError):
+                failures += 1
+                nodes[n]['_dependency_error'] = True
+                continue
             frontier.update(d for d, _ in deps if d not in nodes)
     return nodes, failures
 
@@ -1847,6 +1870,8 @@ def fetch_dependency_graph(gated: list[dict[str, Any]], max_depth: int = DEP_HEL
 def _open_edges(n: int, nodes: dict, gated_edges: dict) -> list[int]:
     if n in gated_edges:
         return [d for d, _ in gated_edges[n]]
+    if (nodes.get(n) or {}).get('_dependency_error'):
+        return []
     return [d for d, k in declared_deps(nodes.get(n)) if not node_satisfied(nodes.get(d), k)]
 
 
@@ -2130,7 +2155,7 @@ def _dep_hell_selftest() -> None:
     def fake_details(nums):
         calls.append(list(nums))
         return {n: nodes.get(n) for n in nums}, 0
-    with patch_attr("graphql_details", fake_details):
+    with patch_attr("graphql_details", fake_details), patch_attr("_prefetch_native_batch", lambda nums: {n: [] for n in nums}):
         got, failures = fetch_dependency_graph([gated[0], gated[1]])
     assert failures == 0 and {101, 102, 201, 202, 203} <= set(got) and len(calls) <= 4
     assert sum(len(c) for c in calls) == len({n for c in calls for n in c}), "nodes fetched once"
@@ -2175,12 +2200,10 @@ def selftest() -> int:
     assert prose_dependencies('parent #99; umbrella #98; Part of #97') == []
     assert prose_dependencies('after #10 merges') == [(10, 'closed')]
     for state, expected in [('CLOSED', True), ('OPEN', False)]:
-        c = {'blocking_labels': ['pm-blocked:dependency'], 'blockers': '', 'wake_condition': '', 'issue_body': 'blocked by #10'}
-        evaluate_dependency(c, {(10, 'closed'): (expected, state)})
+        c = {'issue': 99, 'blocking_labels': ['pm-blocked:dependency'], 'blockers': '#10 closed', 'issue_body': '#99 blocks #10'}
+        evaluate_dependency(c, {('native', 99): [], (10, 'closed'): (expected, state)})
         assert bool(c.get('dependency_unblocked')) == expected
-        if expected:
-            assert c['dependency_reason'] == 'dependency_resolved_from_body'
-        else:
+        if not expected:
             assert c['open_dependencies'][0]['number'] == 10
     external = {'blocking_labels': ['pm-blocked:external'], 'issue_body': 'blocked on #10'}
     evaluate_dependency(external, {})
@@ -2188,46 +2211,22 @@ def selftest() -> int:
     assert parse_dependencies('', 'Blocked on #10 closed') == [(10, 'closed')]
     issue = {'number': 1, 'body': 'Related #99', 'labels': ['P1', 'pm-blocked:dependency']}
     assert not candidate(issue, 'new_issue')['wake_condition']
-    states = {
-        10: {'state': 'closed', 'state_reason': 'completed'},
-        11: {'state': 'open', 'state_reason': None},
-        12: {'state': 'closed', 'state_reason': 'not_planned'},
-        13: {'state': 'closed', 'pull_request': {}},
-        14: {'state': 'closed', 'pull_request': {}},
-        15: {'state': 'bad'},
-    }
-    real_run = subprocess.run
-    def stub(cmd, **kwargs):
-        if any(str(part).endswith("validate-issue-contract-ledger.py") for part in cmd):
-            return real_run(cmd, **kwargs)
-        if cmd[1] == 'api':
-            number = int(cmd[-1].split('/')[-1])
-            if number == 16:
-                raise OSError('unavailable')
-            data = {'data': {'repository': {f'i{number}': states[number]}}}
-        else:
-            number = int(cmd[3])
-            data = {'state': 'MERGED' if number == 13 else 'CLOSED', 'mergedAt': '2026-01-01T00:00:00Z' if number == 13 else None}
-        return subprocess.CompletedProcess(cmd, 0, json.dumps(data), '')
-    with patch('subprocess.run', side_effect=stub):
-        def check(text):
-            c = {'blocking_labels': ['pm-blocked:dependency'], 'blockers': '', 'wake_condition': text}
-            evaluate_dependency(c, {})
-            return c
-        assert check('#10 closed').get('dependency_unblocked')
-        assert check('#10 completed').get('dependency_unblocked')
-        assert not check('#11 closed').get('dependency_unblocked')
-        assert check('#12 closed').get('dependency_unblocked')
-        assert not check('#12 completed').get('dependency_unblocked')
-        assert check('PR #13 merges').get('dependency_unblocked')
-        assert not check('PR #14 merged').get('dependency_unblocked')
-        assert check('#14 closed').get('dependency_unblocked')
-        assert check('#15 closed')['open_dependencies'][0]['state'] == 'LOOKUP_FAILED'
-        assert check('#16 closed')['open_dependencies'][0]['state'] == 'LOOKUP_FAILED'
-        issues = [{'number': 1, 'labels': ['P0', 'pm-blocked:dependency'], 'body': '<!-- ready-pool:\nblockers: #11\n-->'}, {'number': 2, 'labels': ['P1', 'status:todo'], 'body': ''}]
-        assert rank_candidates(issues) == [], "incomplete contracts cannot become picks"
-        assert rank_candidates(issues, rework_only=True) == []
-        assert rank_candidates([]) == []
+    assert dependency_satisfaction({'state': 'CLOSED'}) == (True, 'CLOSED')
+    assert dependency_satisfaction({'state': 'bad'}) == (False, 'LOOKUP_FAILED')
+    assert dependency_satisfaction({'state': 'MERGED', 'mergedAt': '2026-01-01T00:00:00Z'}) == (True, 'MERGED')
+    assert dependency_satisfaction({'state': 'CLOSED', 'mergedAt': None}) == (False, 'CLOSED')
+    for text, result in [('#10 closed', (True, 'CLOSED')), ('#11 closed', (False, 'OPEN')),
+                         ('PR #13 merges', (True, 'MERGED')), ('#15 closed', (False, 'LOOKUP_FAILED'))]:
+        number, kind = header_dependencies(text)[0]
+        c = {'issue': 99, 'blocking_labels': ['pm-blocked:dependency'], 'blockers': text}
+        evaluate_dependency(c, {('native', 99): [], (number, kind): result})
+        assert bool(c.get('dependency_unblocked')) == result[0]
+        if not result[0]:
+            assert c['open_dependencies'][0]['state'] == result[1]
+    issues = [{'number': 1, 'labels': ['P0', 'pm-blocked:dependency'], 'body': '<!-- ready-pool:\nblockers: #11\n-->'}, {'number': 2, 'labels': ['P1', 'status:todo'], 'body': ''}]
+    assert rank_candidates(issues, offline=True) == [], "incomplete contracts cannot become picks"
+    assert rank_candidates(issues, rework_only=True, offline=True) == []
+    assert rank_candidates([], offline=True) == []
     _dep_hell_selftest()
     print('selftest: PASS (dependency parsing + dependency hell: cycle, deep, stale root, external root, dead root, fanout, aged, depth bound, batched fetch, obligation sync)')
     return 0

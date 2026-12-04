@@ -1334,7 +1334,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-issue-triage",
-      "sha256": "44e53adeb7fbe8ad090b45839850a92f8d510d66bdbf3b75ed84de025cc29db3",
+      "sha256": "5fe37103012e80de615d3451c67083c02c32aa213de805f8ad44e38bb401d6a8",
       "source_path": "claude/scripts/ready_pool_select.py"
     },
     {
@@ -1460,7 +1460,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-issue-triage-tests",
-      "sha256": "eb071beef02fcf03e86c90b57d15495c04726b93bf7ceb51a4f2a9dd50a2df56",
+      "sha256": "384e60cad4078cfe9ef5d870b444a2a5b86b7abd9430d9e46d8922dfd020705a",
       "source_path": "claude/scripts/test_ready_pool_select.py"
     },
     {

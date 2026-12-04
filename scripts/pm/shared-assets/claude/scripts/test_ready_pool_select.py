@@ -53,7 +53,7 @@ def issue(n, labels, created="2026-10-01T00:00:00Z", body=""):
 
 
 class HoldCompatibilityTests(unittest.TestCase):
-    def test_transitive_prose_discovery_for_all_hold_forms(self):
+    def test_transitive_header_and_native_discovery_for_all_hold_forms(self):
         forms = (
             (["pm-blocked:dependency"], ""),
             (["sub:waiting-on-issue"], ""),
@@ -63,17 +63,22 @@ class HoldCompatibilityTests(unittest.TestCase):
         for labels, header in forms:
             with self.subTest(labels=labels, header=header):
                 node = {"number": 902, "is_pr": False, "state": "OPEN", "merged_at": None,
-                        "labels": labels, "body": f"<!-- ready-pool:\n{header}-->\nBlocked by #903"}
-                self.assertEqual(rps.declared_deps(node), [(903, "default")])
+                        "labels": labels, "body": f"<!-- ready-pool:\n{header}blockers: #903\n-->\n#902 blocks #999"}
+                with patch.object(rps, 'node_satisfied', return_value=False):
+                    self.assertEqual(rps.declared_deps(node), [(903, "default")])
                 leaf = {"number": 903, "is_pr": False, "state": "OPEN", "merged_at": None,
                         "labels": [], "body": ""}
                 root = {"number": 901, "is_pr": False, "state": "OPEN", "merged_at": None,
                         "labels": [], "body": ""}
                 all_nodes = {901: root, 902: node, 903: leaf}
-                with patch.object(rps, "graphql_details", side_effect=lambda nums: ({n: all_nodes[n] for n in nums}, 0)):
+                with (patch.object(rps, "graphql_details", side_effect=lambda nums: ({n: all_nodes[n] for n in nums}, 0)),
+                      patch.object(rps, '_prefetch_native_batch', side_effect=lambda nums: {n: ([(904, 'default')] if n == 902 else []) for n in nums}),
+                      patch.object(rps, 'node_satisfied', return_value=False)):
+                    all_nodes[904] = {**leaf, 'number': 904}
                     graph, failures = rps.fetch_dependency_graph([{"issue": 901, "open_dependencies": [{"number": 902, "kind": "default"}]}])
                 self.assertEqual(failures, 0)
                 self.assertIn(903, graph)
+                self.assertIn(904, graph)
 
     def test_native_lookup_failure_does_not_clear_resolved_header(self):
         for native in (None, []):
@@ -169,6 +174,12 @@ class DispatchContentTests(unittest.TestCase):
 
 
 class RankTests(unittest.TestCase):
+    def setUp(self):
+        for p in (patch.object(rps, 'prefetch_dependencies'),
+                  patch.object(rps, 'native_dependencies', return_value=[])):
+            p.start()
+            self.addCleanup(p.stop)
+
     def test_priority_beats_class_and_age(self):
         issues = [
             issue(1, ["P2", "status:qa-rework"], "2026-01-01T00:00:00Z"),  # old P2 rework
@@ -180,7 +191,7 @@ class RankTests(unittest.TestCase):
     def test_tie_rework_before_new_then_age(self):
         issues = [
             issue(10, ["P1", "status:todo"], "2026-09-01T00:00:00Z"),
-            issue(11, ["P1", "pm-state:qa-failed-rework"], "2026-10-25T00:00:00Z"),
+            issue(11, ["P1", "status:todo", "pm-state:qa-failed-rework"], "2026-10-25T00:00:00Z"),
             issue(12, ["P1", "status:todo"], "2026-08-01T00:00:00Z"),
         ]
         self.assertEqual([c["issue"] for c in rps.rank_candidates(issues)], [11, 12, 10])
@@ -212,7 +223,7 @@ class RankTests(unittest.TestCase):
 
     def test_rework_only_and_extra_rows(self):
         issues = [issue(50, ["P0", "status:todo"]), issue(51, ["P2", "status:qa-rework"]),
-                  issue(52, ["P1"])]  # live source for the unlabelled explicit rework lane
+                  issue(52, ["P1", "status:todo"])]  # eligible source for the explicit rework lane
         extra = [{"issue": 52, "class": "rework", "priority": "P1", "pr": 900}]
         ranked = rps.rank_candidates(issues, extra, rework_only=True)
         self.assertEqual([c["issue"] for c in ranked], [52, 51])
@@ -255,6 +266,9 @@ class GatedDependencyTests(unittest.TestCase):
                 return real_run(cmd, **kwargs)
             return subprocess.CompletedProcess([], 0, json.dumps({"state": "open"}), "")
         for p in (patch.object(rps, "load_open_prs", return_value=[]),
+                  patch.object(rps, 'prefetch_dependencies'),
+                  patch.object(rps, 'native_dependencies', return_value=[]),
+                  patch.object(rps, 'graphql_nodes', side_effect=lambda nums, **kw: {n: {'state': 'OPEN'} for n in nums}),
                   patch.object(rps.subprocess, "run", side_effect=lookup)):
             p.start()
             self.addCleanup(p.stop)
@@ -327,6 +341,36 @@ class InversionTests(unittest.TestCase):
         self.assertEqual(rps.priority_inversions(slots, {}, ranked), [])
 
 
+class AuthoritativeDependencyTests(unittest.TestCase):
+    def test_self_reference_excluded_from_header_and_native(self):
+        c = {'issue': 15700, 'blockers': '#15700, #15685',
+             'blocking_labels': ['pm-blocked:dependency'],
+             'comment_text': '#15456 is now linked as blocked by #15700'}
+        cache = {('native', 15700): [(15700, 'default'), (15685, 'default')],
+                 (15685, 'default'): (True, 'CLOSED'), ('state', 15685): 'CLOSED'}
+        rps.evaluate_dependency(c, cache)
+        self.assertEqual(c['dependencies'], [{'number': 15685, 'kind': 'default'}])
+        self.assertTrue(c['dependency_unblocked'])
+
+    def test_comment_a_blocked_by_b_is_not_authoritative(self):
+        c = {'issue': 101, 'blockers': 'none', 'blocking_labels': ['pm-blocked:dependency'],
+             'comment_text': '#101 blocked by #102'}
+        rps.evaluate_dependency(c, {('native', 101): []})
+        self.assertEqual(c['dependency_reason'], 'no_dependency_declared')
+        self.assertNotIn('dependencies', c)
+        self.assertTrue(rps.is_gated(c))
+
+    def test_transitive_parse_failure_marks_graph_incomplete(self):
+        nodes = {101: {'number': 101, 'is_pr': False, 'state': 'OPEN', 'body': '', 'labels': []},
+                 102: {'number': 102, 'is_pr': False, 'state': 'OPEN', 'body': '<!-- ready-pool:\\nblockers: unknown\\n-->'.replace('\\n', '\n'), 'labels': []}}
+        with (patch.object(rps, 'graphql_details', side_effect=lambda nums: ({n: nodes[n] for n in nums}, 0)),
+              patch.object(rps, '_prefetch_native_batch', side_effect=lambda nums: {n: [] for n in nums}),
+              patch.object(rps, 'node_satisfied', return_value=False)):
+            graph, failures = rps.fetch_dependency_graph([{'issue': 101, 'open_dependencies': [{'number': 102, 'kind': 'default'}]}])
+        self.assertEqual(failures, 1)
+        self.assertTrue(graph[102]['_dependency_error'])
+
+
 class ParseDependenciesTests(unittest.TestCase):
     """Regression tests for the two defects that gated 27 issues as `unparsed_wake_condition`.
 
@@ -340,9 +384,12 @@ class ParseDependenciesTests(unittest.TestCase):
         self.assertEqual(rps.parse_dependencies("#12773", "Merge of #12773"), [(12773, "default")])
 
     def test_prose_blocker_yields_its_references(self):
-        refs = rps.parse_dependencies(
-            "#11785 slice A merged; #11891 billing design (CTO review)", "")
+        text = "#11785 slice A merged; #11891 billing design (CTO review)"
+        refs = rps.parse_dependencies(text, "")
         self.assertEqual(refs, [(11785, "merge"), (11891, "default")])
+        self.assertEqual(rps.header_dependencies(text), refs)
+        self.assertIsNone(rps.header_dependencies('#101 blocked by #102'))
+        self.assertIsNone(rps.header_dependencies('#101 blocks #102'))
 
     def test_parent_umbrella_ref_is_context_not_dependency(self):
         refs = rps.parse_dependencies(
@@ -375,13 +422,19 @@ class ShippedProseWakeCaseTests(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
 
-    def test_12362_shape_is_evaluated_not_unparsed(self):
-        c = {"blockers": "PR #12507 (Part of #12504) merge; PM split ruling 2026-11-02",
+    def test_shipped_header_remains_parseable(self):
+        c = {"issue": 12362, "blockers": "PR #12507 (Part of #12504) merge; PM split ruling 2026-11-02",
              "wake_condition": "#12507 server-fencing gate ACTIVATED",
              "blocking_labels": ["pm-blocked:dependency"]}
-        rps.evaluate_dependency(c, {})
-        self.assertNotEqual(c.get("dependency_reason"), "unparsed_wake_condition")
-        self.assertEqual([d["number"] for d in c["dependencies"]], [12507])
+        rps.evaluate_dependency(c, {('native', 12362): [], (12507, 'merge'): (False, 'OPEN')})
+        self.assertEqual([d['number'] for d in c['dependencies']], [12507])
+
+    def test_unparseable_header_fails_closed(self):
+        c = {"issue": 12362, "blockers": "#12507; unknown blocker",
+             "blocking_labels": ["pm-blocked:dependency"]}
+        rps.evaluate_dependency(c, {('native', 12362): []})
+        self.assertEqual(c.get("dependency_reason"), "dependency_parse_error")
+        self.assertTrue(rps.is_gated(c))
 
 
 class IssueLabelCompatibilityTests(unittest.TestCase):
