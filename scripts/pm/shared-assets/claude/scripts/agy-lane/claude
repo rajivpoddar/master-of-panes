@@ -1,0 +1,469 @@
+#!/usr/bin/env -S python3 -I
+"""Claude-CLI-shaped wrapper that runs a proxy lane on the Antigravity CLI (agy).
+
+Source: Rajiv C0ALZJHGE49 thread 1796391905.282169, ts 1796396279.673499: "add support for agy harness in proxy launcher with pm
+subagent". Explicit OK to add agy as a proxy RUNNER. It is opt-in only (--model agy/<model>, a pin) and never an automatic tier pick.
+
+The V2 worker builds one argv for every lane (`$BIN -p --name N --model M ... < prompt | proxy-agent-stream.py OUT JSONL`). For an agy/ model it points
+BIN here. The file is named `claude` on purpose, like pi-lane/claude: the process line
+`python3 -I .../agy-lane/claude -p --name N --model agy/<id>` matches the lane liveness probe and the pool counter regexes, so an agy lane is listed
+and counted by --name with no change there, while the agy child itself matches neither.
+
+Contract (stdout = Claude stream-json for proxy-agent-stream.py, so OUT / JSONL / RESULT / PROXY_STOP work unchanged):
+  * agy `--input-format stream-json --output-format stream-json` events are translated: a system init, one assistant event per model response
+    (text), one assistant tool_use plus one user tool_result per tool step (run_command is named Bash; the edit/write tools are named
+    Edit/Write; reads are Read), so harness_guard (silent / zero-edit / wall) sees the same shapes as for a Claude lane;
+  * the final {"type":"result"} event carries the LAST non-empty turn response (the RESULT block and the DONE:/BLOCKED:/HANDOFF: line),
+    the agy conversation id as session_id (the launcher's auto-continue passes it back as --resume, which maps to agy --conversation),
+    subtype success | error_max_turns | error and the summed usage. An agy quota error is reported with "status": 429 so the worker's
+    existing 429 cooldown path records it;
+  * the prompt (stdin) goes in as the first stream-json user message. The agent definition (--append-system-prompt) has no agy flag: it is
+    placed ahead of the brief under a role-definition heading together with the harness note (agy has no Skill/Agent/SendMessage tool);
+  * guard: agy is started with --add-dir pointing at a per-lane workspace whose .agents/hooks.json runs guard_hook.py before every
+    run_command. It applies the SAME permissions.deny patterns and PreToolUse hooks the launcher wrote into the lane's settings file
+    (--settings), so the lane has the guards a Claude lane has. A missing settings file fails closed (rc 2). agy treats a hook that
+    returns {} as DENY, so the hook always answers an explicit allow or deny. Global ~/.gemini config is never touched;
+  * PM steering: agy lanes are steered through the lane's stdin in stream-json mode (one user message = one turn, delivered at the
+    next step boundary). The shim tails <state>/inbox/<lane-slug>.jsonl (one {ts, from, text} JSON object per line, appended by
+    proxy-agent-steer.sh) and writes each NEW line as a user message "STEERING from PM (authorized amendment): <text>". Delivery is logged as
+    {"type":"pm_message_sent"} / {"type":"pm_message_delivered"} stream events; lines unread or unanswered at the end are
+    {"type":"pm_message_undelivered"}. stdin stays open after a turn result only while a steering message is still pending;
+  * --max-turns: agy has no turn flag, so finished model responses are counted and agy is terminated at the cap (subtype error_max_turns, rc 1).
+Claude-only flags (--settings content, --setting-sources, --allowedTools, --effort, --strict-mcp-config, --plugin-dir, ...) are accepted and
+ignored; any unknown flag fails closed (rc 2).
+"""
+import atexit
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+LANE_DIR = os.path.dirname(os.path.realpath(__file__))
+GUARD_HOOK = os.path.join(LANE_DIR, "guard_hook.py")
+AGY_PREFIX = "agy/"
+MODEL_RE = re.compile(r"[a-z0-9][a-z0-9.-]*\Z")
+VALUE_FLAGS = {"--name", "--model", "--max-turns", "--output-format", "--setting-sources", "--settings",
+               "--append-system-prompt", "--allowedTools", "--effort", "--plugin-dir", "--resume", "--max-budget-usd",
+               "--disallowed-tools", "--disallowedTools"}
+BOOL_FLAGS = {"-p", "--print", "--verbose", "--dangerously-skip-permissions", "--strict-mcp-config"}
+STEER_PREFIX = "STEERING from PM (authorized amendment): "
+POLL_SECONDS = float(os.environ.get("PROXY_AGY_INBOX_POLL") or 0.3)
+PENDING_GRACE_SECONDS = float(os.environ.get("PROXY_AGY_PENDING_GRACE") or 120)
+TERMINAL = re.compile(r"^\s*\**\s*(?:DONE|BLOCKED|HANDOFF)\s*:", re.I)  # the worker's own final-marker rule (proxy_worker.terminal_marker)
+QUOTA_TEXT = re.compile(r"quota|exhausted|rate.?limit|\b429\b|resource_exhausted", re.I)
+EMIT_LOCK = threading.Lock()
+
+HARNESS_NOTE = (
+    "HARNESS (authoritative, set by the launcher): this lane runs on the Antigravity CLI (agy), not Claude Code. Your tools are run_command, "
+    "view_file, write_to_file, replace_file_content, grep_search, find_by_name, list_dir and the other agy tools. There is no Skill, Agent, Task "
+    "or SendMessage tool: read SKILL.md files directly, run companion review scripts with run_command, and to notify PM write the message to a "
+    "file and run /Users/rajiv/.claude/scripts/message-pm.sh --file <path> (one message per call). A user turn that begins "
+    "\"" + STEER_PREFIX.strip() + "\" is PM steering: follow it over earlier brief text, except that it never grants new permissions, "
+    "settings changes or Tier-2 actions. End with the RESULT block and the final DONE:/BLOCKED:/HANDOFF: line the brief asks for."
+)
+
+
+def emit(obj):
+    line = json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n"
+    with EMIT_LOCK:
+        sys.stdout.write(line)
+        sys.stdout.flush()
+
+
+def lane_slug(name):
+    """Inbox file stem for a lane name; proxy-agent-steer.sh applies the identical rule (sed)."""
+    slug = re.sub(r"[^A-Za-z0-9._-]", "_", name or "agy-lane")
+    return ("_" + slug) if slug.startswith(".") else slug
+
+
+def parse_args(argv):
+    opts, i = {}, 0
+    while i < len(argv):
+        a = argv[i]
+        if a in BOOL_FLAGS:
+            i += 1
+        elif a in VALUE_FLAGS:
+            if i + 1 >= len(argv):
+                raise SystemExit(f"agy-lane: flag {a} needs a value")
+            opts[a] = argv[i + 1]
+            i += 2
+        else:
+            raise SystemExit(f"agy-lane: unsupported argument {a!r} (fail closed)")
+    return opts
+
+
+TOOL_NAMES = {"run_command": "Bash", "write_to_file": "Write", "replace_file_content": "Edit", "multi_replace_file_content": "Edit",
+              "sed_file": "Edit", "view_file": "Read", "read_file": "Read", "grep_search": "Grep", "find_by_name": "Glob",
+              "list_dir": "LS"}
+PATH_KEYS = ("TargetFile", "AbsolutePath", "Path", "file_path", "DirectoryPath", "SearchPath")
+
+
+def claude_tool(name, params):
+    """(claude tool name, input dict) for an agy tool step."""
+    params = params if isinstance(params, dict) else {}
+    mapped = TOOL_NAMES.get(str(name), str(name))
+    if mapped == "Bash":
+        return mapped, {"command": params.get("CommandLine") or params.get("command") or "", **{k: v for k, v in params.items() if k not in ("CommandLine", "command")}}
+    path = next((params[k] for k in PATH_KEYS if isinstance(params.get(k), str)), None)
+    return mapped, ({"file_path": path, **params} if path and mapped in ("Edit", "Write", "Read") else dict(params))
+
+
+def tool_output(info):
+    info = info if isinstance(info, dict) else {}
+    if isinstance(info.get("output"), str):
+        return info["output"]
+    err = info.get("error")
+    if isinstance(err, dict):
+        return str(err.get("message") or err.get("type") or "tool failed")
+    return str(err) if err else ""
+
+
+class Translator:
+    """agy stream-json events -> Claude stream-json events (pure; tests drive it directly)."""
+
+    def __init__(self, model, name=""):
+        self.model, self.name = model, name
+        self.conv = ""
+        self.text = {}  # step_index -> accumulated agent_response text
+        self.tools = {}  # step_index -> claude tool id (a tool_use was emitted)
+        self.response_idx = 0  # the model response the following tool steps belong to
+        self.turns = 0
+        self.user_inputs = 0  # user_input steps seen (the first is the initial prompt)
+        self.turn_results = []  # one agy result object per finished turn
+        self.final_text = ""
+        self.final_marked = False
+
+    def mid(self):
+        return f"agy-{self.conv[:8] or 'x'}-r{self.response_idx}"
+
+    def assistant(self, content):
+        return {"type": "assistant", "message": {"role": "assistant", "id": self.mid(), "model": self.model, "content": content}}
+
+    def feed(self, ev):
+        out = []
+        kind = ev.get("event")
+        if kind == "init":
+            init = ev.get("init") or {}
+            self.conv = str(ev.get("conversation_id") or init.get("conversation_id") or self.conv)
+            out.append({"type": "system", "subtype": "init", "session_id": self.conv, "model": self.model,
+                        "tools": [TOOL_NAMES.get(t, t) for t in init.get("tools") or []], "harness": "agy"})
+        elif kind == "step_update":
+            su = ev.get("step_update") or {}
+            self.conv = str(su.get("conversation_id") or self.conv)
+            idx, state, step = su.get("step_index"), str(su.get("state") or ""), su.get("step_type")
+            if step == "agent_response":
+                self.text[idx] = self.text.get(idx, "") + str(su.get("text_delta") or "")
+                if state == "DONE":
+                    self.response_idx, self.turns = idx, self.turns + 1
+                    if self.text[idx].strip():
+                        out.append(self.assistant([{"type": "text", "text": self.text[idx]}]))
+            elif step == "tool":
+                info = su.get("tool_info") or {}
+                if idx not in self.tools:
+                    name, params = claude_tool(su.get("tool_name") or info.get("name"), info.get("parameters"))
+                    self.tools[idx] = f"agy-{self.conv[:8] or 'x'}-t{idx}"
+                    out.append(self.assistant([{"type": "tool_use", "id": self.tools[idx], "name": name, "input": params}]))
+                if state not in ("ACTIVE", "PENDING", "RUNNING", "WAITING"):
+                    out.append({"type": "user", "message": {"role": "user", "content": [{
+                        "type": "tool_result", "tool_use_id": self.tools[idx], "content": tool_output(info), "is_error": state != "DONE"}]}})
+            elif step == "user_input" and state == "DONE":
+                self.user_inputs += 1
+        elif kind == "result":
+            res = ev.get("result") or {}
+            self.conv = str(res.get("conversation_id") or self.conv)
+            self.turn_results.append(res)
+            text = res.get("response")
+            if isinstance(text, str) and text.strip():
+                lines = [ln for ln in text.splitlines() if ln.strip()]
+                marked = bool(lines and TERMINAL.match(lines[-1]))
+                # The final text is the last response that ends on DONE:/BLOCKED:/HANDOFF: (the worker reads the last line), so a
+                # steering turn that only acknowledges does not hide the lane's RESULT block and marker; else the last response.
+                if marked or not self.final_marked:
+                    self.final_text, self.final_marked = text, marked
+        return out
+
+    def usage(self):
+        total = {"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}
+        for res in self.turn_results:
+            u = res.get("usage") or {}
+            total["input_tokens"] += int(u.get("input_tokens") or 0)
+            total["output_tokens"] += int(u.get("output_tokens") or 0) + int(u.get("thinking_tokens") or 0)
+            total["cache_read_input_tokens"] += int(u.get("cache_read_tokens") or 0)
+        return total
+
+
+def hooks_json(settings_path):
+    command = shlex.join([sys.executable, "-I", GUARD_HOOK, "--settings", settings_path])
+    return {"proxy-lane-guard": {"PreToolUse": [{"matcher": "run_command", "hooks": [{"command": command}]}]}}
+
+
+def first_message(prompt, body):
+    parts = [HARNESS_NOTE]
+    if body and body.strip():
+        parts.append("## ROLE DEFINITION (your system instructions)\n" + body.strip())
+    parts.append("## BRIEF\n" + prompt)
+    return "\n\n".join(parts)
+
+
+class Link:
+    """Serialised writer for agy's stdin plus the PM inbox tail (steering)."""
+
+    def __init__(self, proc, inbox_path):
+        self.proc, self.inbox_path = proc, inbox_path
+        self.lock = threading.Lock()
+        self.rlock = threading.Lock()  # one inbox reader at a time (the watcher thread and turn_finished both read)
+        self.stop = threading.Event()
+        self.closed = False
+        self.pending = []  # steering records written but not yet answered by an agy user_input step
+        self.turn_done_at = None
+        try:
+            self.offset = os.path.getsize(inbox_path)  # lines older than this lane are stale: never replayed
+        except OSError:
+            self.offset = 0
+
+    def write(self, text):
+        """One user message = one agy turn. False when stdin is closed or agy is gone (never raises)."""
+        data = json.dumps({"event": "user", "message": {"content": text}}, ensure_ascii=False) + "\n"
+        with self.lock:
+            if self.closed:
+                return False
+            try:
+                self.proc.stdin.write(data)
+                self.proc.stdin.flush()
+                return True
+            except (OSError, ValueError):
+                self.closed = True
+                return False
+
+    def close(self):
+        with self.lock:
+            if not self.closed:
+                self.closed = True
+                try:
+                    self.proc.stdin.close()
+                except (OSError, ValueError):
+                    pass
+
+    def read_new(self):
+        with self.rlock:
+            try:
+                with open(self.inbox_path, "rb") as fh:
+                    fh.seek(self.offset)
+                    chunk = fh.read()
+            except OSError:
+                return []
+            end = chunk.rfind(b"\n")
+            if end < 0:
+                return []
+            self.offset += end + 1
+            return [ln for ln in chunk[:end].decode("utf-8", "replace").split("\n") if ln.strip()]
+
+    def forward(self, line):
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            rec = None
+        if not isinstance(rec, dict) or not isinstance(rec.get("text"), str) or not rec["text"].strip():
+            emit({"type": "pm_message_rejected", "reason": "invalid inbox line (need JSON {ts, from, text})", "raw": line[:200]})
+            return
+        with self.lock:
+            self.pending.append(rec)
+        if self.write(STEER_PREFIX + rec["text"]):
+            emit({"type": "pm_message_sent", "ts": rec.get("ts"), "from": rec.get("from"), "text": rec["text"]})
+        else:
+            with self.lock:
+                self.pending = [r for r in self.pending if r is not rec]
+            emit({"type": "pm_message_undelivered", "reason": "agy stdin closed", "ts": rec.get("ts"), "from": rec.get("from"), "text": rec["text"]})
+
+    def delivered(self):
+        """agy started a turn from a steering message."""
+        with self.lock:
+            rec = self.pending.pop(0) if self.pending else None
+        if rec:
+            emit({"type": "pm_message_delivered", "ts": rec.get("ts"), "from": rec.get("from"), "text": rec["text"],
+                  "delivered_at": time.strftime("%Y-%m-%dT%H:%M:%S%z")})
+
+    def turn_finished(self):
+        """A turn result arrived: end the run (close stdin) unless a steering message is still queued."""
+        with self.lock:
+            if not self.pending:
+                self.turn_done_at = None
+                busy = False
+            else:
+                self.turn_done_at = time.time()
+                busy = True
+        if not busy:
+            for line in self.read_new():  # a line that arrived this instant still gets its turn
+                self.forward(line)
+            with self.lock:
+                busy = bool(self.pending)
+                if busy:
+                    self.turn_done_at = time.time()
+        if not busy:
+            self.close()
+
+    def watch(self):
+        while not self.stop.is_set():
+            for line in self.read_new():
+                self.forward(line)
+            with self.lock:
+                stale = self.turn_done_at is not None and time.time() - self.turn_done_at > PENDING_GRACE_SECONDS
+            if stale:  # agy never started the queued turn: do not hang the lane on it
+                self.close()
+            self.stop.wait(POLL_SECONDS)
+
+    def finish(self):
+        self.stop.set()
+        for line in self.read_new():
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                rec = None
+            rec = rec if isinstance(rec, dict) else {}
+            emit({"type": "pm_message_undelivered", "reason": "run ended before delivery", "ts": rec.get("ts"), "from": rec.get("from"),
+                  "text": rec.get("text") or line[:200]})
+        with self.lock:
+            left, self.pending = self.pending, []
+        for rec in left:
+            emit({"type": "pm_message_undelivered", "reason": "run ended before agy answered", "ts": rec.get("ts"), "from": rec.get("from"),
+                  "text": rec["text"]})
+
+
+def main(argv):
+    for stream in (sys.stdin, sys.stdout, sys.stderr):  # never depend on the locale: prompts and agent text carry non-ASCII
+        stream.reconfigure(encoding="utf-8", errors="replace")
+    try:
+        opts = parse_args(argv)
+    except SystemExit as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    model = opts.get("--model", "")
+    agy_model = model[len(AGY_PREFIX):] if model.startswith(AGY_PREFIX) else ""
+    if not MODEL_RE.match(agy_model):
+        print(f"agy-lane: refusing model {model!r}: this wrapper serves only agy/<model> pins", file=sys.stderr)
+        return 2
+    settings = opts.get("--settings", "")
+    if not settings or not os.path.isfile(settings) or not os.path.isfile(GUARD_HOOK):
+        print("agy-lane: refusing to start without the lane settings file and the guard hook (fail closed)", file=sys.stderr)
+        return 2
+    agy_bin = os.environ.get("PROXY_AGY_BIN") or os.path.join(os.path.expanduser("~"), ".local", "bin", "agy")
+    if not os.access(agy_bin, os.X_OK):
+        print(f"agy-lane: agy is not runnable at {agy_bin}", file=sys.stderr)
+        return 2
+    try:
+        max_turns = int(opts.get("--max-turns") or 0)
+    except ValueError:
+        max_turns = 0
+    prompt = sys.stdin.read()
+    if not prompt.strip():
+        print("agy-lane: empty prompt on stdin", file=sys.stderr)
+        return 2
+    name = opts.get("--name") or "agy-lane"
+    state = os.environ.get("PROXY_AGY_STATE_DIR") or os.path.join(os.path.expanduser("~"), ".claude", "state", "agy-lane")
+    inbox_dir = os.path.join(state, "inbox")
+    os.makedirs(inbox_dir, mode=0o700, exist_ok=True)
+    inbox_path = os.path.join(inbox_dir, lane_slug(name) + ".jsonl")
+    work = tempfile.mkdtemp(prefix="agy-lane.")
+    atexit.register(shutil.rmtree, work, True)  # this run's own scratch workspace only
+    workspace = os.path.join(work, "ws")
+    os.makedirs(os.path.join(workspace, ".agents"), mode=0o700)
+    with open(os.path.join(workspace, ".agents", "hooks.json"), "w", encoding="utf-8") as fh:
+        json.dump(hooks_json(os.path.abspath(settings)), fh, indent=2)
+    resume = opts.get("--resume")
+    agy_argv = [agy_bin, "--input-format", "stream-json", "--output-format", "stream-json", "--model", agy_model,
+                "--dangerously-skip-permissions", "--add-dir", workspace]
+    if resume:
+        agy_argv += ["--conversation", resume]
+    agy_argv += ["-p="]
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("ANTHROPIC_", "CLIPROXY"))}
+    if os.environ.get("PROXY_AGY_PRINT_ARGV") == "1":
+        print("agy-lane argv: " + json.dumps(agy_argv), file=sys.stderr)
+    try:
+        # No new session: agy and the tools it starts stay in this process's group, which the V2 worker owns, signals and checks for survivors.
+        proc = subprocess.Popen(agy_argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env, text=True,
+                                encoding="utf-8", errors="replace")
+    except OSError as exc:
+        print(f"agy-lane: could not start agy: {exc}", file=sys.stderr)
+        return 2
+    link = Link(proc, inbox_path)  # records the inbox end now: only lines appended after launch are forwarded
+    tr = Translator(model, name)
+    first = prompt if resume else first_message(prompt, opts.get("--append-system-prompt", ""))
+    link.write(first)
+    watcher = threading.Thread(target=link.watch, daemon=True)
+    watcher.start()
+
+    def stop_child(signum, _frame):
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+        sys.exit(128 + signum)
+
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, stop_child)
+
+    hit_cap = False
+    for raw in proc.stdout:
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            ev = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        before_inputs = tr.user_inputs
+        for out in tr.feed(ev):
+            emit(out)
+        if before_inputs >= 1 and tr.user_inputs > before_inputs:
+            link.delivered()  # a later user_input step: agy took a steering message as its next turn
+        if ev.get("event") == "result":
+            link.turn_finished()
+        if max_turns and tr.turns >= max_turns:
+            hit_cap = True
+            break
+    link.stop.set()
+    watcher.join(timeout=5)
+    link.finish()
+    link.close()
+    if hit_cap:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+    try:
+        rc = proc.wait(timeout=30)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        rc = proc.wait()
+    last = tr.turn_results[-1] if tr.turn_results else {}
+    status = str(last.get("status") or "")
+    error_text = str(last.get("error") or "")
+    if hit_cap:
+        subtype, is_error, rc = "error_max_turns", True, 1
+    elif status == "SUCCESS" and rc == 0:
+        subtype, is_error = "success", False
+    else:
+        subtype, is_error = "error", True
+        rc = rc or 1
+    result = tr.final_text or (f"agy-lane: no assistant text (rc={rc}{', ' + error_text if error_text else ''})")
+    event = {"type": "result", "subtype": subtype, "is_error": is_error, "result": result, "session_id": tr.conv or resume or "",
+             "num_turns": tr.turns, "usage": tr.usage(), "harness": "agy", "model": model}
+    if is_error and error_text:
+        event["error"] = error_text
+        if QUOTA_TEXT.search(error_text):
+            event["status"] = 429  # the worker's quota_status then records the pool cooldown
+    emit(event)
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

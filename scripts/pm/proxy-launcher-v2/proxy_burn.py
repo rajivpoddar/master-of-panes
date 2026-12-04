@@ -56,6 +56,14 @@ import time
 SARVAM_FINISHED = "sarvam_finished"  # top-level cooldowns key: finish times of lanes/segments since the last balance sample
 POOLS = ("codex", "claude", "ultra", "pm", "grok", "sarvam", "opencode")
 GROK_UNAVAILABLE = 'grok_weekly_usage_unavailable'
+# Opt-in agy lanes (explicit agy/<id> pins; never in a tier). Not in POOLS, so refresh() and its cache stay as they are: admission reads the
+# Gemini-group rows that usage-snapshot.py already appends from `agy usage --json` (pct = USED percent) every refresh, and applies the same
+# pace test as the other subscription pools to both windows.
+AGY_KEYS = {'weekly': 'agy:gemini:weekly', 'session': 'agy:gemini:session'}
+AGY_SPAN_HOURS = {'weekly': 7 * 24, 'session': 5}
+AGY_BURN_ANCHOR_S = {'weekly': 4 * 3600, 'session': 900}
+AGY_PER_LANE_RATE = 0.05  # percentage points/h one more agy lane is assumed to add (the PM pool's figure)
+AGY_MAX_AGE_S = 600
 LEGACY_SLOTS = {"grok-4.7": "grok", "gpt-6-luna": "luna",
                 "gpt-6.1-terra": "terra", "gpt-6.1-sol": "sol",
                 "gpt-6-astra": "astra"}
@@ -197,6 +205,37 @@ def _opencode(dial, mod, now, age):
         result[name] = _pace(ts, pct, reset, 0 if idle else w.get('burn'), now, age)
     return {'observed_at': min(w['observed_at'] for w in result.values()),
             'valid_until': min(w['valid_until'] for w in result.values()), 'windows': result}
+
+
+def _agy_windows(env, now):
+    """{window: pace} for the agy Gemini group from the usage snapshot log; raises MeterUnavailable with a fixed reason."""
+    path = _path(env, 'PROXY_BURN_SNAPSHOT', '~/.claude/state/usage-snapshots.jsonl')
+    try:
+        history = _history(path, AGY_KEYS.values())
+    except OSError:
+        raise MeterUnavailable('agy_usage_unavailable')
+    windows, weekly = {}, None
+    for name, key in AGY_KEYS.items():
+        rows = history[key]
+        if name == 'weekly' and not rows:
+            raise MeterUnavailable('agy_usage_missing')
+        if name == 'session' and (not rows or rows[-1]['ts'] < weekly['ts'] - 1):
+            # `agy usage` omits a 5h window that is not open, so no fresh row exists: a fresh weekly row proves it idle (0% used),
+            # as for the ultra and pm pools. Without this the first lane of a new 5h window could never be admitted.
+            windows[name] = _pace(weekly['ts'], 0, min(weekly['reset'], now + AGY_SPAN_HOURS[name] * 3600), 0.0, now, AGY_MAX_AGE_S)
+            continue
+        latest = rows[-1]
+        ts, pct, reset = latest['ts'], latest['pct'], latest['reset']
+        burn = _measured(rows, latest, AGY_BURN_ANCHOR_S[name])
+        if burn is None:  # no same-window anchor yet: the window's average since it opened, floored at 15 minutes
+            elapsed = ts - (reset - AGY_SPAN_HOURS[name] * 3600)
+            if not 0 <= elapsed <= AGY_SPAN_HOURS[name] * 3600:
+                raise MeterUnavailable('agy_burn_unknown')
+            burn = pct * 3600 / max(elapsed, 900)
+        windows[name] = _pace(ts, pct, reset, burn, now, AGY_MAX_AGE_S)
+        if name == 'weekly':
+            weekly = latest
+    return windows
 
 
 def _team_key(pin):
@@ -540,8 +579,16 @@ class Burn:
             raise ValueError('invalid Claude exhaustion state')
         return {pin for pin, end in marks.items() if end > now}
 
+    def _check_agy(self, live, now):
+        windows = _agy_windows(self.env, now)
+        pressures = {name: self._pressure(window, AGY_PER_LANE_RATE, live, now, AGY_MAX_AGE_S) for name, window in windows.items()}
+        name = min(pressures, key=lambda w: pressures[w][1] - pressures[w][0])
+        effective, budget = pressures[name]
+        detail = f'window={name} burn={effective:.4f} ceiling={budget:.4f}'
+        return (False, 'over_budget ' + detail) if effective > budget else (True, detail)
+
     def check(self, pool: str, live: int) -> tuple[bool, str]:
-        if pool not in POOLS or isinstance(live, bool) or not isinstance(live, int) or live < 0:
+        if pool not in (*POOLS, 'agy') or isinstance(live, bool) or not isinstance(live, int) or live < 0:
             return False, 'grok_live_unavailable' if pool == 'grok' else 'invalid_pool_or_live'
         try:
             now = self._now()
@@ -555,6 +602,8 @@ class Burn:
                     return False, reason
                 return True, (f'grok_pace projected={sample.burn + (live + 1) * sample.per_lane_rate:.4f} '
                               f'budget={sample.budget:.4f}')
+            if pool == 'agy':
+                return self._check_agy(live, now)
             d, age = self._cached(pool, now)
             if pool == 'sarvam':
                 marks = self._marks(pool)
@@ -665,7 +714,7 @@ class Burn:
             return False, 'team_switch_unavailable'
 
     def cooldown(self, model: str, pool: str) -> str:
-        if pool not in (*POOLS, 'spark') or not isinstance(model, str) or not model:
+        if pool not in (*POOLS, 'spark', 'agy') or not isinstance(model, str) or not model:
             return "invalid_cooldown_key"
         model = model.split("(", 1)[0]
         now = self._now()
@@ -707,7 +756,7 @@ class Burn:
         self.record_cooldown(_team_key(pin.strip().lower()), 'claude', seconds)
 
     def record_cooldown(self, model: str, pool: str, seconds: int) -> None:
-        if pool not in (*POOLS, 'spark') or not isinstance(model, str) or not model or isinstance(seconds, bool) or not isinstance(seconds, int) or seconds <= 0:
+        if pool not in (*POOLS, 'spark', 'agy') or not isinstance(model, str) or not model or isinstance(seconds, bool) or not isinstance(seconds, int) or seconds <= 0:
             raise ValueError("invalid cooldown")
         model = model.split('(', 1)[0]
         self._record_marks(pool, {model: self._now() + seconds})

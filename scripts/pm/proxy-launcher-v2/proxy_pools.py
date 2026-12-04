@@ -17,6 +17,11 @@ HAIKU, SONNET, OPUS, FABLE = ('claude-haiku-5-5', 'claude-sonnet-5-5', 'claude-o
 LUNA, TERRA, SOL, ASTRA = ('gpt-6-luna', 'gpt-6.1-terra', 'gpt-6.2-sol', 'gpt-6-astra')
 GROK = 'grok-4.7'
 OC = ('deepseek-v4.1-flash', 'glm-5.3')
+# Antigravity CLI (agy) runs, explicit pin only (Rajiv C0ALZJHGE49 thread 1796391905.282169, ts 1796396279.673499: "add support for agy
+# harness in proxy launcher with pm subagent"). The ids are `agy models` (Gemini 4 groups) behind an `agy/` prefix. No tier lists
+# them, so an unpinned launch can never pick agy and routing for every other pool is unchanged.
+AGY = tuple(f'agy/gemini-4-{family}-{effort}' for family, efforts in (('neon', ('low', 'medium', 'high', 'xhigh')),
+            ('carbon', ('low', 'medium', 'high')), ('hydrogen', ('low', 'medium', 'high', 'xhigh'))) for effort in efforts)
 # Legacy raw pins (not auto candidates). Preserve the router spelling and
 # meter them as OpenCode; never substitute a backend for the literal pin.
 OC_PIN_ONLY = ('opencode-go', 'opencode-go-deepseek-v4.1-flash')
@@ -32,6 +37,7 @@ POOLS = (
     Pool('grok', (GROK,), (GROK,) * 3, 500_000),
     Pool('opencode', (*OC, *OC_PIN_ONLY), ('', '', '')),
     Pool('sarvam', (*SAR, KIMI), ('', '', ''), 1_048_576),
+    Pool('agy', AGY, ('', '', '')),
 )
 BY_MODEL = {model: pool for pool in POOLS for model in pool.models}
 ALIASES = dict(zip(('haiku', 'sonnet', 'opus', 'fable', 'luna', 'terra', 'sol', 'astra', 'grok'),
@@ -212,8 +218,10 @@ def model_arg(model):
 
 
 def runner_of(model):
-    """The CLI that runs a lane: always claude, except a live pi/ lane (in-flight or resumed) that finishes on its pi shim."""
-    return 'pi' if identity(model).startswith('pi/') else 'claude'
+    """The CLI that runs a lane: claude, except a live pi/ lane (in-flight or resumed) that finishes on its pi shim and an explicit
+    agy/<id> pin, which runs on the Antigravity CLI behind agy-lane/claude (the same claude-shaped wrapper contract as pi-lane/claude)."""
+    name = identity(model)
+    return 'pi' if name.startswith('pi/') else 'agy' if name.startswith('agy/') else 'claude'
 
 
 def sizing(model):

@@ -215,6 +215,8 @@ def worker_cmd(job, env, brief, log):
     binpath = shutil.which('claude', path=env.get('PATH'))
     if model == 'pi/' + INK:
         binpath = helper('pi-lane/claude')
+    elif pool_of(model) == 'agy':  # explicit agy/<id> pins only; the shim speaks claude's argv and stream-json (agy-lane/claude)
+        binpath = helper('agy-lane/claude')
     if not binpath or not os.access(binpath, os.X_OK):
         raise ValueError('lane_runtime_missing')
     prefix = [binpath]
@@ -500,7 +502,7 @@ class Lane:
             # uses the 5h-ranked switch path, not the legacy weekly-ranked one.
             meter.record_team_cooldown(prior, seconds)
         else:
-            meter.record_cooldown('*' if pool in {'claude', 'ultra', 'grok', 'opencode', 'sarvam'} else j['model'], pool, seconds)
+            meter.record_cooldown('*' if pool in {'claude', 'ultra', 'grok', 'opencode', 'sarvam', 'agy'} else j['model'], pool, seconds)
         self.log_line(log, f'PROXY_AGENT_MODEL_EXHAUSTED model={j["model"]} status={status} seconds={seconds}')
 
     def run(self):

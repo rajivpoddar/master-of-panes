@@ -433,6 +433,24 @@
       "source_path": "claude/rules/99-pm-fable-review-cap.md"
     },
     {
+      "canonical_target": "/Users/rajiv/.claude/scripts/agy-lane/claude",
+      "dependencies": [],
+      "dependency_status": "closed",
+      "mode": 493,
+      "ownership_class": "shared-claude-proxy-launcher",
+      "sha256": "f1df05a362f31e73b0ab0d1c04d0b53c7dce2076851a54f9d2a31665571ce08a",
+      "source_path": "claude/scripts/agy-lane/claude"
+    },
+    {
+      "canonical_target": "/Users/rajiv/.claude/scripts/agy-lane/guard_hook.py",
+      "dependencies": [],
+      "dependency_status": "closed",
+      "mode": 493,
+      "ownership_class": "shared-claude-proxy-launcher",
+      "sha256": "cc98ba2bee5c5ea9f849faaca59e96fffedb9ae1b377646a35a179fa52f607bc",
+      "source_path": "claude/scripts/agy-lane/guard_hook.py"
+    },
+    {
       "canonical_target": "/Users/rajiv/.claude/scripts/axiom-activity-report.py",
       "dependencies": [],
       "dependency_status": "closed",
@@ -1172,6 +1190,15 @@
       "ownership_class": "shared-claude-proxy-notify",
       "sha256": "5f9c43d0b1db67dafc094fbe302f3bb0aa77b541f303866ebd2ae660364f59c7",
       "source_path": "claude/scripts/proxy-agent-notify.py"
+    },
+    {
+      "canonical_target": "/Users/rajiv/.claude/scripts/proxy-agent-steer.sh",
+      "dependencies": [],
+      "dependency_status": "closed",
+      "mode": 493,
+      "ownership_class": "shared-claude-proxy-launcher",
+      "sha256": "d484d6032e5bccc8a9d525634a8af34da7a4fe19d27a252df0a129eacf703ff8",
+      "source_path": "claude/scripts/proxy-agent-steer.sh"
     },
     {
       "canonical_target": "/Users/rajiv/.claude/scripts/proxy-agent-stop.sh",
@@ -2018,7 +2045,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-proxy-skill",
-      "sha256": "aa54b14ed7ef2f063c9b3e88167a571e1c06b488eef49e23a1663a613624a421",
+      "sha256": "995536bab1ed0885afb48139baf11bd5f4995dbd11e10bd8ba13b758a2e802e2",
       "source_path": "claude/skills/proxy-agent/SKILL.md"
     },
     {
@@ -2619,7 +2646,7 @@
         "path": "~/.codex/skills/codex-stdio-send-message/.git"
       }
     ],
-    "selected_count": 287,
+    "selected_count": 290,
     "source_roots": [
       "~/.claude/dev-slot-rules/22-slot-6-retired.md",
       "~/.claude/dev-slot-rules/22-slot-revati.md",
