@@ -130,6 +130,8 @@ for (const step of trace.server_steps) {
       if (e.state_unchanged) assert.equal(JSON.stringify(db.getExitStatus()), before, "a refusal mutates nothing");
       if (e.episode_changed) assert.notEqual(db.getExitStatus().episode, beforeEpisode);
       if (e.terminal_kept) assert.equal(db.getExitStatus().exit_terminal?.episode, "refused-1");
+      if (e.terminal_cleared) assert.equal(db.getExitStatus().exit_terminal, null, "the refused terminal is superseded");
+      if (e.continuation_prompt) assert.equal(db.getExitStatus().continuation_prompt, e.continuation_prompt);
       assert.equal(rows.length, e.obligations, "exactly the expected number of PM housekeeping obligations");
       if (res.status === 200 && e.conditional) {
         // The single obligation is the existing pm_save_handoff exit row for this request.

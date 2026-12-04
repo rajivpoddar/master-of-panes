@@ -4,9 +4,9 @@
  * Rajiv DM D0AMF0XE6TS thread 1794921293.133799, ts 1794921896.970909: "track the
  * claude process memory usage in hourlies and set exit pending automatically".
  * CTO race finding: the hourly client did GET /exit-status then POST /exit-pending,
- * so an owner that armed between the two calls (a clear handoff, a refused-exit
- * recovery, any other PM-only episode) was superseded by the RSS arm, and a
- * superseding PM-only arm also erases the refused terminal's retained continuation.
+ * so an owner that armed between the two calls (a clear handoff, any other PM-only
+ * episode) was superseded by the RSS arm. A refused exit terminal is no longer an
+ * owner (4 Dec stranded restart): the arm supersedes it and inherits its continuation.
  *
  * The check now lives where the state lives. POST /exit-pending with
  * `condition: "pm_rss"` is evaluated synchronously, with no await between this
@@ -20,7 +20,6 @@
  */
 import type { MoPDatabase } from "./db.js";
 import { isPmHandoffPending } from "./pmHandoffClear.js";
-import { readPmExitTerminal } from "./pmHandoffExit.js";
 
 export const PM_RSS_ARM_CONDITION = "pm_rss";
 
@@ -52,8 +51,8 @@ export function pmRssArmOwner(db: Db, probes: PmRssArmProbes): PmRssArmOwner | n
         dev_only: status.dev_only, continuation_delivery: status.continuation_delivery,
       };
     }
-    const terminal = readPmExitTerminal(db);
-    if (terminal) return { kind: "exit_refused_terminal", episode: terminal.episode };
+    // A refused (zero-effect) exit terminal is NOT an owner: the episode already ended, nothing is armed, and the
+    // arm supersedes it (Rajiv C0ALZJHGE49 thread 1796373985.404299). Keeping it blocked the next pm_rss arm.
     const status = db.getExitStatus();
     if (status.continuation_delivery === "exit_stalled" && status.pm_exit_stall?.episode === status.episode) {
       return { kind: "exit_stalled_terminal", episode: status.episode };

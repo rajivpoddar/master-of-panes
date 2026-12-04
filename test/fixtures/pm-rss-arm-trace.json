@@ -163,7 +163,7 @@
       }
     },
     {
-      "name": "refused_exit_terminal_keeps_its_retained_continuation",
+      "name": "refused_exit_terminal_is_superseded_and_its_continuation_inherited",
       "setup": [
         "refused_terminal"
       ],
@@ -175,12 +175,14 @@
         "threshold_bytes": 2147483648
       },
       "expect": {
-        "status": 409,
-        "reason": "owner_state_preserved",
-        "owner_kind": "exit_refused_terminal",
-        "terminal_kept": true,
-        "exit_pending": false,
-        "obligations": 0
+        "status": 200,
+        "conditional": "pm_rss",
+        "exit_pending": true,
+        "pm_only": true,
+        "episode_changed": true,
+        "terminal_cleared": true,
+        "continuation_prompt": "kept",
+        "obligations": 1
       }
     },
     {

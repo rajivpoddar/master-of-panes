@@ -65,6 +65,9 @@ type PendingExitDispatch = {
 export const PM_INJECT_ENTER_DELAY_MS: number = INJECT_ENTER_DELAY_MS;
 
 const EXIT_DIALOG_TITLE = /^\s*[│┃║]?\s*Background work is running[.!]?\s*$/;
+/** Tracked-exit process pin: bounded retries so one load-induced probe timeout cannot refuse a live PM /exit. */
+const EXIT_PROCESS_PROBE_ATTEMPTS = 3;
+const EXIT_PROCESS_PROBE_PAUSE_MS = 400;
 
 /**
  * Visible Claude exit dialog, not a phrase left in scrollback or a new composer.
@@ -2147,6 +2150,26 @@ export class TmuxRelay {
     }
   }
 
+  /**
+   * The tracked-exit pin is one tmux + one ps read with a fixed 2s deadline. Under host load (load avg ~15 on 4 Dec) a single
+   * read can time out and return null, which refused a live PM /exit as claude_process_unknown and stranded the restart
+   * (Rajiv C0ALZJHGE49 thread 1796373985.404299, "fix it now"). The probe is read-only and the pane/owner pin still has to
+   * match afterwards, so retry it a few times with a fresh deadline each; only a persistent failure refuses.
+   */
+  async exitProcessIdentityWithRetry(slotNum: number, paneId: string, attempts = EXIT_PROCESS_PROBE_ATTEMPTS,
+    pauseMs = EXIT_PROCESS_PROBE_PAUSE_MS): Promise<string | null> {
+    for (let attempt = 1; attempt <= attempts; attempt++) {
+      const identity = await this.exitProcessIdentity(slotNum, paneId);
+      if (identity) {
+        if (attempt > 1) this.db?.logEvent(slotNum, "exit_process_probe_retried", "Stop", null, { paneId, attempt });
+        return identity;
+      }
+      if (attempt < attempts) await new Promise<void>((resolve) => setTimeout(resolve, pauseMs));
+    }
+    this.db?.logEvent(slotNum, "exit_process_probe_failed", "Stop", null, { paneId, attempts });
+    return null;
+  }
+
   /** Pin the actual terminal processes as well as the immutable pane. No input. */
   async exitProcessIdentity(_slotNum: number, paneId: string, deadline = Date.now() + 2_000): Promise<string | null> {
     try {
@@ -2513,7 +2536,7 @@ export class TmuxRelay {
         this.db.getSlot(slotNum)?.active_turn_id,
       ]) : "";
       const exitProcess = command === "/exit" && opts.exitEpisode
-        ? await this.exitProcessIdentity(slotNum, paneId) : null;
+        ? await this.exitProcessIdentityWithRetry(slotNum, paneId) : null;
       const previous = this.db?.getExitAttempt(slotNum);
       const trackedExit = command === "/exit" && !!opts.exitEpisode;
       if (trackedExit && !opts.exitOwnerPin) return { outcome: "refused_pre_effect", reason: "stop_owner_required", paneId };

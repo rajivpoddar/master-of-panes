@@ -225,6 +225,11 @@ export class HookProcessor {
 
   /** pm-ops ops for the pm_save_handoff `exit` variant; set by the server. */
   pmExitHandoffOps: HandoffObligationOps | null = null;
+  /**
+   * Called once when a refused_pre_effect PM exit ends its episode as the refused terminal (recordPmExitRefusedTerminal
+   * returned true), so a stranded restart is never silent. Set by the server; must not throw into the Stop hook.
+   */
+  onPmExitRefusedTerminal: ((terminal: { episode: string | null; reason: string }) => void) | null = null;
   /** Handoff files override (tests); default is the clear flow's PM_HANDOFF_FILES. */
   pmExitHandoffFiles: readonly string[] | undefined = undefined;
   /**
@@ -1551,10 +1556,15 @@ export class HookProcessor {
         }) : { outcome: "refused_pre_effect", reason: "pm_pane_unknown" };
         if (delivery.outcome === "refused_pre_effect") {
           // Proven zero effect: explicit durable terminal + same-owner recovery edge; never resent.
-          recordPmExitRefusedTerminal(this.db, this.pmExitHandoffOps, {
-            episode: exitStatus.episode, reason: String((delivery as { reason?: string }).reason ?? "refused_pre_effect"),
+          const refusalReason = String((delivery as { reason?: string }).reason ?? "refused_pre_effect");
+          const recorded = recordPmExitRefusedTerminal(this.db, this.pmExitHandoffOps, {
+            episode: exitStatus.episode, reason: refusalReason,
             pinnedWork: pin.work, sessionId: currentSession, nowMs: Date.now(),
           });
+          if (recorded) {
+            try { this.onPmExitRefusedTerminal?.({ episode: exitStatus.episode, reason: refusalReason }); }
+            catch (err) { debugLog(`[hooks] PM exit refused alert failed: ${String(err)}`); }
+          }
         }
         this.db.logEvent(0, "exit_pending_triggered", "Stop", null, {
           source: "pm_only_stop", delivery: delivery.outcome,

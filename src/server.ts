@@ -74,6 +74,7 @@ import { OpsAuditScheduler } from "./opsAudit.js";
 import { PM_OPS_HOURLY_REPORT_DEPS, PMCadenceScheduler } from "./pmCadence.js";
 import { P0EscalationWatcher } from "./p0EscalationWatch.js";
 import {
+  ALERT_REMINDER_DEFAULT_CHANNEL,
   AlertReminderScheduler,
   lookupObligationState,
   registerAlertReminderRoutes,
@@ -799,6 +800,17 @@ const pmHandoffOps = pmOpsHandoffObligationOps();
 /** Same pm_save_handoff kind and save detection; `exit` variant copy (save + TaskStop, no ACK). */
 const pmExitHandoffOps = pmOpsHandoffObligationOps(undefined, undefined, undefined, PM_HANDOFF_EXIT_VARIANT);
 processor.pmExitHandoffOps = pmExitHandoffOps;
+/** A refused PM /exit ends silently otherwise (4 Dec stranded restart): post ONE alert line naming the reason (Rajiv C0ALZJHGE49
+ * thread 1796373985.404299). Fire-and-forget: the Stop hook never waits, and a lost receipt is only logged. */
+processor.onPmExitRefusedTerminal = (terminal) => {
+  const text = `PM restart ${(terminal.episode ?? "unknown").slice(0, 8)} refused before any effect (${terminal.reason}); `
+    + "the PM was not restarted. The next PM RSS arm supersedes this terminal, or recover it with recover_episode.";
+  execFile(join(homedir(), ".claude/scripts/slack-send.sh"), ["-c", ALERT_REMINDER_DEFAULT_CHANNEL, text],
+    { timeout: 15_000 }, (error, stdout) => {
+      const ts = error ? null : /^OK ts=(\d+\.\d+) /m.exec(stdout)?.[1] ?? null;
+      db.logEvent(0, "pm_exit_refused_alert", null, null, { episode: terminal.episode, reason: terminal.reason, outcome: ts ? "posted" : "unconfirmed", ts });
+    });
+};
 healthChecker.onPmExitStall = (terminal, previous) => {
   if (previous) void resolveSupersededPmExitHandoff(pmExitHandoffOps, previous, "PM exit episode stalled").catch(() => false);
   if (!terminal.retry_episode) return; // The retry's failure is terminal; no second alert/re-arm loop.
@@ -1665,6 +1677,15 @@ app.post("/exit-pending", async (c) => {
       reason: rssArm.reason, owner: rssArm.owner, rss_bytes: typeof body.rss_bytes === "number" ? body.rss_bytes : null,
     });
     return c.json({ ok: false, armed: false, reason: rssArm.reason, error: rssArm.error, owner: rssArm.owner }, rssArm.status);
+  }
+  // A refused (zero-effect) PM exit terminal no longer blocks a pm_rss arm (Rajiv C0ALZJHGE49 thread 1796373985.404299,
+  // "fix it now": the stranded 4 Dec restart): the new arm supersedes it below, and inherits the terminal's retained
+  // continuation when the arm carries none, so the handoff resume point is not lost. Synchronous: no await here.
+  if (rssArm?.ok && body.continuation_prompt === undefined) {
+    try {
+      const refused = JSON.parse(db.getConfig("pm_exit_terminal") || "null") as { continuation_prompt?: unknown } | null;
+      if (refused && typeof refused.continuation_prompt === "string") body.continuation_prompt = refused.continuation_prompt;
+    } catch { /* unreadable terminal: arm without an inherited continuation */ }
   }
   // Same-owner recovery edge for a refused (zero-effect) PM exit terminal
   // (CTO REVISE ts 1793756803.183959): re-arm THAT episode's PM-only restart
