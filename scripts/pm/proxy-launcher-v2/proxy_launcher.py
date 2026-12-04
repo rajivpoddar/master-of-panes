@@ -764,7 +764,8 @@ def cwd_for(args, req, env=None):
 
 
 def cleanup(cwd, name):
-    if cwd != WORKTREES / name or cwd.resolve() != cwd:
+    # An exited V2 worker already reclaimed its own tree (proxy_wt_reclaim); a missing tree is not a retained one.
+    if cwd != WORKTREES / name or cwd.resolve() != cwd or not cwd.exists():
         return
     try:
         if git(cwd, 'status', '--porcelain', '--untracked-files=all', '--ignored=matching'):

@@ -19,11 +19,12 @@ import time
 SCRIPTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS))
 from proxy_burn import Burn
-from proxy_launcher import HOME, PM_REPO, PY, atomic, helper, lock, number, steering_line
+from proxy_launcher import HOME, MIRROR, PM_REPO, PY, WORKTREES, atomic, helper, lock, number, steering_line
 from proxy_pools import INK, pool_of, sizing
 from proxy_settings import settings
 import grok_meter
 import harness_guard
+import proxy_wt_reclaim
 
 NO_CONTINUE = ('pm-lock-release', 'prod-', 'manual-lease-release', 'customer-artifact-investigator',
                'remote-qa-runner', 'pm-admission-reviewer', 'codex-', 'main-red-skip')
@@ -591,6 +592,29 @@ class Lane:
                 self.log_line(log, f'PROXY_AGENT_CONTINUE n={idx + 1}')
             return rc
 
+    def reclaim_plan(self):
+        """The lane's own worktree, decided before the stop relay (which still reads it). Never raises, never blocks the stop."""
+        j = self.job
+        # A capacity stop is replayed with --resume on this same tree; PROXY_AGENT_KEEP_WORKTREE=1 is the manual escape hatch.
+        if self.stop_reason == 'capacity-stop' or self.env.get('PROXY_AGENT_KEEP_WORKTREE') == '1':
+            return None
+        try:
+            return proxy_wt_reclaim.prepare(j['name'], j.get('cwd') or '', root=WORKTREES, mirror=MIRROR)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            print('PROXY_AGENT_WARN reason=worktree_reclaim_' + type(exc).__name__, file=sys.stderr)
+            return None
+
+    def reclaim_execute(self, plan):
+        if plan is None:
+            return
+        try:
+            line = plan.execute()
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            line = 'WORKTREE_RETAINED reason=error_' + type(exc).__name__
+        if line:
+            with self.log.open('a', encoding='utf-8') as log:
+                self.log_line(log, line)
+
     def finish(self, rc):
         j = self.job
         env = {**self.env, 'PROXY_AGENT_RUN_TOKEN': j['token'], 'PROXY_AGENT_RUN_NAME': j['name'],
@@ -609,6 +633,9 @@ class Lane:
             with self.log.open('a', encoding='utf-8') as log:
                 self.log_line(log, 'PROXY_AGENT_UNKNOWN_CUSTODY survivors=' + text)
             return 2
+        plan = self.reclaim_plan()
+        if plan is not None and plan.note():
+            env['PROXY_AGENT_STOP_WT'] = plan.note()  # proxy-agent-stop.sh appends it to the PROXY_STOP line
         cmd = ['/bin/bash', helper('proxy-agent-stop.sh'), j['name'], str(rc), str(self.out), str(self.out) + '.delivery',
                helper('proxy-run-state.py')]
         try:
@@ -624,10 +651,13 @@ class Lane:
                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, env=env, timeout=45)
             if env.get('PROXY_QUEUE_DRAIN', '1') != '0':
                 scope = ['--v2-lane', j['name']] if self.stop_reason == 'capacity-stop' else ['--v2-only']
+                # cwd=HOME: the detached drain must not keep the lane worktree (removed below) as its working directory.
                 subprocess.Popen([*PY, str(SCRIPTS / 'proxy-queue-drain.py'), 'drain', '--trigger', 'stop', '--name', j['name'], *scope],
-                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, start_new_session=True)
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, start_new_session=True,
+                                 cwd=str(HOME))
         except (OSError, subprocess.SubprocessError) as exc:
             print('PROXY_AGENT_WARN reason=stop_delivery_' + type(exc).__name__, file=sys.stderr)
+        self.reclaim_execute(plan)  # before the receipt: the launcher's own cleanup then finds nothing left to race
         atomic(Path(j['dir']) / 'receipt.json', {'rc': rc, 'marker': terminal_marker(self.out), 'reason': self.stop_reason})
         return rc
 

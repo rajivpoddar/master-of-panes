@@ -350,6 +350,13 @@ def test_old_run_scripts_without_the_new_env_still_stop_cleanly(world):
     assert done.returncode == 0 and 'RESULT DONE: old lane' in (home / 'messages').read_text()
 
 
+def test_the_lane_worktree_note_rides_the_proxy_stop_line(world):
+    # The V2 worker decides the lane worktree's fate before the relay and passes it in PROXY_AGENT_STOP_WT; unset (v1, capacity stop) adds nothing.
+    assert 'worktree=' not in stop(world, 'DONE: x\n')
+    world[2]['PROXY_AGENT_STOP_WT'] = 'worktree=remove wip_patch=/h/.heydonna/wip-patches/2026-12-04-lane-exit/proxy-x.patch'
+    assert stop(world, 'DONE: x\n').endswith(' worktree=remove wip_patch=/h/.heydonna/wip-patches/2026-12-04-lane-exit/proxy-x.patch')
+
+
 def test_the_launcher_adds_the_bounded_remote_wait_instruction_to_every_lane_preamble():
     # The wait itself is exercised in scripts/pm/tests/test_wait_terminal.py; the rendered preamble in test_proxy_lane_launch_states.py.
     launcher = (SCRIPTS / 'proxy-agent.sh').read_text()

@@ -71,6 +71,9 @@ if [[ -n "$reason" ]]; then
   message="$message reason=$reason model=${PROXY_AGENT_STOP_MODEL:-UNAVAILABLE}"
 fi
 [[ -z "$stop_why" ]] || message="$message $stop_why"
+# Lane worktree reclaim (V2 worker, Rajiv D0AMF0XE6TS thread 1796385656.188549): the worker decided before this relay what happens to the
+# lane's own worktree and passes "worktree=remove wip_patch=<path>" or "worktree=retain reason=<why>". Unset for v1 and capacity stops.
+[[ -z "${PROXY_AGENT_STOP_WT:-}" ]] || message="$message $PROXY_AGENT_STOP_WT"
 # Automatic rung escalation (Rajiv D0AMF0XE6TS ts 1794641763.847759). Fail open: a helper failure leaves the stop message unchanged.
 # Runs before `finish`, so the writer fence sees this run as still live and excludes its own name. A disk_low stop is excluded:
 # relaunching a lane on a higher rung while / is still below the threshold would immediately refill the disk.
