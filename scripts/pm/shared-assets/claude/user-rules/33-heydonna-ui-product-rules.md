@@ -11,7 +11,7 @@ Allowed: `disabled={isSubmitting}` / `disabled={isPending}` guarding button's ow
 
 ## Menu-action errors go in the toast only
 
-Rajiv 2026-10-09 (C0ALZJHGE49 thread 1791537587.688969, ts 1791537815.457389).
+Rajiv 2026-10-09 (C0ALZJHGE49 ts 1791537815.457389).
 
 Rajiv 2026-10-24 (DM D0AMF0XE6TS thread 1792847569.139939).
 

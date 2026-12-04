@@ -1,6 +1,6 @@
 # PM Two-Tier Autonomy (all projects, all drives)
 
-Source: Rajiv, C0ALZJHGE49 thread 1796127481.500069, ts 1796128879.314479 (supersedes the narrower 17:48 version, ts 1796127481.500069). Per-drive DRIVE.md files inherit this policy and only add local caps or temporary exceptions.
+Source: Rajiv, C0ALZJHGE49 ts 1796128879.314479 (supersedes ts 1796127481.500069). Per-drive DRIVE.md files inherit this policy and only add local caps or temporary exceptions.
 
 ## Tier 1: auto-execute (never block on Rajiv)
 Any action that is reversible, inside an already-approved budget/goal, and has no prod/customer blast radius:

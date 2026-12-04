@@ -49,6 +49,7 @@ Check these 11 things ONLY:
    - Screenshot paths or artifact references
    - NOT just "it works" or "verified" without specifics
    - If "zero errors" is claimed, is there evidence (console log, error count)?
+   - CI-PARITY RECEIPT (hd-proof-qa.md "Final box proof scope", Rajiv C0ALZJHGE49 thread 1795930587.095219): when the diff changes product or test files, the report must contain the `UNIT_MATRIX mode=... reason=... legs=... selected_files=...` line from `change_scope.py --emit-area-matrix` at the exact head with the selected file list (or the full-suite line when mode=uncertain), and a `PRECHECKS ...` line with an rc for env schema, NYSD (or not_required), seed import when preview-seed.zip / convex/schema.ts / convex/migrations* changed, Python lanes when flagged, and app + tests + Convex typecheck. Hand-picked test runs only, a "targeted" typecheck, or a missing precheck is NEEDS_REVISION; name the missing line.
    - If the report claims PR scope is limited, does it account for EVERY file in
      `gh pr diff --name-only`, not just the files the QA author mentioned? A scope
      pass that omits changed implementation/fixture files is NEEDS_REVISION.

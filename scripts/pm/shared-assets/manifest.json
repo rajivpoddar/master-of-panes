@@ -33,7 +33,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-builder-agents",
-      "sha256": "01d518f8a161313bd0a1841676aec268472e5da1ae231e43cf0747efc97e34ce",
+      "sha256": "b8bbe4820ce3e10a333b30db53952bd7841ac00ebeda6ab0b2569613a1cee485",
       "source_path": "claude/agents/hd-builder.md"
     },
     {
@@ -420,7 +420,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-pm-buddhi",
-      "sha256": "001d88c8c9229e91c34138a38000160fc2654d32047c17f00bdaec5e28092953",
+      "sha256": "de2cb4ba46701e8327e9326585dc2975c26357c457125d0e28f14288e8c8e734",
       "source_path": "claude/rules/20-buddhi-pm.md"
     },
     {
@@ -1739,7 +1739,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-codex-app-review-prompts",
-      "sha256": "86293932b90b49d2bfbee04d754eddf7e2b25ffbd28ab150459c6bd474cda1e0",
+      "sha256": "9e96e46c4ec0d9a3884286489f1c0d5cca1c1728a8f217c72ff5c3e70b40bad8",
       "source_path": "claude/skills/codex-app-qa-review/templates/prompt-rework.txt"
     },
     {
@@ -1748,7 +1748,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-codex-app-review-prompts",
-      "sha256": "10f18e2d18df2bcf0d8e5984305e1a8fc9bfca556000f0156f72287f2db34a79",
+      "sha256": "4a17b8890188c67468a8894c3caea80c7549a56083dd402841c76975d15d73a5",
       "source_path": "claude/skills/codex-app-qa-review/templates/prompt.txt"
     },
     {
@@ -2277,7 +2277,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-heydonna-product-rules",
-      "sha256": "fc0a735a31f0cde3d24ef2c0dbed563eebd7dc1f2a65e8566a2660879f7c2c59",
+      "sha256": "ff9591c9a5737e1327da2e7e7f93fa2bf09f48b5fa189ef4ce0b5b28bb65ae7d",
       "source_path": "claude/user-rules/33-heydonna-ui-product-rules.md"
     },
     {
@@ -2286,7 +2286,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-pm-buddhi",
-      "sha256": "c9d6fdbc225b8b4ee854d5b0db9297dc482aa8e31bb0e26be11ab789ec29600f",
+      "sha256": "b6adeb7aefa8ad54a2f3be1ec3a3b95024265f4f7ab3200df1bff64da90b0cdc",
       "source_path": "claude/user-rules/69-pm-two-tier-autonomy.md"
     },
     {
@@ -2295,7 +2295,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-heydonna-product-rules",
-      "sha256": "01e4f32fa85b12d3f899d5f2d41681cd1bfb691ba497a4d6b9aed166d6875225",
+      "sha256": "ddc7bb7a87c6c277a15ae3eb513a97f3493a47486c2cc8bb0cce6a195ea02022",
       "source_path": "claude/user-rules/70-heydonna-simplicity-gate.md"
     },
     {
