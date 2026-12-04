@@ -610,6 +610,99 @@ class GraphQLTransportRetryTests(unittest.TestCase):
             with self.assertRaises(TimeoutError):
                 rps.graphql_http(self._query(), timeout=5, deadline=rps.monotonic() - 1)
 
+class LiveProxyBriefCustodyTests(unittest.TestCase):
+    """_live_proxy_briefs custody for V2 (`proxy-*`, proxy_worker.py job dir) and legacy (`px-*`, run.sh) lanes.
+
+    Fixtures are real temp files; only /bin/ps and tmux output are faked. Timestamps are pushed an hour into
+    the past so the files predate the fake 10-minute-old claude process.
+    """
+    BRIEF = "MODE: IMPLEMENT\nISSUE: #13361\nPROPERTIES: x\n\nbody mentions #4242 and PR #999999.\n"
+
+    def setUp(self):
+        import tempfile
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = pathlib.Path(self._tmp.name)
+        self.old = __import__("time").time() - 3600
+
+    def _stamp(self, *paths):
+        for path in paths:
+            os.utime(path, (self.old, self.old))
+
+    def v2(self, name="proxy-build-13361", brief=None, edit_brief_after=None, prompt_brief=None,
+           job_name=None, settings_in_job=True, window=None, rewrite_prompt=False):
+        import tempfile
+        base = pathlib.Path(tempfile.mkdtemp(dir=self.root))
+        job = base / "proxy-agent-job.abc123"
+        job.mkdir()
+        briefp = base / "brief.md"
+        briefp.write_text(brief if brief is not None else self.BRIEF)
+        (job / "prompt.md").write_text("STEER\n\n" + (prompt_brief if prompt_brief is not None else briefp.read_text()) + "\n\nCONTRACT\n")
+        (job / "settings.json").write_text("{}")
+        (job / "job.json").write_text(json.dumps({"name": job_name or name, "dir": str(job), "brief": str(briefp)}))
+        self._stamp(job / "prompt.md", job / "settings.json", job / "job.json", briefp)
+        if edit_brief_after is not None:
+            briefp.write_text(edit_brief_after)  # mtime = now
+        if rewrite_prompt:
+            (job / "prompt.md").write_text("STEER\n\n" + self.BRIEF + "\n\nCONTRACT\n")
+        settings = job / "settings.json" if settings_in_job else base / "other.json"
+        ps = (f"50 1 99:00 python -I /m/proxy_worker.py {job}/job.json\n"
+              f"100 50 10:00 /opt/homebrew/bin/claude -p --name {name} --model m --settings {settings} --x y\n")
+        return self.run_scan(ps, window if window is not None else f"px-build-13361\t0\t{name}\n")
+
+    def run_scan(self, ps, tmux_rows):
+        def run(cmd, **kw):
+            return type("R", (), {"stdout": ps if cmd[0] == "/bin/ps" else tmux_rows})()
+        rps._live_proxy_briefs.cache_clear()
+        try:
+            with patch.object(rps.subprocess, "run", side_effect=run):
+                return rps._live_proxy_briefs()
+        finally:
+            rps._live_proxy_briefs.cache_clear()
+
+    def legacy(self, brief_newer=False, name="px-foo"):
+        import tempfile
+        base = pathlib.Path(tempfile.mkdtemp(dir=self.root))
+        run_sh = base / "run.sh"
+        briefp = base / "lbrief.md"
+        briefp.write_text(self.BRIEF)
+        run_sh.write_text(f"claude -p --name {name} < '{briefp}' 2>/dev/null\n")
+        self._stamp(briefp)
+        os.utime(run_sh, (self.old + (-10 if brief_newer else 10),) * 2)
+        ps = (f"50 1 99:00 /bin/bash {run_sh}\n"
+              f"100 50 10:00 /opt/homebrew/bin/claude -p --name {name} --model m\n")
+        return self.run_scan(ps, f"px-px-foo\t0\t\n" if name == "px-foo" else "")
+
+    def test_v2_lane_counts_and_binds_exactly_one_issue(self):
+        self.assertEqual(self.v2(), {"proxy-build-13361": {13361}})
+
+    def test_v2_lane_needs_a_live_window_bound_by_proxy_name(self):
+        self.assertEqual(self.v2(window="px-build-13361\t0\tproxy-other\n"), {})  # bound to another lane
+        self.assertEqual(self.v2(window="px-build-13361\t1\tproxy-build-13361\n"), {})  # dead pane
+        self.assertEqual(self.v2(window="proxy-build-13361\t0\t\n"), {})        # run name as window name is no binding
+
+    def test_v2_unbound_stale_or_foreign_brief_does_not_count(self):
+        empty = {"proxy-build-13361": set()}
+        self.assertEqual(self.v2(edit_brief_after=self.BRIEF + "ISSUE: #7777\n"), empty)   # brief edited after launch
+        self.assertEqual(self.v2(prompt_brief="MODE: IMPLEMENT\nISSUE: #7777\n"), empty)  # job copy differs from brief file
+        self.assertEqual(self.v2(job_name="proxy-someone-else"), empty)                     # job.json names another lane
+        self.assertEqual(self.v2(settings_in_job=False), empty)                             # claude not run from this job dir
+        self.assertEqual(self.v2(rewrite_prompt=True), empty)                               # prompt.md rewritten after start
+        self.assertEqual(self.v2(brief="MODE: IMPLEMENT\nISSUE: #1111\nPR: 2222\n"), empty)  # names two tasks
+
+    def test_v2_parent_that_is_not_proxy_worker_is_unverified(self):
+        ps = "50 1 99:00 /bin/zsh -c whatever\n100 50 10:00 /opt/homebrew/bin/claude -p --name proxy-build-1 --settings /x\n"
+        self.assertEqual(self.run_scan(ps, "px-build-1\t0\tproxy-build-1\n"), {"proxy-build-1": set()})
+
+    def test_v2_duplicate_process_is_not_custody(self):
+        ps = ("100 50 10:00 /opt/homebrew/bin/claude -p --name proxy-build-1 --settings /x\n"
+              "101 50 10:00 /opt/homebrew/bin/claude -p --name proxy-build-1 --settings /x\n")
+        self.assertEqual(self.run_scan(ps, "px-build-1\t0\tproxy-build-1\n"), {})
+
+    def test_legacy_px_lane_still_counts_and_a_rewritten_brief_does_not(self):
+        self.assertEqual(self.legacy(), {"px-foo": {13361}})
+        self.assertEqual(self.legacy(brief_newer=True), {"px-foo": set()})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1334,7 +1334,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-issue-triage",
-      "sha256": "5fe37103012e80de615d3451c67083c02c32aa213de805f8ad44e38bb401d6a8",
+      "sha256": "0751d9bf4e4fe0f834000d6e3c2efd9607e401721ce5c2f241fe47e01d364889",
       "source_path": "claude/scripts/ready_pool_select.py"
     },
     {
@@ -1460,7 +1460,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-issue-triage-tests",
-      "sha256": "384e60cad4078cfe9ef5d870b444a2a5b86b7abd9430d9e46d8922dfd020705a",
+      "sha256": "43bb643ac84281339cbe8629d4ae5c1846d989e1604e1e058b82bae3c857fac6",
       "source_path": "claude/scripts/test_ready_pool_select.py"
     },
     {
@@ -2018,7 +2018,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-proxy-skill",
-      "sha256": "94622b53a5bc7df57da91f5fb266b58b92f5f25b3febfc9f396126fe00a2fe4b",
+      "sha256": "aa54b14ed7ef2f063c9b3e88167a571e1c06b488eef49e23a1663a613624a421",
       "source_path": "claude/skills/proxy-agent/SKILL.md"
     },
     {

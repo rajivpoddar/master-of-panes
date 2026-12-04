@@ -185,6 +185,65 @@ def ready_pool_value(body: str, field: str) -> str:
 _CLAUDE_BINARIES = {"/opt/homebrew/bin/claude", str(Path.home() / ".local/bin/claude"), str(Path.home() / ".claude/local/claude")}
 
 
+def _brief_issue_refs(text: str) -> set[int]:
+    """The owning task(s) a launch brief names.
+
+    CTO REVISE #2: only the explicit OWNING task counts: an `ISSUE: N` header line, else
+    lines that START with `#N` (the task headline). Mentions inside prose (Depends on #N,
+    PR #N, history) never bind. A `PR: N` header line adds its PR number.
+    """
+    explicit = {int(n) for n in re.findall(r"(?im)^ISSUE:\s*#?([1-9][0-9]{3,6})\b(?!\s*[,/&+])", text)}
+    headline = {int(n) for n in re.findall(r"(?m)^#([1-9][0-9]{3,6})\b", text[:1200])}
+    pr_refs = {int(n) for n in re.findall(r"(?im)^PR:\s*#?([1-9][0-9]{3,6})\b(?!\s*[,/&+])", text)}
+    return (explicit if explicit else headline) | pr_refs
+
+
+def _v2_brief_issues(pid: int, peer: str, procs: dict[int, tuple[int, str]],
+                     started: dict[int, float]) -> set[int]:
+    """Issue numbers named by a verified V2 proxy lane's launch brief; raises on any doubt.
+
+    V2 shape (verified 2026-12-04 on proxy-build-13361 / proxy-build-15811d): the claude process
+    is `claude -p --name proxy-X --settings <job>/settings.json ...`, its parent is
+    `python -I .../proxy_worker.py <job>/job.json`, and the launcher stages <job>/prompt.md
+    (steering line + brief + contract) before starting claude. Each link is checked:
+    the parent runs proxy_worker.py on a job.json inside a `proxy-agent-job.*` dir; claude's
+    --settings is that same dir's settings.json; job.json names this lane and this dir; prompt.md
+    was last written no later than the claude process start and is byte-stable across the read;
+    and the job's brief file is still byte-identical to the copy inside prompt.md (a brief edited
+    after launch no longer describes what the lane was launched with, so the lane is unverified).
+    """
+    parent = procs.get(procs[pid][0])
+    if parent is None:
+        raise ValueError("no parent")
+    ptoks = parent[1].split()
+    at = next((i for i, t in enumerate(ptoks) if Path(t).name == "proxy_worker.py"), None)
+    if at is None or at + 1 >= len(ptoks) or Path(ptoks[at + 1]).name != "job.json":
+        raise ValueError("parent is not proxy_worker.py job.json")
+    jobfile = Path(ptoks[at + 1])
+    job_dir = jobfile.parent
+    if not job_dir.name.startswith("proxy-agent-job."):
+        raise ValueError("not a launcher job dir")
+    argv = procs[pid][1].split()
+    if "--settings" not in argv or argv.index("--settings") + 1 >= len(argv) \
+            or Path(argv[argv.index("--settings") + 1]) != job_dir / "settings.json":
+        raise ValueError("claude --settings is not this job dir")
+    job = json.loads(jobfile.read_text())
+    if job.get("name") != peer or Path(str(job.get("dir"))).resolve() != job_dir.resolve():
+        raise ValueError("job.json names another lane or dir")
+    prompt = job_dir / "prompt.md"
+    before = prompt.stat()
+    if pid not in started or before.st_mtime > started[pid] + 2:  # etime has 1 s resolution
+        raise ValueError("prompt.md written after the lane started")
+    prompt_text = prompt.read_bytes().decode("utf-8")
+    after = prompt.stat()
+    if (before.st_ino, before.st_size, before.st_mtime_ns) != (after.st_ino, after.st_size, after.st_mtime_ns):
+        raise ValueError("prompt.md changed during read")
+    brief = Path(str(job.get("brief"))).read_text(encoding="utf-8")
+    if not brief.strip() or ("\n\n" + brief + "\n\n") not in prompt_text:
+        raise ValueError("brief file differs from the launched copy")
+    return _brief_issue_refs(brief)
+
+
 @lru_cache(maxsize=1)
 def _live_proxy_briefs() -> dict[str, set[int]]:
     """Live px-* peers -> issue numbers named in their CURRENT launch brief header.
@@ -195,6 +254,12 @@ def _live_proxy_briefs() -> dict[str, set[int]]:
     a live (pane not dead) tmux window `px-px-X`/`px-X` exists, its parent is the
     proxy-agent run.sh, and the brief that run.sh feeds on stdin names exactly ONE
     issue (#NNNN) in its first 400 chars. Anything else is unverified (empty set).
+
+    V2 lanes (2026-12-04, proxy-ops-selector-v2): `claude -p --name proxy-X` whose parent is
+    proxy_worker.py <job-dir>/job.json. Same fail-closed shape: exactly one live process, a live
+    window bound by @proxy_name == the run name, `--settings` pointing into the job dir, a job.json
+    that names the same lane and dir, a launcher-owned prompt.md not rewritten after the process
+    started, and a brief file still byte-identical to the copy inside prompt.md (`_v2_brief_issues`).
     """
     import time as _time
     ps = subprocess.run(["/bin/ps", "-ww", "-axo", "pid=,ppid=,etime=,command="],
@@ -213,6 +278,7 @@ def _live_proxy_briefs() -> dict[str, set[int]]:
     windows = subprocess.run(["tmux", "list-windows", "-a", "-F", "#{window_name}\t#{pane_dead}\t#{@proxy_name}"],
                              capture_output=True, text=True, timeout=5, check=True).stdout
     alive_windows = set()
+    bound_windows = set()
     for line in windows.splitlines():
         if "\t" in line:
             cols = line.split("\t")
@@ -225,6 +291,7 @@ def _live_proxy_briefs() -> dict[str, set[int]]:
             # (pre-label) windows are matched by the legacy px-<run-name> window name.
             if bound:
                 alive_windows.add(bound)
+                bound_windows.add(bound)
             alive_windows.add(re.sub(r"^px-(?=px-)", "", name))
     seen: dict[str, list[int]] = {}
     for pid, (_ppid, cmd) in procs.items():
@@ -234,15 +301,28 @@ def _live_proxy_briefs() -> dict[str, set[int]]:
         if len(argv) < 4 or argv[0] not in _CLAUDE_BINARIES or argv[1] != "-p" or "--name" not in argv:
             continue
         i = argv.index("--name") + 1
-        if i < len(argv) and re.fullmatch(r"px-[A-Za-z0-9_-]+", argv[i]):
+        if i < len(argv) and re.fullmatch(r"(?:px|proxy)-[A-Za-z0-9_-]+", argv[i]):
             seen.setdefault(argv[i], []).append(pid)
     live: dict[str, set[int]] = {}
     for peer, pids in seen.items():
-        if len(pids) != 1 or peer not in alive_windows:
+        if len(pids) != 1:
+            continue
+        if peer.startswith("proxy-"):
+            # V2 lanes are bound by the @proxy_name window option only; a window that merely
+            # carries the run name as its tmux name is not a binding.
+            if peer not in bound_windows:
+                continue
+            try:
+                issues = _v2_brief_issues(pids[0], peer, procs, started)
+            except (OSError, ValueError, KeyError, TypeError, IndexError):
+                issues = set()
+            live[peer] = issues if len(issues) == 1 else set()
+            continue
+        if peer not in alive_windows:
             continue
         parent = procs.get(procs[pids[0]][0])
         rm = re.search(r"\s(\S+/run\.sh)\b", " " + parent[1]) if parent else None
-        issues: set[int] = set()
+        issues = set()
         try:
             run = Path(rm.group(1)).read_text(errors="replace") if rm else ""
             bm = re.search(r"<\s+'?([^'\s]+)'?\s+2>", run)
@@ -265,13 +345,7 @@ def _live_proxy_briefs() -> dict[str, set[int]]:
             after = brief.stat()
             if (before.st_ino, before.st_size, before.st_mtime_ns) != (after.st_ino, after.st_size, after.st_mtime_ns):
                 raise ValueError("brief changed during read")
-            # CTO REVISE #2: only the explicit OWNING task counts: an `ISSUE: N` header
-            # line, else lines that START with `#N` (the task headline). Mentions inside
-            # prose (Depends on #N, PR #N, history) never bind.
-            explicit = {int(n) for n in re.findall(r"(?im)^ISSUE:\s*#?([1-9][0-9]{3,6})\b(?!\s*[,/&+])", text)}
-            headline = {int(n) for n in re.findall(r"(?m)^#([1-9][0-9]{3,6})\b", text[:1200])}
-            pr_refs = {int(n) for n in re.findall(r"(?im)^PR:\s*#?([1-9][0-9]{3,6})\b(?!\s*[,/&+])", text)}
-            issues = (explicit if explicit else headline) | pr_refs
+            issues = _brief_issue_refs(text)
         except (OSError, ValueError):
             issues = set()
         live[peer] = issues if len(issues) == 1 else set()
