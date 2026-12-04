@@ -54,12 +54,23 @@ def _argv(tmp_path, monkeypatch, model, model_arg=None):
     return pw.worker_cmd(job, {'PATH': '/bin'}, 'brief', None)
 
 
-@pytest.mark.parametrize('model, arg', ((INK, INK), ('claude-sonnet-5-5', 'claude-sonnet-5-5'), ('ultra/claude-sonnet-5-5', 'ultra/claude-sonnet-5-5')))
-def test_spark_and_claude_lanes_pass_effort_high_so_settings_cannot_set_medium(tmp_path, monkeypatch, model, arg):
+@pytest.mark.parametrize('model, arg, effort', (
+    (INK, INK, 'max'),
+    ('claude-sonnet-5-5', 'claude-sonnet-5-5', 'high'),
+    ('ultra/claude-sonnet-5-5', 'ultra/claude-sonnet-5-5', 'high'),
+))
+def test_each_pool_passes_its_own_effort_so_settings_cannot_set_medium(tmp_path, monkeypatch, model, arg, effort):
+    # Spark must send max: a request-level effort overrides the Spark server default (reasoning_effort max).
     argv = _argv(tmp_path, monkeypatch, model, arg)
     assert argv[0] == '/bin/echo'
     i = argv.index('--effort')
-    assert argv[i + 1] == 'high' and argv.count('--effort') == 1
+    assert argv[i + 1] == effort and argv.count('--effort') == 1
+
+
+def test_pool_effort_table_is_spark_max_and_claude_ultra_high():
+    assert pw.POOL_EFFORT == {'claude': 'high', 'ultra': 'high', 'spark': 'max'}
+    assert pw.pool_of(INK) == 'spark' and pw.pool_of('claude-sonnet-5-5') == 'claude'
+    assert pw.pool_of('ultra/claude-sonnet-5-5') == 'ultra'
 
 
 def test_codex_lanes_keep_their_own_effort_suffix_and_get_no_claude_flag(tmp_path, monkeypatch):

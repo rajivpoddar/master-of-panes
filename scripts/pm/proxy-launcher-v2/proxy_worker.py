@@ -30,6 +30,8 @@ NO_CONTINUE = ('pm-lock-release', 'prod-', 'manual-lease-release', 'customer-art
 TERMINAL = re.compile(r'^\s*\**\s*(DONE|BLOCKED|HANDOFF)\s*:', re.I)
 QUOTA = re.compile(r'(?im)(?:^\s*(?:api error:|error:|http(?: status)?[: ]|status(?:_code)?[=: ]|retrying[^\n]*?\b)\s*(402|429)\b|"status"\s*:\s*(402|429)\b)')
 CONVEYOR = {'hd-planner', 'hd-builder', 'hd-proof-qa', 'hd-investigator'}
+# Claude CLI --effort per pool (Rajiv C0ALZJHGE49 ts 1796365866.212129, 1796366135.656559): Spark lanes send max, the rest high.
+POOL_EFFORT = {'claude': 'high', 'ultra': 'high', 'spark': 'max'}
 CONTRACT = SCRIPTS / 'proxy-worker-contract.txt'
 
 
@@ -224,9 +226,11 @@ def worker_cmd(job, env, brief, log):
             'user' if job['pm_role'] else 'user,project', '--settings', str(path), '--append-system-prompt', body]
     if allowed.lower() not in ('', '*', 'all tools'):
         args += ['--allowedTools', allowed]
-    # Spark/Inkling too: with no flag the CLI sends output_config.effort from the user's settings effortLevel (medium), never high.
-    if pool_of(model) in ('claude', 'ultra', 'spark') and model != 'pi/' + INK:
-        args += ['--effort', 'high']
+    # With no flag the CLI sends output_config.effort from the user's settings effortLevel (medium). A request-level value also
+    # overrides the Spark server default (reasoning_effort max), so each pool names its own: Spark max, claude/ultra high.
+    effort = POOL_EFFORT.get(pool_of(model))
+    if effort and model != 'pi/' + INK:
+        args += ['--effort', effort]
     if model in (INK, 'pi/' + INK):
         args += ['--strict-mcp-config']
     plugin = HOME / '.claude/pm-skills-plugin'
