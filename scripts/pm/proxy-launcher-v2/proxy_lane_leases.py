@@ -44,37 +44,25 @@ def owned(list_text, lane):
     return found
 
 
-def live(box, alias, state_root, now):
-    """'' when the pool lease can be released, else why it is left."""
-    for pool in ('pool-cx33', 'pool'):
-        path = Path(state_root) / pool / (box + '.lease')
-        try:
-            record = json.loads(path.read_text())
-        except FileNotFoundError:
-            continue
-        except (OSError, ValueError):
-            return 'unverified'
-        if not isinstance(record, dict) or record.get('alias') != alias:
-            continue
-        if record.get('state') != 'leased':
-            return 'state_' + re.sub(r'[^a-z_]', '', str(record.get('state')))[:20]
-        kept = record.get('last_keepalive')
-        if type(kept) not in (int, float) and kept is not None:
-            return 'unverified'
-        return 'live' if kept and now - kept < FRESH_KEEPALIVE_S else ''
-    return 'unverified'
-
-
-def pool_owned(state_root, lane):
+def pool_owned(state_root, lane, now=None):
     """Snapshot exact-owner leases under the canonical pool locks; never mutate the ledger."""
     found, errors = [], []
+    now = time.time() if now is None else now
     if not lane or lane.startswith('qa-'):
         return found, errors
     for pool in ('pool-cx33', 'pool'):
         directory = Path(state_root) / pool
         try:
             with (directory / '.lock').open('r') as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                deadline = time.monotonic() + 1.5
+                while True:
+                    try:
+                        fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        if time.monotonic() >= deadline:
+                            raise
+                        time.sleep(min(0.05, max(0, deadline - time.monotonic())))
                 for path in directory.glob('*.lease'):
                     try:
                         record = json.loads(path.read_text())
@@ -87,7 +75,13 @@ def pool_owned(state_root, lane):
                     alias = record.get('alias')
                     if (record.get('owner') == lane and record.get('state') in ('leased', 'running')
                             and isinstance(alias, str) and ALIAS.fullmatch(alias)):
-                        found.append((alias, pool))
+                        kept = record.get('last_keepalive')
+                        if kept is not None and type(kept) not in (int, float):
+                            errors.append((alias, 'unverified'))
+                        elif kept and now - kept < FRESH_KEEPALIVE_S:
+                            errors.append((alias, 'run_active_keepalive_fresh'))
+                        else:
+                            found.append((alias, pool))
         except (OSError, BlockingIOError):
             errors.append((pool, 'unavailable'))
     return found, errors
@@ -111,18 +105,22 @@ def release(lane, *, rtb=None, env=None, state_root=None, wait_s=150, now=None, 
     if not os.access(rtb, os.X_OK):
         return Result()  # no test-box tooling on this host
     env = dict(os.environ if env is None else env)
+    if not lane or lane.startswith('qa-'):
+        return Result()
+    listing_text, list_errors = '', []
     try:
         listing = subprocess.run([str(rtb), 'list'], capture_output=True, text=True, errors='replace', timeout=90, env=env,
                                  stdin=subprocess.DEVNULL)
+        if listing.returncode:
+            list_errors.append(('list', 'unavailable'))
+        else:
+            listing_text = listing.stdout
     except (OSError, subprocess.SubprocessError):
-        return Result(left=[('list', 'unavailable')])
-    if listing.returncode:
-        return Result(left=[('list', 'unavailable')])
-    if not lane or lane.startswith('qa-'):
-        return Result()
-    pools, left = pool_owned(state_root or env.get('RTB_STATE') or STATE, lane)
+        list_errors.append(('list', 'unavailable'))
+    pools, left = pool_owned(state_root or env.get('RTB_STATE') or STATE, lane, now=now)
+    left = list_errors + left
     # Keep the existing Mac/ephemeral behavior; pool ownership comes only from locked ledgers.
-    held = [(target, '') for target, box in owned(listing.stdout, lane) if not box] + pools
+    held = [(target, '') for target, box in owned(listing_text, lane) if not box] + pools
     why = lane_live() if held and lane_live else ''
     if why:  # another process already runs a lane with this name
         return Result(left=left + [(target, why) for target, _ in held])

@@ -1,6 +1,8 @@
 """Focused proof for lane-exit remote test-box lease release (proxy_lane_leases + the worker's finish()). A stub stands in for remote-test-box.sh."""
+import fcntl
 import json
 import os
+import threading
 from pathlib import Path
 import subprocess
 import time
@@ -92,11 +94,12 @@ def stub(tmp_path):
     return s
 
 
-def test_exit_releases_exact_owner_even_with_fresh_keepalive(stub):
+def test_exit_keeps_fresh_run_and_releases_missing_keepalive(stub):
     result = stub.release()
-    assert sorted(c for c in stub.calls() if c.startswith('down')) == sorted(f'down {t}' for t in (MAC, EPH, A, C))
-    assert set(result.released) == {MAC, EPH, A, C}
-    assert leases.live('rtb-tpool-05-043308', C, stub.state, time.time()) == 'live'
+    assert sorted(c for c in stub.calls() if c.startswith('down')) == sorted(f'down {t}' for t in (MAC, EPH, A))
+    assert set(result.released) == {MAC, EPH, A}
+    assert (C, 'run_active_keepalive_fresh') in result.left
+    assert f'{C}:run_active_keepalive_fresh' in result.note()
 
 
 def test_a_stale_keepalive_does_not_count_as_live(stub):
@@ -120,20 +123,26 @@ def test_a_down_still_running_after_the_wait_is_left_pending(stub):
     assert time.monotonic() - started < 3.5 and (A, 'down_pending') in result.left and MAC in result.released
 
 
-@pytest.mark.parametrize('prepare', [
-    lambda s: (s.state / 'pool-cx33' / 'rtb-tpool-01-054749.lease').unlink(),  # no ledger record
-    lambda s: s.ledger('rtb-tpool-01-054749', 'rtbl-0000000000000000-000000'),  # another lease on that box
-    lambda s: (s.state / 'pool-cx33' / 'rtb-tpool-01-054749.lease').write_text('{not json'),
-    lambda s: s.ledger('rtb-tpool-01-054749', A, last_keepalive='soon'),
-])
-def test_an_unverifiable_pool_lease_is_left(stub, prepare):
-    prepare(stub)
-    assert leases.live('rtb-tpool-01-054749', A, stub.state, time.time()) == 'unverified'
+def test_an_unverifiable_keepalive_is_left(stub):
+    stub.ledger('rtb-tpool-01-054749', A, last_keepalive='soon')
+    result = stub.release()
+    assert (A, 'unverified') in result.left and f'down {A}' not in stub.calls()
+
+
+def test_lock_contention_waits_then_reads(stub):
+    with (stub.state / 'pool-cx33' / '.lock').open('r') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        timer = threading.Timer(0.3, lambda: fcntl.flock(lock, fcntl.LOCK_UN))
+        timer.start()
+        try:
+            result = stub.release()
+        finally:
+            timer.join()
+    assert A in result.released and (C, 'run_active_keepalive_fresh') in result.left
 
 
 def test_a_lease_not_in_state_leased_is_left(stub):
     stub.ledger('rtb-tpool-01-054749', A, state='expired')
-    assert leases.live('rtb-tpool-01-054749', A, stub.state, time.time()) == 'state_expired'
     assert A not in stub.release().released and f'down {A}' not in stub.calls()
 
 
@@ -148,16 +157,18 @@ def test_only_valid_targets_are_ever_passed_to_down(stub):
 def test_a_lane_name_still_live_elsewhere_releases_nothing(stub):
     result = stub.release(lane_live=lambda: 'live_lane_process')
     assert not any(c.startswith('down') for c in stub.calls())
-    assert set(result.left) == {(t, 'live_lane_process') for t in (MAC, EPH, A, C)}
+    assert set(result.left) == {(t, 'live_lane_process') for t in (MAC, EPH, A)} | {(C, 'run_active_keepalive_fresh')}
 
 
 def test_list_failures_and_a_missing_tool_fail_open(stub, tmp_path):
     stub.set('list-fails', 1)
-    assert stub.release().note() == 'lease_left=list:unavailable' and not any(c.startswith('down') for c in stub.calls())
+    result = stub.release()
+    assert ('list', 'unavailable') in result.left and (C, 'run_active_keepalive_fresh') in result.left
+    assert result.released == [A] and f'down {A}' in stub.calls()
     assert leases.release(LANE, rtb=tmp_path / 'nope.sh').note() == ''
     stub.set('list.txt', LIST.replace(LANE, 'someone-else'))
     (stub.dir / 'list-fails').unlink()
-    assert set(stub.release().released) == {A, C}  # ledger, not listing, owns pool attribution
+    assert set(stub.release().released) == {A}  # ledger, not listing, owns pool attribution
 
 
 def test_other_and_qa_owners_are_never_released(stub):
@@ -242,7 +253,9 @@ def make_lane(tmp_path, monkeypatch, stub, **job_env):
 def test_finish_releases_the_lanes_leases_and_reports_them_on_the_stop_line(stub, tmp_path, monkeypatch):
     lane, seen, jobdir = make_lane(tmp_path, monkeypatch, stub)
     assert lane.finish(143) == 143
-    assert set(seen.read_text().removeprefix('lease_released=').split(',')) == {MAC, EPH, A, C}
+    released, left = seen.read_text().split(' lease_left=')
+    assert set(released.removeprefix('lease_released=').split(',')) == {MAC, EPH, A}
+    assert left == f'{C}:run_active_keepalive_fresh'
     assert json.loads((jobdir / 'receipt.json').read_text())['rc'] == 143
 
 
