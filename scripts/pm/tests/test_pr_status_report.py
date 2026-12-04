@@ -554,6 +554,51 @@ def test_named_lanes_require_a_live_process_and_explicit_pr(tmp_path):
     assert owners == {7233: (names[0], 'build/rework'), 7234: (names[1], 'build/rework')}
 
 
+def test_pgrep_non_zero_rc_reports_unavailable(monkeypatch):
+    monkeypatch.setattr(report.subprocess, 'run',
+                        lambda *a, **kw: subprocess.CompletedProcess(a, 3, '', ''))
+    assert report.live_proxy_lanes(Path('/nonexistent')) is report.UNAVAILABLE
+    pr = dict(number=129, headRefOid='a' * 40, isDraft=False, labels=[], comments=[], proxy_unavailable=True)
+    lines, _ = report.render([pr], {}, [], [], {}, NOW)
+    assert 'owner unavailable' in lines[0] and 'unowned' not in lines[0]
+
+
+def test_issue_binding_binds_to_pr_closing_issue(tmp_path):
+    name = 'proxy-plan-15821h'
+    lane = tmp_path / name
+    lane.mkdir()
+    brief = lane / 'brief.md'
+    brief.write_text('Issue #15821\nBRANCH: feature/x\n')
+    (lane / 'manifest.json').write_text(json.dumps(dict(
+        name=name, pid=41, state='running', type='hd-builder',
+        started_at=NOW.isoformat(), running_at=NOW.isoformat(), brief=str(brief))))
+    commands = {'41': f'/bin/claude -p --name {name}'}
+    with (patch.object(report.subprocess, 'run', return_value=subprocess.CompletedProcess(
+            [], 0, f'41 {commands["41"]}')),
+          patch.object(report, 'process_identity', side_effect=lambda pid: ('9', NOW, commands[str(pid)])),
+          patch.object(report, 'prs_closing_issue', return_value=[15847])):
+        owners = report.live_proxy_lanes(tmp_path)
+    assert owners == {15847: (name, 'build/rework')}
+
+
+def test_branch_binding_binds_to_pr_with_head_branch(tmp_path):
+    name = 'proxy-plan-15821h'
+    lane = tmp_path / name
+    lane.mkdir()
+    brief = lane / 'brief.md'
+    brief.write_text('BRANCH: feature/x\n')
+    (lane / 'manifest.json').write_text(json.dumps(dict(
+        name=name, pid=42, state='running', type='hd-builder',
+        started_at=NOW.isoformat(), running_at=NOW.isoformat(), brief=str(brief))))
+    commands = {'42': f'/bin/claude -p --name {name}'}
+    with (patch.object(report.subprocess, 'run', return_value=subprocess.CompletedProcess(
+            [], 0, f'42 {commands["42"]}')),
+          patch.object(report, 'process_identity', side_effect=lambda pid: ('9', NOW, commands[str(pid)])),
+          patch.object(report, 'prs_with_head_branch', return_value=[15847])):
+        owners = report.live_proxy_lanes(tmp_path)
+    assert owners == {15847: (name, 'build/rework')}
+
+
 @pytest.mark.parametrize('case,owns', [
     ('reused-name', False), ('recycled-pid', False), ('legacy-live', True),
     ('continuation', True), ('unknown-pr', False),

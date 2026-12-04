@@ -36,6 +36,9 @@ PROXY_LAUNCH = re.compile(
     r'^\[(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)\] LAUNCH name=(\S+) '
     r'ISSUE:\S+ PR:([1-9]\d*|UNKNOWN)(?=\s|$)')
 BRIEF_PR = re.compile(r'^[ \t]*PR[ \t]*:[ \t]*#?([1-9]\d*)\b', re.I | re.M)
+BRIEF_ISSUE = re.compile(r'[Ii]ssue\s*[:#\s]*([1-9]\d*)\b')
+BRIEF_BRANCH = re.compile(r'^[ \t]*BRANCH\s*:\s*([A-Za-z0-9._/-]+)', re.I | re.M)
+UNAVAILABLE = object()  # sentinel for "liveness lookup failed"; distinct from an empty owner dict
 FOOTER = 'PM: process with Skill(hourly-per-pr-processing) in this thread.'
 GH_ERRORS = (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError)
 PROXY_STAGE = {'pm-admission-reviewer': '12b', 'hd-proof-qa': 'QA', 'pm-proof-qa': 'QA',
@@ -171,6 +174,9 @@ def lane_binding(pid, name, run_dir):
         if re.fullmatch(r'[1-9]\d*', pr):
             return manifest.get('started_at', ''), int(pr), manifest.get('type', '')
 
+    bound_pr = _bind_by_issue_or_branch(base, manifest)
+    if bound_pr is not None:
+        return manifest.get('started_at', ''), bound_pr, manifest.get('type', '')
     try:
         bound = live_launch_header(pid, name, identity)
     except (OSError, subprocess.SubprocessError, ValueError, IndexError, KeyError):
@@ -189,17 +195,103 @@ def lane_binding(pid, name, run_dir):
     return launch[1], int(launch[3]), role
 
 
+
+def _repo_owner_name():
+    parts = REPO.split('/', 1)
+    return (parts[0], parts[1]) if len(parts) == 2 else (None, None)
+
+
+def _graphql(query):
+    try:
+        doc = gh('api', 'graphql', '-f', 'query=' + query)
+    except GH_ERRORS as exc:
+        print(f'WARN issue/branch binding lookup failed: {exc}', file=sys.stderr)
+        return {}
+    return doc if isinstance(doc, dict) and not doc.get('errors') else {}
+
+
+def prs_closing_issue(number):
+    owner, repo = _repo_owner_name()
+    if not owner:
+        return []
+    query = (f'query {{ repository(owner:"{owner}", name:"{repo}") {{ issue(number:{number}) {{ '
+             'timelineItems(itemTypes:[CROSS_REFERENCED_EVENT], first:50) '
+             '{ nodes { ... on CrossReferencedEvent { source { ... on PullRequest { number } } } } } } } }}')
+    doc = _graphql(query)
+    issue = ((doc.get('data') or {}).get('repository') or {}).get('issue') or {}
+    nodes = ((issue.get('timelineItems') or {}).get('nodes')) or []
+    return sorted({node['source']['number'] for node in nodes
+                   if node.get('source') and node['source'].get('number')})
+
+
+def prs_with_head_branch(branch):
+    owner, repo = _repo_owner_name()
+    if not owner:
+        return []
+    safe = branch.replace('\\', '\\\\').replace('"', '\\"')
+    query = (f'query {{ repository(owner:"{owner}", name:"{repo}") {{ '
+             f'pullRequests(states:[OPEN], headRefName:"{safe}", first:10) {{ nodes {{ number }} }} }} }}')
+    doc = _graphql(query)
+    prs = ((doc.get('data') or {}).get('repository') or {}).get('pullRequests') or {}
+    return sorted({node['number'] for node in (prs.get('nodes') or []) if node.get('number')})
+
+
+def _bind_by_issue_or_branch(base, manifest):
+    issue_numbers = set()
+    branches = set()
+    for path in (base / 'active/original-brief.txt', Path(manifest.get('brief') or '/dev/null')):
+        try:
+            with path.open(encoding='utf-8', errors='replace') as handle:
+                text = handle.read(200000)
+        except OSError:
+            continue
+        issue_numbers.update(BRIEF_ISSUE.findall(text))
+        match = BRIEF_BRANCH.search(text)
+        if match:
+            branches.add(match.group(1).strip())
+    issue = str(manifest.get('issue') or '').strip()
+    if issue:
+        issue_numbers.add(issue)
+    cwd = manifest.get('cwd')
+    if cwd:
+        try:
+            proc = subprocess.run(['git', '-C', cwd, 'rev-parse', '--abbrev-ref', 'HEAD'],
+                                  capture_output=True, text=True, timeout=5)
+            branch = proc.stdout.strip()
+            if branch and branch != 'HEAD':
+                branches.add(branch)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    for number in sorted(issue_numbers):
+        if not re.fullmatch(r'[1-9]\d*', number):
+            continue
+        prs = prs_closing_issue(int(number))
+        if len(prs) == 1:
+            return prs[0]
+    for branch in sorted(branches):
+        branch = branch.strip()
+        if not branch:
+            continue
+        prs = prs_with_head_branch(branch)
+        if len(prs) == 1:
+            return prs[0]
+    return None
+
+
 def live_proxy_lanes(run_dir=None):
     """Only a live, launch-bound Claude process can own an explicit PR."""
     try:
         result = subprocess.run(['pgrep', '-fl', 'claude -p --name '],
-                                capture_output=True, encoding='utf-8', errors='replace', timeout=5)
+                                capture_output=True, encoding='utf-8', errors='replace', timeout=5,
+                                env={**os.environ, 'LC_ALL': 'C'})
         if result.returncode == 1:  # no matches
             return {}
-        result.check_returncode()
+        if result.returncode != 0:
+            print(f'WARN proxy liveness lookup failed: pgrep exit {result.returncode}', file=sys.stderr)
+            return UNAVAILABLE
     except (OSError, subprocess.SubprocessError) as exc:
         print(f'WARN proxy liveness lookup failed: {exc}', file=sys.stderr)
-        return {}
+        return UNAVAILABLE
 
     owners = {}
     for line in result.stdout.splitlines():
@@ -360,9 +452,12 @@ def collect():
                 re.search(r'#' + str(pr['number']) + r'\b', body)
                 and pr['headRefOid'][:12] in body for body in messages)
     proxies = live_proxy_lanes()
+    proxy_unavailable = proxies is UNAVAILABLE
     for pr in prs:
-        if pr['number'] in proxies:
+        if not proxy_unavailable and pr['number'] in proxies:
             pr['live_proxy'] = proxies[pr['number']]
+        elif proxy_unavailable:
+            pr['proxy_unavailable'] = True
         elif pr['isDraft']:
             pr['tip_at'] = fetch_draft_tip(pr['headRefOid'])
     annotate_review_caps(prs)
@@ -696,7 +791,7 @@ def classify(pr, runs, slots, obligations, prior, now):
         action = f'{cap} review cap reached; {action}'
     if idle:
         action = f'draft idle >24h; {action}'
-    safe_owner = re.sub(r'[\r\n]+', ' ', owner or 'unowned')
+    safe_owner = re.sub(r'[\r\n]+', ' ', 'owner unavailable' if pr.get('proxy_unavailable') and not owner else owner or 'unowned')
     line = (f'#{number} {"draft" if pr["isDraft"] else "ready"} · {gate or "checks unavailable"} '
             f'[{"; ".join(details)}] · {safe_owner}{review} · {action} · {movement}')
     return line, {'gate': gate, 'since': since.isoformat(), 'head': head, 'since_head': since_head}, actionable, active_owner
