@@ -9,6 +9,11 @@ tails the stream and SIGTERMs; this module only decides.
 PROXY_SILENT_TIMEOUT_S  default 720 (12 minutes), builder and watched lanes. Fires
 when no tool call is in flight and no tool call has been seen for that long. A
 quiet stream is "silent"; a stream that keeps emitting text is "no-tool-call".
+PROXY_PATIENT_NO_TOOL_S default 2400 (40 minutes). Once the lane has a verified edit or commit
+(`edited`) or has issued a run_in_background=true Bash or a Monitor call, text-only "waiting"
+turns are expected (the background call returns at once), so the no-tool-call tolerance rises
+from the silent timeout to this value. A dead stream is still "silent" at PROXY_SILENT_TIMEOUT_S,
+and the lane wall clock still bounds everything.
 PROXY_ZERO_EDIT_TURNS   default 60 for any named-model lanes, 25 for unknown lanes, BUILDER lanes only. Fires when that many turns
 have closed with no successful Edit or Write result and no git commit that moved
 the lane worktree HEAD. A failed Edit, a commit command whose result is an error,
@@ -70,6 +75,12 @@ def zero_edit_default(model=None):
     """Zero-edit turn cap by model class (Rajiv ts 1796195464.840379): Inkling/Claude/Codex/grok
     lanes 60. An unknown model keeps the conservative 25."""
     return 60 if str(model or '').strip() else 25
+
+
+def patient_limit(env, silent_s):
+    """No-tool-call tolerance for a lane that edited or went to background/Monitor work.
+    Never below the silent timeout."""
+    return max(float(silent_s), _num(env, 'PROXY_PATIENT_NO_TOOL_S', 2400))
 
 
 def limits(env, model=None):
@@ -155,13 +166,14 @@ def make_guard(name, lane_type, env, started=None, lane_age=0.0, head_fn=None, m
         return None
     started = time.monotonic() if started is None else float(started)
     silent_s, zero_turns = limits(env, model)
+    patient_s = patient_limit(env, silent_s)
     if scope == 'builder':
-        return Guard(silent_s=silent_s, zero_turns=zero_turns, started=started, head_fn=head_fn, scope=scope,
+        return Guard(silent_s=silent_s, zero_turns=zero_turns, patient_s=patient_s, started=started, head_fn=head_fn, scope=scope,
                      wall_s=wall_limit(env, lane_type) if lane_type == 'hd-builder' else None,
                      wall_origin=started - max(0.0, float(lane_age)), diff_fn=diff_fn,
                      nudge=((lambda reads: nudge_pi(name, env, reads)) if str(model or '').startswith('pi/') else nudge_fn)
                      if nudge_model(model, env) else None)
-    return Guard(silent_s=silent_s, zero_turns=0, started=started, scope=scope,
+    return Guard(silent_s=silent_s, zero_turns=0, started=started, scope=scope, patient_s=patient_s,
                  wall_s=wall_limit(env, lane_type), wall_origin=started - max(0.0, float(lane_age)))
 
 
@@ -250,8 +262,11 @@ def nudge_pi(name, env, reads):
 
 class Guard:
     def __init__(self, silent_s, zero_turns, started=None, wall_s=None, wall_origin=None, head_fn=None, scope='builder',
-                 diff_fn=None, nudge=None):
+                 diff_fn=None, nudge=None, patient_s=None):
         self.silent_s = float(silent_s)
+        # No-tool-call tolerance once edited or backgrounded; None keeps the old behaviour.
+        self.patient_s = max(self.silent_s, float(patient_s)) if patient_s else self.silent_s
+        self.background = False
         # 0 or None disables the zero-edit cap (watched lanes).
         self.zero_turns = int(zero_turns or 0)
         self.scope = scope
@@ -347,9 +362,13 @@ class Guard:
         if self.check_wall(now) or self.inflight:
             return self.reason
         now = float(now)
-        if now - self.last_tool_at >= self.silent_s:
-            quiet = now - self.last_event_at >= self.silent_s
-            self.reason = 'silent' if quiet else 'no-tool-call'
+        idle = now - self.last_tool_at
+        if idle >= self.silent_s:
+            if now - self.last_event_at >= self.silent_s:
+                # A dead stream is silent at the short timeout, edited or not.
+                self.reason = 'silent'
+            elif idle >= (self.patient_s if (self.edited or self.background) else self.silent_s):
+                self.reason = 'no-tool-call'
         return self.reason
 
     def handoff_line(self, worktree):
@@ -413,6 +432,8 @@ class Guard:
         self.call_n += 1
         args = block.get('input') if isinstance(block.get('input'), dict) else {}
         command = args.get('command') if isinstance(args.get('command'), str) else args.get('cmd')
+        if name.lower() == 'monitor' or str(args.get('run_in_background')).lower() == 'true':
+            self.background = True
         if name.lower() in EDIT_TOOLS:
             kind = 'edit'
         elif isinstance(command, str) and git_commit(command):

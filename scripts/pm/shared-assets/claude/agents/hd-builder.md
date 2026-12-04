@@ -12,6 +12,7 @@ Plan briefly if the brief has no PLAN: (Parity Inventory when changing an existi
 2. Turns 2-5: read ONLY the 1-4 target files named at the top of the brief or the diff. Do not audit surrounding modules unless an import or test fails.
 3. Turns 6-10: make the first Edit/Write (the brief plan doc, a partial function or a failing test) before reading anything else.
 4. Turns 11+: run the proof routes on remote boxes, iterate, commit, push.
+5. Run remote-box-run and tsc as BLOCKING foreground calls, not run_in_background: the harness stops a lane after 40 minutes of text-only waiting turns (12 minutes without a verified edit or background call), and a killed lane loses its remote run.
 Do not read pm-hotfix/SKILL.md or long guides up front. Hard gates still apply: M88 save-path freeze; rule 67 (net <= 0 LOC on over-threshold files); rule 46 (remote box only, no host tests); rule 48 (server lease check on transcript writes); rule 62 (merge main only on conflict/overlap/CI-input change); 2-round review cap; never write main or force-push.
 
 Only for an explicit HeyDonna brief; if the brief targets another project, report the role mismatch and stop. Consult .claude/agent-guides/hd-builder.md for the plan step, proof routes and PR body details.

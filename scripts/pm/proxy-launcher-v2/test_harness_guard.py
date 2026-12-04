@@ -748,3 +748,70 @@ def test_launcher_job_env_carries_the_guard_tunables_to_the_worker(tmp_path, mon
     # The worker merges job env over its own, so the guard reads the lane's value.
     merged = {**os.environ, **job['env']}
     assert hg.limits(merged, job['model']) == (900.0, 60) and hg.wall_limit(merged) == 5400
+
+
+def _text_turn(guard, n, now):
+    guard.feed({'type': 'assistant', 'message': {'id': f'w{n}', 'content': [{'type': 'text', 'text': 'waiting'}]}}, now)
+
+
+def test_patient_no_tool_call_after_edit_or_background_call():
+    assert hg.patient_limit({}, 720) == 2400.0
+    assert hg.patient_limit({'PROXY_PATIENT_NO_TOOL_S': '100'}, 720) == 720.0  # never below silent
+    # Control: no edit and no background call keeps the 720s no-tool-call stop.
+    plain = hg.Guard(silent_s=720, zero_turns=0, started=0, patient_s=2400)
+    _text_turn(plain, 1, 700)
+    assert plain.poll(720) == 'no-tool-call'
+    # Verified edit, then text-only waiting turns: tolerated past 720s, stopped at 2400s.
+    edited = hg.Guard(silent_s=720, zero_turns=0, started=0, patient_s=2400)
+    edited.feed(assistant(1, 'Edit')[1], 0)
+    edited.feed(assistant(1, 'Edit')[2], 0)
+    assert edited.edited
+    for n, t in enumerate(range(100, 2400, 300), start=2):
+        _text_turn(edited, n, t)
+        assert edited.poll(t + 1) == '', t
+    _text_turn(edited, 99, 2399)
+    assert edited.poll(2399) == ''
+    assert edited.poll(2400) == 'no-tool-call'
+    # run_in_background Bash returns at once; later waiting turns are tolerated the same way.
+    bg = hg.Guard(silent_s=720, zero_turns=0, started=0, patient_s=2400)
+    bg.feed({'type': 'assistant', 'message': {'id': 'b1', 'content': [{'type': 'tool_use', 'name': 'Bash',
+             'input': {'command': 'remote-box-run.sh -- x', 'run_in_background': True}}]}}, 0)
+    bg.feed({'type': 'user', 'message': {'content': [{'type': 'tool_result', 'content': 'started'}]}}, 1)
+    assert bg.background and not bg.edited
+    _text_turn(bg, 2, 1500)
+    assert bg.poll(1501) == ''
+    _text_turn(bg, 3, 2400)
+    assert bg.poll(2401) == 'no-tool-call'
+    # Monitor counts as background work too.
+    mon = hg.Guard(silent_s=720, zero_turns=0, started=0, patient_s=2400)
+    mon.feed({'type': 'assistant', 'message': {'id': 'm1', 'content': [{'type': 'tool_use', 'name': 'Monitor', 'input': {}}]}}, 0)
+    mon.feed({'type': 'user', 'message': {'content': [{'type': 'tool_result', 'content': 'ok'}]}}, 1)
+    _text_turn(mon, 2, 1000)
+    assert mon.background and mon.poll(1001) == ''
+    # A foreground Bash with run_in_background false does not arm patience.
+    fg = hg.Guard(silent_s=720, zero_turns=0, started=0, patient_s=2400)
+    fg.feed({'type': 'assistant', 'message': {'id': 'f1', 'content': [{'type': 'tool_use', 'name': 'Bash',
+             'input': {'command': 'ls', 'run_in_background': False}}]}}, 0)
+    assert not fg.background
+
+
+def test_patient_lane_still_stops_silent_at_720_and_on_wall():
+    # Dead stream (no events at all) after an edit is still 'silent' at the short timeout.
+    dead = hg.Guard(silent_s=720, zero_turns=0, started=0, patient_s=2400)
+    dead.edited = True
+    assert dead.poll(719) == '' and dead.poll(720) == 'silent'
+    dead_bg = hg.Guard(silent_s=720, zero_turns=0, started=0, patient_s=2400)
+    dead_bg.background = True
+    assert dead_bg.poll(720) == 'silent'
+    # Wall clock still bounds a patient lane that keeps chatting.
+    walled = hg.Guard(silent_s=720, zero_turns=0, started=0, patient_s=2400, wall_s=7200)
+    walled.edited = True
+    _text_turn(walled, 1, 7199)
+    assert walled.poll(7200) == 'wall-clock'
+
+
+def test_make_guard_wires_patient_limit():
+    guard = hg.make_guard('proxy-rw-1', 'hd-builder', {}, started=0)
+    assert guard.silent_s == 720 and guard.patient_s == 2400
+    watched = hg.make_guard('admit-1', 'claude', {'PROXY_PATIENT_NO_TOOL_S': '3000'}, started=0)
+    assert watched.patient_s == 3000
