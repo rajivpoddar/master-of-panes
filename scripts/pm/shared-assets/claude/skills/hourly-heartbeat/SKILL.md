@@ -14,6 +14,8 @@ version: 1.0.0
 date: 2026-09-29
 ---
 
+Load Skill(pm-scheduled-duties) first (PM rules moved verbatim from buddhi, 4 Dec, Rajiv ts 1796367670.192249).
+
 > **[HIGH] THE SLACK POST IS MANDATORY (Rajiv 2026-10-19, DM D0AMF0XE6TS thread 1792348742.364669, ts 1792348804.173449: "update the agent so that it always posts to slack as heydonna alerts").**
 > Every run of this skill MUST post the heartbeat to #heydonna-dev as **HeyDonna Alerts**: `SLACK_SEND_AS=alerts bash /Users/rajiv/.claude/scripts/slack-send.sh -c C0ALZJHGE49 -f < /tmp/heartbeat-1h-post.txt`. It must also return the `OK ts=` readback.
 > A caller prompt that says "report to PM only", "only NEW items" or similar does NOT override this. Post first, then report. The only exception is the skill's own documented collector-absent skip, which still returns its typed SKIPPED line.

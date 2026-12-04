@@ -3,6 +3,9 @@ name: hourly-report-processing
 description: PM processing of the posted "Hourly — HH:MM IST" heartbeat report in #heydonna-dev. Investigates every error class in it, drives every open PR to its next transition, and starts work for idle capacity (hd lanes via launch-agent), all in the same PM turn. Use whenever a HeyDonna Alerts hourly post (or Rajiv's question on it) arrives.
 ---
 
+Load Skill(incident-exceptions) first (PM rules moved verbatim from buddhi, 4 Dec, Rajiv ts 1796367670.192249).
+Load Skill(pm-scheduled-duties) first (PM rules moved verbatim from buddhi, 4 Dec, Rajiv ts 1796367670.192249).
+
 # Hourly Report Processing
 
 Source: Rajiv, DM D0AMF0XE6TS thread 1791206320.393239, 2026-10-05 18:48 IST:
