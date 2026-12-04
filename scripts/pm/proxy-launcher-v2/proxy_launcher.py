@@ -267,7 +267,11 @@ def _fresh_spark_counts(sample, now):
             all(type(sample.get(k)) is int and sample[k] >= 0 for k in ('active_requests', 'queued_requests')))
 
 
-def _spark_gate(env, sample, now, *, continuation=False):
+def spark_admit_stamp(env):
+    return run_root(env) / 'spark-last-admit.json'
+
+
+def _spark_gate(env, sample, now, *, continuation=False, last_admit=None):
     if not _fresh_spark_counts(sample, now):
         return lambda _: (False, 'spark_throughput_unavailable')
     if sample.get('warming_up') is True:
@@ -276,9 +280,12 @@ def _spark_gate(env, sample, now, *, continuation=False):
     if queued > 1:
         return lambda _: (False, 'spark_queue_backlog')
     if active == queued == 0:
-        # A genuinely idle engine has no rate. Allow cold start but avoid
-        # admitting a burst against the same idle sample.
-        return lambda live: (False, 'spark_warming') if live and not continuation else (True, 'spark_idle')
+        # A genuinely idle engine has no rate. Allow cold start but avoid admitting a burst against the same idle sample:
+        # refuse only while the last Spark admission is younger than the window. An idle live lane (e.g. one waiting on a
+        # box run) makes the engine read 0/0 indefinitely, so an unbounded refusal blocked every launch (5 Dec 2026).
+        window = number(env, 'PROXY_SPARK_ADMIT_WINDOW_S', 60, lo=0, hi=3600)
+        recent = type(last_admit) in (int, float) and 0 <= now - last_admit < window
+        return lambda live: (False, 'spark_warming') if live and recent and not continuation else (True, 'spark_idle')
     floor = number(env, 'PROXY_SPARK_MIN_TPS', 8, lo=0.01)
     if type(tps) not in (int, float) or not floor < tps < float('inf'):
         return lambda _: (False, 'spark_throughput_low_or_unavailable')
@@ -300,7 +307,8 @@ def spark_throughput(env, *, now=None, continuation=False):
             sample = read_json(path)
             if not _fresh_spark_counts(sample, t):
                 sample = spark_dashboard(env, t)
-            gate.append(_spark_gate(env, sample, t, continuation=continuation))
+            gate.append(_spark_gate(env, sample, t, continuation=continuation,
+                                    last_admit=read_json(spark_admit_stamp(env)).get('at')))
         return gate[0](live)
     return check
 
@@ -909,6 +917,8 @@ def choose(args, req, env, reservation, *, allow_preempt=True):
                         log = grok_meter.receipt_path(output_path(args, env).with_suffix('.log'), env, args.token[:10])
                         record['grok_receipt'] = [time.time(), grok_meter.issue_of(req.brief), str(log.resolve())]
                     atomic(reservation, record)
+                    if pool == 'spark':
+                        atomic(spark_admit_stamp(env), {'at': time.time(), 'token': args.token})
                 elif d.offer:
                     atomic(reservation, {'token': args.token, 'offer_until': time.time() + 300})
             return d
