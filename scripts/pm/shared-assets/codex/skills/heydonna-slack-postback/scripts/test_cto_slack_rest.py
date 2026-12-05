@@ -14,6 +14,10 @@ import tempfile
 import unittest
 from unittest import mock
 
+# main() pre-records verified posts in the tmux-slack-bridge DB (fail-open). Tests must
+# never touch the real one: point BRIDGE_DB at a path that cannot exist.
+os.environ["BRIDGE_DB"] = "/nonexistent/cto-slack-rest-tests/bridge.db"
+
 import cto_slack_rest
 from cto_slack_rest import normalize_prose_number_spacing, normalize_whitespace_escapes
 

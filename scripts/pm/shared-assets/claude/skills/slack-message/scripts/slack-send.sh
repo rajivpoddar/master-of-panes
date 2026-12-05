@@ -980,9 +980,6 @@ def convert_table_to_codeblock(t):
 # prose-block sections AND the no-table fallback path). Run BEFORE block split
 # so prose surrounding tables also gets converted.
 import re
-text = re.sub(r'\*\*(.+?)\*\*', r'*\1*', text)  # **bold** → *bold*
-text = re.sub(r'__(.+?)__', r'_\1_', text)        # __italic__ → _italic_
-text = re.sub(r'^#{1,6}\s+(.+)$', r'*\1*', text, flags=re.MULTILINE)  # ### header → *header*
 
 # Strip shell-escape artifacts: heredocs with defensive backslash-before-backtick
 # escaping leak literal sequences that render as backslash-backtick in Slack.
@@ -990,6 +987,44 @@ text = text.replace(chr(92) + chr(96), chr(96))
 
 # Drop language tags on fenced code blocks (Slack mrkdwn ignores them).
 text = re.sub(r'^' + chr(96)*3 + r'[a-zA-Z0-9_+-]+\s*$', chr(96)*3, text, flags=re.MULTILINE)
+
+# Markdown to Slack mrkdwn OUTSIDE code (CTO spec C0ALZJHGE49 ts 1796481689.387589, Rajiv OK D0BPG55FG72 ts 1796481586.908939): bold, heading and
+# link conversion. Fenced blocks and inline code spans are stashed first and restored
+# verbatim, so code is never rewritten. Pipe-table rows keep only the legacy bold and
+# underscore-italic conversions (their cells are rich_text and render no mrkdwn).
+# Inline copy of markdown_to_slack_mrkdwn(legacy=True) in
+# ~/.codex/skills/heydonna-slack-postback/scripts/cto_slack_rest.py: keep both in sync
+# (test_slack_send_mrkdwn.py asserts parity). WARNING: this is bash double-quoted text,
+# so no backtick, dollar sign or double quote may appear here; use chr(96) for backticks.
+_md_code = re.compile(chr(96)*3 + r'[\s\S]*?' + chr(96)*3 + r'|' + chr(96) + r'[^' + chr(96) + r'\n]*' + chr(96))
+_md_row = re.compile(r'^\s*\|[^\n]*\|[^\n]*\|')
+_md_bold = re.compile(r'\*\*(?=\S)(.+?)(?<=\S)\*\*')
+_md_link = re.compile(r'\[([^\]\n]+)\]\(((?:https?://|mailto:)(?:[^()\s<>|]|\([^()\s<>|]*\))+)\)')
+_md_head = re.compile(r'^#{1,6}[ \t]+(.+?)[ \t]*$')
+_md_stash = re.compile(r'\x00(\d+)\x00')
+
+def _md_to_mrkdwn(t):
+    if '\x00' in t:
+        return t
+    stash = []
+    def hide(m):
+        stash.append(m.group(0))
+        return '\x00%d\x00' % (len(stash) - 1)
+    lines = []
+    for line in _md_code.sub(hide, t).split('\n'):
+        is_row = bool(_md_row.match(line))
+        line = _md_bold.sub(r'*\1*', line)
+        line = re.sub(r'__(.+?)__', r'_\1_', line)
+        if not is_row:
+            line = _md_link.sub(r'<\2|\1>', line)
+            h = _md_head.match(line)
+            if h:
+                inner = h.group(1)
+                line = inner if re.fullmatch(r'\*[^*]+\*', inner) else '*' + inner + '*'
+        lines.append(line)
+    return _md_stash.sub(lambda m: stash[int(m.group(1))], '\n'.join(lines))
+
+text = _md_to_mrkdwn(text)
 
 # Table rendering paths (priority order — Rajiv directive 2026-05-03:
 # 'i want the tables as slack blockkit tables, not ascii tables'):

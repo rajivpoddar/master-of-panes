@@ -2133,8 +2133,17 @@
       "dependency_status": "closed",
       "mode": 493,
       "ownership_class": "shared-claude-slack-sender",
-      "sha256": "7ef4f1fb13e02e4a026c7879a8656f13ce75fbf435069239f2da66ecea54e88b",
+      "sha256": "b940130abca2c3458c146f41460cbefbe9a005e1fd217830ca327a28205fca13",
       "source_path": "claude/skills/slack-message/scripts/slack-send.sh"
+    },
+    {
+      "canonical_target": "/Users/rajiv/.claude/skills/slack-message/scripts/test_slack_send_mrkdwn.py",
+      "dependencies": [],
+      "dependency_status": "closed",
+      "mode": 420,
+      "ownership_class": "shared-claude-slack-sender",
+      "sha256": "6fab4fb165024d91d008f1527c1d14f05d6cd6d35d30d1ec70a3acdd8c246cad",
+      "source_path": "claude/skills/slack-message/scripts/test_slack_send_mrkdwn.py"
     },
     {
       "canonical_target": "/Users/rajiv/.claude/skills/tmux-pane-screenshot/scripts/pane-screenshot.sh",
@@ -2619,7 +2628,7 @@
       "dependency_status": "closed",
       "mode": 493,
       "ownership_class": "shared-codex-skill-executable",
-      "sha256": "a7381b4d5affe293363b882bd3c40a80f189aeed4f6fc01da60b07e23c3f7c43",
+      "sha256": "e7b5849e8f4fb5da4dab6c0c2a2cc9077c473646ab7a2f2f790465e7bbd759cf",
       "source_path": "codex/skills/heydonna-slack-postback/scripts/cto_slack_rest.py"
     },
     {
@@ -2637,8 +2646,17 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-codex-skill-test",
-      "sha256": "3b20dfdfa3357e0bd0d0252392d0fb7354df63006330f709fd8b912177427710",
+      "sha256": "e0521a9d6f282ec22763e54de478a3998d468abe11081577b4980e5015c97261",
       "source_path": "codex/skills/heydonna-slack-postback/scripts/test_cto_slack_rest.py"
+    },
+    {
+      "canonical_target": "/Users/rajiv/.codex/skills/heydonna-slack-postback/scripts/test_cto_slack_rest_mrkdwn.py",
+      "dependencies": [],
+      "dependency_status": "closed",
+      "mode": 420,
+      "ownership_class": "shared-codex-skill-test",
+      "sha256": "060745f4df904c85c954c1371ad72b8bf2ad3a00ab373bfb5753a6d205d5d7f1",
+      "source_path": "codex/skills/heydonna-slack-postback/scripts/test_cto_slack_rest_mrkdwn.py"
     }
   ],
   "inventory": {
@@ -2655,7 +2673,7 @@
         "path": "~/.codex/skills/codex-stdio-send-message/.git"
       }
     ],
-    "selected_count": 291,
+    "selected_count": 293,
     "source_roots": [
       "~/.claude/dev-slot-rules/22-slot-6-retired.md",
       "~/.claude/dev-slot-rules/22-slot-revati.md",
@@ -2770,7 +2788,9 @@
       "~/.claude/scripts/proxy-agent-notify.py",
       "~/.claude/scripts/proxy-pm-burn.py",
       "/Users/rajiv/Downloads/projects/heydonna-app/.claude/hooks/slack-reply-due.py",
-      "/Users/rajiv/Downloads/projects/heydonna-app/.claude/hooks/slack-reply-due.sh"
+      "/Users/rajiv/Downloads/projects/heydonna-app/.claude/hooks/slack-reply-due.sh",
+      "~/.codex/skills/heydonna-slack-postback/scripts/test_cto_slack_rest_mrkdwn.py",
+      "~/.claude/skills/slack-message/scripts/test_slack_send_mrkdwn.py"
     ]
   },
   "owner": "master-of-panes",

@@ -9,7 +9,9 @@ import hashlib
 import os
 import re
 import secrets
+import sqlite3
 import sys
+import time
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -20,15 +22,129 @@ SLACK_API = "https://slack.com/api"
 EXPECTED_USER_ID = "U0BNFGX2UAX"
 
 
+_STORED_SLACK_LINK = re.compile(r"<((?:https?://|mailto:)[^|>\s]+)(?:\|([^>]*))?>")
+
+
+def _unwrap_slack_link(match: re.Match[str]) -> str:
+    url, label = match.group(1), match.group(2)
+    if url.startswith("mailto:"):
+        return url[len("mailto:"):]
+    bare = re.sub(r"^https?://", "", url)
+    if not label or label in (url, bare):
+        return label if label and label != url else url
+    return match.group(0)  # a real <url|label> link is kept as sent
+
+
 def slack_normalize_stored_text(text: str) -> str:
-    """Slack stores &, < and > HTML-escaped and rewrites bare email addresses
-    into <mailto:addr|addr> links. Normalize those two documented display
-    transformations before the delivery readback comparison so a literal '>'
-    or an email in the sent text is not reported as a delivery failure while
-    the author check stays strict."""
-    normalized = re.sub(r"<mailto:([^|>]+)\|[^>]*>", r"\1", text)
+    """Canonical form for the delivery readback comparison, applied to BOTH the
+    sent text and the stored text so Slack's documented display rewrites are not
+    reported as a delivery failure while the author and thread checks stay strict:
+    bare URLs and emails come back as <url>, <url|url>, <http://www.x|www.x> or
+    <mailto:addr|addr> auto-links (unwrapped to the bare form), real <url|label>
+    links are kept, and &, < and > come back HTML-escaped (&amp; &lt; &gt;)."""
+    normalized = _STORED_SLACK_LINK.sub(_unwrap_slack_link, text)
     normalized = normalized.replace("&lt;", "<").replace("&gt;", ">")
     return normalized.replace("&amp;", "&")
+
+
+# Keep in sync with the inline copy in ~/.claude/skills/slack-message/scripts/slack-send.sh
+# (test_slack_send_mrkdwn.py asserts parity).
+_MD_CODE = re.compile(r"```[\s\S]*?```|`[^`\n]*`")
+_MD_TABLE_ROW = re.compile(r"^\s*\|[^\n]*\|[^\n]*\|")
+_MD_BOLD = re.compile(r"\*\*(?=\S)(.+?)(?<=\S)\*\*")
+_MD_UNDERSCORE_ITALIC = re.compile(r"__(.+?)__")
+_MD_LINK = re.compile(
+    r"\[([^\]\n]+)\]\(((?:https?://|mailto:)(?:[^()\s<>|]|\([^()\s<>|]*\))+)\)"
+)
+_MD_HEADING = re.compile(r"^#{1,6}[ \t]+(.+?)[ \t]*$")
+_MD_STASH = re.compile(r"\x00(\d+)\x00")
+
+
+def markdown_to_slack_mrkdwn(text: str, legacy: bool = False) -> str:
+    """Convert inline Markdown to Slack mrkdwn, leaving code untouched.
+
+    **bold** -> *bold*, "# Heading" lines -> *Heading*, [label](url) -> <url|label>
+    (http, https and mailto targets only). Fenced code blocks and inline code
+    spans are stashed first and restored verbatim, and pipe-table rows are skipped
+    (their cells are rich_text, which does not render mrkdwn). The legacy flag is
+    the slack-send.sh flavour: it also maps __x__ -> _x_ and converts bold on table
+    rows, exactly as that sender did before code protection existed.
+    """
+    if "\x00" in text:
+        return text
+    stash: list[str] = []
+
+    def hide(match: re.Match[str]) -> str:
+        stash.append(match.group(0))
+        return "\x00%d\x00" % (len(stash) - 1)
+
+    lines: list[str] = []
+    for line in _MD_CODE.sub(hide, text).split("\n"):
+        is_row = bool(_MD_TABLE_ROW.match(line))
+        if is_row and not legacy:
+            lines.append(line)
+            continue
+        line = _MD_BOLD.sub(r"*\1*", line)
+        if legacy:
+            line = _MD_UNDERSCORE_ITALIC.sub(r"_\1_", line)
+        if not is_row:
+            line = _MD_LINK.sub(r"<\2|\1>", line)
+            heading = _MD_HEADING.match(line)
+            if heading:
+                inner = heading.group(1)
+                line = inner if re.fullmatch(r"\*[^*]+\*", inner) else "*" + inner + "*"
+        lines.append(line)
+    return _MD_STASH.sub(lambda m: stash[int(m.group(1))], "\n".join(lines))
+
+
+BRIDGE_DB_DEFAULT = "~/Downloads/projects/tmux-slack-bridge/bridge.db"
+BRIDGE_DB_TIMEOUT_SECONDS = 2.0
+# The bridge ingests CTO-bot posts as inbound events and forwards them to PM, and its
+# INSERT OR IGNORE claim on (channel_id, ts) drops any message that already has a row.
+# A pre-record that lands before the bridge's own claim would therefore silently stop the
+# PM from receiving that message. Wait this long for the bridge to claim it first and only
+# record the messages the bridge never claims. 0 gives the literal immediate INSERT.
+BRIDGE_CLAIM_GRACE_SECONDS = 3.0
+BRIDGE_CLAIM_POLL_SECONDS = 0.25
+
+
+def record_outbound_in_bridge(
+    *, ts: str, thread_ts: str | None, channel: str, user_id: str, body: str
+) -> None:
+    """Pre-record a VERIFIED outbound message in the tmux-slack-bridge DB, with the
+    same INSERT slack-send.sh uses. Skipped when the bridge has already claimed the
+    message itself (see BRIDGE_CLAIM_GRACE_SECONDS). Fail-open: any error (missing file,
+    locked DB, missing table) is reported as one stderr line and never changes the
+    delivery result or exit code."""
+    try:
+        db = os.environ.get("BRIDGE_DB") or os.path.expanduser(BRIDGE_DB_DEFAULT)
+        if not os.path.exists(db):
+            raise FileNotFoundError(f"no such bridge db: {db}")
+        channel_type = "dm" if channel.startswith("D") else "channel"
+        connection = sqlite3.connect(db, timeout=BRIDGE_DB_TIMEOUT_SECONDS)
+        try:
+            connection.execute(f"PRAGMA busy_timeout={int(BRIDGE_DB_TIMEOUT_SECONDS * 1000)}")
+            deadline = time.monotonic() + BRIDGE_CLAIM_GRACE_SECONDS
+            while True:
+                claimed = connection.execute(
+                    "SELECT 1 FROM messages WHERE channel_id = ? AND ts = ?", (channel, ts)
+                ).fetchone()
+                if claimed:
+                    return  # the bridge already holds this message; nothing to pre-record
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(BRIDGE_CLAIM_POLL_SECONDS)
+            connection.execute(
+                "INSERT OR IGNORE INTO messages (ts, thread_ts, channel_id, channel_type, "
+                "user_id, user_name, direction, body) VALUES (?,?,?,?,?,?,'outbound',?)",
+                (ts, thread_ts, channel, channel_type, user_id, "cto_slack_rest.py", body),
+            )
+            connection.commit()
+        finally:
+            connection.close()
+    except Exception as exc:  # noqa: BLE001 - fail-open by contract
+        reason = " ".join(str(exc).split()) or type(exc).__name__
+        print(f"bridge-db record skipped: {reason}", file=sys.stderr)
 
 
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # Slack upload guard; far below external-share size
@@ -440,6 +556,7 @@ def main() -> int:
     text = read_text(args)
     if not args.preserve_literal_escapes:
         text = normalize_whitespace_escapes(text)
+    text = markdown_to_slack_mrkdwn(text)
     text = normalize_prose_number_spacing(text)
     if not text.strip():
         raise SystemExit("Slack message text is empty")
@@ -494,7 +611,7 @@ def main() -> int:
         raise SystemExit(
             f"stored_author_mismatch: expected={EXPECTED_USER_ID} actual={stored_user}"
         )
-    if slack_normalize_stored_text(stored.get("text") or "") != text:
+    if slack_normalize_stored_text(stored.get("text") or "") != slack_normalize_stored_text(text):
         raise SystemExit("stored_text_mismatch")
     # Reported, never fatal: the message is already posted, and failing here
     # would invite a duplicate re-send of the same digest.
@@ -507,6 +624,16 @@ def main() -> int:
         raise SystemExit(
             f"stored_thread_mismatch: expected={args.thread_ts} actual={stored.get('thread_ts')}"
         )
+
+    # Delivery is verified: pre-record it in the bridge DB (fail-open, never fatal).
+    posted_message = posted.get("message") if isinstance(posted.get("message"), dict) else {}
+    record_outbound_in_bridge(
+        ts=posted_ts,
+        thread_ts=args.thread_ts or posted_message.get("thread_ts"),
+        channel=str(posted.get("channel") or args.channel),
+        user_id=str(stored_user),
+        body=posted_message.get("text") or text,
+    )
 
     # Attach the optional image into the same thread after the text is readback.
     if args.image_file:
