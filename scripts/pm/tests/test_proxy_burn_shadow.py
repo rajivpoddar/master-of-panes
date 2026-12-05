@@ -1,4 +1,5 @@
 """Contract tests for shadow provider burn admission (not run on the host)."""
+import ast
 import contextlib
 import importlib.util
 import io
@@ -20,9 +21,10 @@ def test_collector_formula_parity():
         pytest.skip('live collector unavailable; parity requires the collector')
     original = collector.read_text()
     copy = SCRIPT.read_text()
-    original_prev = original[original.index('def prev(key):'):original.index('\nrows = readings()')]
-    copied_prev = copy[copy.index('def prev(key):'):copy.index('\n\n\ndef burn_for')]
-    assert original_prev.strip() == copied_prev.strip()
+    def prev_ast(source):
+        return ast.dump(next(node for node in ast.parse(source).body
+                             if isinstance(node, ast.FunctionDef) and node.name == 'prev'))
+    assert prev_ast(original) == prev_ast(copy)
     for line in ('    p = prev(key)', '    burn = eta = None',
                  '    if p and reset - p["reset"] < 60 and pct >= p["pct"]:  # same window, no reset between',
                  '        burn = (pct - p["pct"]) / ((NOW - p["ts"]) / 3600)'):
@@ -359,7 +361,7 @@ def test_unmapped_and_grok_unknown():
         assert 'decision=would_refuse' in out.getvalue()
 
 
-@pytest.mark.parametrize('model', ['claude-haiku-5-5', 'gpt-6-luna', 'grok-4.7'])
+@pytest.mark.parametrize('model', ['gpt-6-luna', 'grok-4.7'])
 def test_unknown_decisions_block_capped_roles_but_not_exemptions_or_override(model):
     with mock.patch.object(burn, 'read_config', side_effect=ValueError()):
         with contextlib.redirect_stdout(io.StringIO()) as out:
@@ -367,6 +369,12 @@ def test_unknown_decisions_block_capped_roles_but_not_exemptions_or_override(mod
             assert burn.shadow(model, 'ci-repair', '', '', '', 10000) == 'exempt'
             assert burn.shadow(model, 'hd-builder', 'P0:123', '', '', 10000) == 'override'
         assert 'override=P0:123' in out.getvalue()
+
+
+def test_legacy_claude_shadow_is_cap_only_when_config_is_unreadable():
+    # The legacy shadow path explicitly bypasses Claude pace; V2 enforces its own meter.
+    with mock.patch.object(burn, 'read_config', side_effect=ValueError()), contextlib.redirect_stdout(io.StringIO()):
+        assert burn.shadow('claude-haiku-5-5', 'hd-builder', '', '', '', 10000) == 'allow'
 
 
 def test_tier_picker_skips_burn_refusal_and_fails_closed():
@@ -378,7 +386,7 @@ def test_tier_picker_skips_burn_refusal_and_fails_closed():
     assert 'id:burn_refused' in picker[refused:]
     assert 'continue' in picker[refused:refused + 200]
     # Capped types fail closed when no tier model survives.
-    assert 'if proxy_agent_burn_enforced; then' in picker
+    assert 'if proxy_agent_burn_enforced || [[ "$nested" != nested && "${PA_CAPACITY_SEEN:-0}" == 1 ]]; then' in picker
     assert 'return 75' in picker
     # Primary and every nested alias (Haiku/Sonnet/Opus) go through the same picker.
     assert 'PICK_ENFORCE_BURN' not in launcher

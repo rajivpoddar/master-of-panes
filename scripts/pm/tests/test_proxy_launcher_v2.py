@@ -365,6 +365,8 @@ def test_continuation_idle_sample_does_not_trigger_new_launch_burst_guard(tmp_pa
     cache.write_text(json.dumps(dict(observed_at=now, active_requests=0, queued_requests=0,
                                      per_request_tps=None, warming_up=False)))
     env = {'PROXY_SPARK_THROUGHPUT_CACHE': str(cache), 'PROXY_AGENT_RUN_STATE_DIR': str(tmp_path / 'runs')}
+    (tmp_path / 'runs').mkdir()
+    (tmp_path / 'runs/spark-last-admit.json').write_text(json.dumps({'at': now}))
     monkeypatch.setattr(launcher, 'host_gate', lambda _: None)
     monkeypatch.setattr(launcher, 'Burn', lambda _, **kw: Meter())
     monkeypatch.setattr(launcher, 'live_pools', lambda *a, **k: {'spark': 1})
@@ -401,7 +403,9 @@ def test_continuation_idle_sample_does_not_trigger_new_launch_burst_guard(tmp_pa
 def test_spark_gate_drives_fallthrough_without_overriding_physical_limit(tmp_path, overrides, live, reason):
     path = tmp_path / 'spark.json'
     path.write_text(json.dumps({**dict(observed_at=1000, active_requests=4, queued_requests=0, per_request_tps=9), **overrides}))
-    throughput = launcher.spark_throughput({'PROXY_SPARK_THROUGHPUT_CACHE': str(path), 'PROXY_SPARK_DASHBOARD_WS': ''}, now=1000)
+    (tmp_path / 'spark-last-admit.json').write_text(json.dumps({'at': 990}))
+    throughput = launcher.spark_throughput({'PROXY_SPARK_THROUGHPUT_CACHE': str(path), 'PROXY_SPARK_DASHBOARD_WS': '',
+                                           'PROXY_AGENT_RUN_STATE_DIR': str(tmp_path)}, now=1000)
     decision = pick('hd-builder', brief='WORK_SHAPE: small-rework', live={'spark': live},
                     throughput=throughput, meter=Meter(claude=(True, 'ok')))
     if reason in ('spark_idle', 'spark_throughput_ok'):
@@ -457,7 +461,9 @@ def test_pinned_inkling_reads_delayed_dashboard_frame(tmp_path, monkeypatch, ove
 
     from contextlib import nullcontext
     monkeypatch.setattr(launcher.socket, 'create_connection', lambda *_a, **_kw: nullcontext(DashboardSocket()))
-    env = {'PROXY_SPARK_THROUGHPUT_CACHE': str(cache), 'PROXY_SPARK_DASHBOARD_WS': launcher.SPARK_DASHBOARD_WS}
+    (tmp_path / 'spark-last-admit.json').write_text(json.dumps({'at': 990}))
+    env = {'PROXY_SPARK_THROUGHPUT_CACHE': str(cache), 'PROXY_SPARK_DASHBOARD_WS': launcher.SPARK_DASHBOARD_WS,
+           'PROXY_AGENT_RUN_STATE_DIR': str(tmp_path)}
     throughput = launcher.spark_throughput(env, now=1000)
     d = pick('hd-builder', INK, 'MODE: REWORK', live={'spark': live}, throughput=throughput)
     if reason == 'spark_idle':
