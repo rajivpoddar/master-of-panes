@@ -424,7 +424,8 @@ def lane_start_epoch(root, name, env):
     import datetime as dt
     candidates = []
     try:
-        candidates.append(json.loads((root / str(name) / 'manifest.json').read_text()).get('lane_started_at'))
+        # started_at resets on resume; lane_started_at can predate a pool/model change.
+        candidates.append(json.loads((root / str(name) / 'manifest.json').read_text()).get('started_at'))
     except (OSError, ValueError, AttributeError):
         pass
     for value in candidates:

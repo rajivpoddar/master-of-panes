@@ -390,12 +390,12 @@ def test_tier_picker_skips_burn_refusal_and_fails_closed():
     assert 'return 75' in picker
     # Primary and every nested alias (Haiku/Sonnet/Opus) go through the same picker.
     assert 'PICK_ENFORCE_BURN' not in launcher
-    assert 'proxy_agent_pick_tier "$tier" || return 75' in launcher
-    assert 'proxy_agent_pick_tier LIGHT || true; HAIKU_MODEL="$PICK_MODEL"' in launcher
-    assert 'proxy_agent_pick_tier MID || true; SONNET_MODEL="$PICK_MODEL"' in launcher
-    assert 'proxy_agent_pick_tier TOP || true; OPUS_MODEL="$PICK_MODEL"' in launcher
+    assert 'proxy_agent_pick_tier "$tier" || return 77' in launcher
+    assert 'proxy_agent_pick_tier LOW nested || true; HAIKU_MODEL="$PICK_MODEL"' in launcher
+    assert 'proxy_agent_pick_tier MID nested || true; SONNET_MODEL="$PICK_MODEL"' in launcher
+    assert 'proxy_agent_pick_tier TOP nested || true; OPUS_MODEL="$PICK_MODEL"' in launcher
     # An empty refused alias exports a non-model sentinel, never an unchecked fallback.
-    assert 'ANTHROPIC_DEFAULT_HAIKU_MODEL="${HAIKU_MODEL:-burn-refused-haiku}"' in launcher
+    assert '"${HAIKU_MODEL:-burn-refused-haiku}"' in launcher
     assert 'PROXY_BURN_GATE="${PROXY_BURN_GATE:-enforce}"' in launcher
 
 

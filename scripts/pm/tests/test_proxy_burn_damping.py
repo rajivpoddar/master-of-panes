@@ -22,14 +22,14 @@ def test_ultra_admission_counts_only_new_lanes(tmp_path, monkeypatch, new, admit
            'PROXY_BURN_V2_CACHE': str(cache), 'PROXY_LANE_STARTED_AT': '2000-01-01T00:00:00Z'}
     cache.write_text(json.dumps({'version': 1, 'generated_at': now, 'max_age_seconds': 600,
         'pools': {'ultra': {'observed_at': now, 'valid_until': now + 3600, 'anchor_ts': anchor,
-                            'burn': 1.96, 'budget': 2.76, 'per_lane_rate': .08}}}))
+                            'burn': 1.9646, 'budget': 2.7598, 'per_lane_rate': .08}}}))
     lines = []
     for i in range(9):
         name = f'lane-{i}'
         path = root / name
         (path / 'active').mkdir(parents=True)
         start = anchor + 10 if new else anchor - 3600
-        (path / 'manifest.json').write_text(json.dumps({'lane_started_at': dt.datetime.fromtimestamp(start, dt.timezone.utc).isoformat()}))
+        (path / 'manifest.json').write_text(json.dumps({'started_at': dt.datetime.fromtimestamp(start, dt.timezone.utc).isoformat()}))
         (path / 'active/token').write_text('token')
         reservation = root / '.v2-admission' / f'{name}.json'
         reservation.parent.mkdir(exist_ok=True)
@@ -51,6 +51,15 @@ def test_unproven_start_does_not_borrow_callers_timestamp(tmp_path):
     d = {'observed_at': 1000, 'valid_until': 2000, 'burn': 1.96, 'budget': 2.76}
     effective, _ = meter.Burn._pressure(d, .08, 9, 1000, 600, lane_starts=[], anchor_ts=500)
     assert effective >= d['budget']
+
+
+def test_existing_exact_budget_boundary_is_admitted(tmp_path):
+    cache = tmp_path / 'cache.json'
+    cache.write_text(json.dumps({'version': 1, 'generated_at': 1000, 'max_age_seconds': 600,
+        'pools': {'ultra': {'observed_at': 1000, 'valid_until': 2000, 'anchor_ts': 500,
+                            'burn': 1.96, 'budget': 2.76, 'per_lane_rate': .08}}}))
+    burn = meter.Burn({'PROXY_BURN_V2_CACHE': str(cache), 'PROXY_AGENT_STATE_DIR': str(tmp_path)}, now=1000)
+    assert burn.check('ultra', 9, [600] * 9)[0]  # equality has historically been admitted
 
 
 def test_weekly_anchor_uses_exact_sample_cutoff_and_measured_rate(tmp_path):
