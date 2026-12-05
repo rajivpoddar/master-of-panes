@@ -1,4 +1,4 @@
-"""Drafts remain visible but never consume the non-draft PR cap."""
+"""Drafts stay listed separately, but the S76 cap figure counts ready + drafts (same count as ready_pool_select)."""
 import importlib.util
 from pathlib import Path
 
@@ -14,18 +14,24 @@ def rows(non_drafts, drafts):
             for i in range(non_drafts + drafts)]
 
 
-def test_drafts_excluded_from_count_and_cap():
-    lines, summary, asks = compose.pr_block(rows(25, 4))
-    assert '25 open non-draft PRs (+4 drafts)' in summary
-    assert 'cap 25/25' in '\n'.join(lines)
-    assert 'cap exceeded' not in '\n'.join(lines)
+def test_cap_counts_drafts_and_under_cap_is_not_paused():
+    lines, summary, asks = compose.pr_block(rows(11, 4))
+    assert '11 open non-draft PRs (+4 drafts)' in summary
+    text = '\n'.join(lines)
+    assert 'cap 15/25' in text
+    assert 'paused' not in text
     assert not asks
 
 
-def test_non_draft_overflow_and_all_drafts():
-    lines, summary, _ = compose.pr_block(rows(26, 2))
-    assert '26 open non-draft PRs (+2 drafts)' in summary
-    assert 'cap exceeded' in '\n'.join(lines)
+def test_negative_fixture_11_ready_23_drafts_renders_34_of_25_paused():
+    lines, summary, _ = compose.pr_block(rows(11, 23))
+    assert '11 open non-draft PRs (+23 drafts)' in summary
+    assert lines[0] == '*11 open non-draft PRs (+23 drafts) \u2014 cap 34/25 \u2014 new work paused (rework/repro only):*'
+
+
+def test_cap_boundary_25_total_not_paused_26_paused():
+    assert 'paused' not in compose.pr_block(rows(20, 5))[0][0]
+    assert 'cap 26/25 \u2014 new work paused (rework/repro only)' in compose.pr_block(rows(20, 6))[0][0]
     _, summary, _ = compose.pr_block(rows(0, 3))
     assert summary == '0 open non-draft PRs (+3 drafts)'
 
@@ -40,6 +46,8 @@ def test_live_fetch_preserves_github_isdraft_for_mixed_inventory(monkeypatch):
                 isDraft=i >= 19, labels=[], statusCheckRollup=[], body='', comments=[])
            for i in range(26)]
     def run(argv, **kwargs):
+        if argv[:3] == ['gh', 'api', 'user']:  # reviewer-login lookup, not the PR list call
+            return type('Proc', (), dict(returncode=0, stdout='reviewer\n', stderr=''))()
         assert 'isDraft' in argv[-1]
         return type('Proc', (), dict(returncode=0, stdout=json.dumps(raw), stderr=''))()
     monkeypatch.setattr(producer.subprocess, 'run', run)
@@ -53,4 +61,4 @@ def test_live_fetch_preserves_github_isdraft_for_mixed_inventory(monkeypatch):
         r['state'] = 'CI running'
     lines, summary, _ = compose.pr_block(classified)
     assert summary == '19 open non-draft PRs (+7 drafts)'
-    assert 'cap 19/25' in lines[0]
+    assert 'cap 26/25' in lines[0] and 'new work paused' in lines[0]

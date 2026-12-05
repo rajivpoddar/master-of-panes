@@ -570,8 +570,11 @@ def pr_block(prs: list[dict] | None, max_prs: int = MAX_PRS) -> tuple[list[str],
     non_drafts = sum(not r.get("isDraft", r.get("draft", False)) for r in prs)
     drafts = len(prs) - non_drafts
     summary = f"{non_drafts} open non-draft PRs (+{drafts} drafts)"
-    cap = " — cap exceeded" if non_drafts > 25 else ""
-    lines = [f"*{summary} — cap {non_drafts}/25{cap}:*"]
+    # S76 cap counts ALL open PRs, drafts included: the same count ready_pool_select.rework_mode uses
+    # (Rajiv D0AMF0XE6TS ts 1795235284.771699 "Count drafts"), so the report never hides the pause.
+    cap_count = len(prs)
+    cap = " — new work paused (rework/repro only)" if cap_count > 25 else ""
+    lines = [f"*{summary} — cap {cap_count}/25{cap}:*"]
     order = {"red": 0, "CI+E2E green": 1}
     ranked = sorted(prs, key=lambda r: (order.get(r["state"].split(":")[0], 2), -int(r["number"])))
     for r in ranked[:max_prs]:
