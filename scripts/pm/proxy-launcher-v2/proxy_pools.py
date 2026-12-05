@@ -48,7 +48,7 @@ ALIASES = dict(zip(('haiku', 'sonnet', 'opus', 'fable', 'luna', 'terra', 'sol', 
 TIERS = (
     (INK, *OC, *SAR, LUNA, HAIKU),
     (INK, SONNET, ULTRA[1], TERRA, GROK, *OC, *SAR),
-    (INK, OPUS, SONNET, ULTRA[1], FABLE, SOL, GROK),
+    (INK, OPUS, ULTRA[2], SONNET, ULTRA[1], FABLE, SOL, GROK),
 )
 LOW_TYPES = frozenset({'cleanup-pr-runner', 'pm-triage-agent', 'pm-backlog-promoter'})
 # Tier 0 also takes the ops lanes that run no builder workflow (CI-status/log checks, box-only proof runs, main-red-skip). LOW_TYPES
@@ -247,13 +247,39 @@ class Decision:
     offer: str = ''
     refused: bool = False
     preempt_pools: tuple[str, ...] = ()  # every full pool the launch could use, in walk order
+    note: str = ''  # receipt reason when the walk order was changed (else the launcher says first_usable)
+
+
+def ultra_first(models):
+    """Each ultra/X ahead of team X within one tier; every other model keeps its place."""
+    paired = {t: u for t, u in zip(TEAM, ULTRA) if t in models and u in models}
+    out = []
+    for m in models:
+        if m not in paired.values():
+            out.extend((paired[m], m) if m in paired else (m,))
+    return tuple(out)
+
+
+def ultra_preferred(models, burn, live):
+    """Auto launches only (the caller checks): team Claude is over its WEEKLY pace (the dial's Claude pool DOWN) and Ultra passes
+    its own check. Read-only; decided before any rotate_team. Any meter error keeps today's order."""
+    if not (set(models) & set(ULTRA) and set(models) & set(TEAM)):
+        return False
+    try:
+        return bool(burn.team_weekly_over()) and bool(burn.check('ultra', live.get('ultra', 0))[0])
+    except Exception:
+        return False
 
 
 def decide(req, burn, live, spark_health, spark_limit, no_codex=False, *, offer=True, spark_throughput, rotate_team=None,
            grok_pace=None):
     pinned = req.model != 'auto'
     rejections, preempt = [], []
-    for model in candidates(req):
+    models = candidates(req)
+    note = ''
+    if not pinned and ultra_preferred(models, burn, live):
+        models, note = ultra_first(models), 'ultra_preferred_team_over_pace'
+    for model in models:
         reason = policy_reason(req, model or req.model, no_codex)
         if reason:
             if pinned:
@@ -286,7 +312,7 @@ def decide(req, burn, live, spark_health, spark_limit, no_codex=False, *, offer=
                     detail += ' rotation=' + rotated
                 rotate_team = None  # a rank can contain several Claude models
         if ok:
-            return Decision(model, tuple(rejections))
+            return Decision(model, tuple(rejections), note=note if pool == 'ultra' else '')
         rejections.append((model, detail))
         if detail.split(' ', 1)[0] in {'spark_full', 'over_budget'}:
             preempt.append((model, pool))

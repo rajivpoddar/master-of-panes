@@ -1129,7 +1129,7 @@ def start(args, req, argv, handoff):
     model = d.model
     out = output_path(args, env)
     tier = ('LOW', 'MID', 'TOP')[req.tier] if req.model == 'auto' else 'RAW'
-    note(f'tier={tier} model={model} runner={runner_of(model)} reason=first_usable launch_model={model_arg(model)}')
+    note(f'tier={tier} model={model} runner={runner_of(model)} reason={getattr(d, "note", "") or "first_usable"} launch_model={model_arg(model)}')
     if d.reasons:  # why each earlier candidate was skipped, so "why this model" has evidence after a successful pick
         note('REJECTED_CANDIDATES ' + ' | '.join(f'{m}:{r}' for m, r in d.reasons))
     if pool_of(model) == 'sarvam' and out.resolve().parent != sarvam_transcripts(env):

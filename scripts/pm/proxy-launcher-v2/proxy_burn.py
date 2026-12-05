@@ -676,6 +676,24 @@ class Burn:
             raise MeterUnavailable('no_team_account_with_measured_headroom')
         return max(choices, key=choices.get), rows
 
+    def team_weekly_over(self):
+        """Read-only ordering hint: the pinned team account's published WEEKLY pace is over budget (the dial's Claude pool DOWN).
+
+        Used only by decide() to try Ultra first. Never gates admission or rotates; a missing, stale or errored meter reads False.
+        """
+        try:
+            now = self._now()
+            d, age = self._cached('claude', now)
+            entry = d['team_accounts'][_team_key(_team_pin())]
+            burn, budget, end = entry.get('weekly_burn'), entry.get('weekly_budget'), entry.get('valid_until')
+            if not _fresh(entry.get('observed_at'), now, age) or not _number(end) or end <= now:
+                return False
+            if not _number(burn) or not _number(budget) or budget <= 0:
+                return False
+            return burn > budget
+        except (MeterUnavailable, OSError, ValueError, TypeError, KeyError, AttributeError):
+            return False
+
     def team_rotation_preview(self, live):
         """Allow a queue row to reach the real, locked launcher; never switch here."""
         try:

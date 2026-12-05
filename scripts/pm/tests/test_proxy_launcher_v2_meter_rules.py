@@ -385,3 +385,54 @@ def test_sarvam_unsized_keeps_serial_settlement_guard(tmp_path):
     assert burn.check('sarvam', 0)[0] is True
     burn.record_sarvam_usage()
     assert burn.check('sarvam', 0) == (False, 'sarvam_awaiting_usage_settlement')
+
+
+def _weekly_entry(weekly_burn=7.7, weekly_budget=.28, observed_at=NOW, valid_until=NOW + 600, drop=()):
+    entry = {'observed_at': observed_at, 'valid_until': valid_until, 'burn': .1, 'budget': 10,
+             'weekly_burn': weekly_burn, 'weekly_budget': weekly_budget}
+    for key in drop:
+        entry.pop(key)
+    return entry
+
+
+def _weekly_burn(tmp_path, monkeypatch, **kw):
+    monkeypatch.setattr(meter, '_team_pin', lambda: 'fixture')
+    team = {'observed_at': NOW, 'valid_until': NOW + 600, 'per_lane_rate': .1,
+            'team_accounts': {meter._team_key('fixture'): _weekly_entry(**kw)}}
+    return fixture_burn(tmp_path, claude=team)
+
+
+def test_team_weekly_over_reads_the_published_weekly_pace(tmp_path, monkeypatch):
+    assert _weekly_burn(tmp_path, monkeypatch).team_weekly_over() is True
+    assert _weekly_burn(tmp_path, monkeypatch, weekly_burn=0.1).team_weekly_over() is False
+    assert _weekly_burn(tmp_path, monkeypatch, weekly_burn=0.28, weekly_budget=0.28).team_weekly_over() is False  # equal is not over
+    burn = _weekly_burn(tmp_path, monkeypatch, weekly_burn=0.1)
+    assert burn.check('claude', 0)[0]  # the ordering hint publishes nothing that gates admission
+    assert _weekly_burn(tmp_path, monkeypatch).check('claude', 0)[0] is False  # weekly-over admission refuses, as main does
+
+
+def test_team_weekly_over_is_false_for_stale_expired_or_missing_meters(tmp_path, monkeypatch):
+    assert _weekly_burn(tmp_path, monkeypatch, observed_at=NOW - 601).team_weekly_over() is False
+    assert _weekly_burn(tmp_path, monkeypatch, valid_until=NOW).team_weekly_over() is False
+    assert _weekly_burn(tmp_path, monkeypatch, weekly_budget=0).team_weekly_over() is False
+    assert _weekly_burn(tmp_path, monkeypatch, drop=('weekly_burn',)).team_weekly_over() is False
+    assert fixture_burn(tmp_path, ultra={'per_lane_rate': 1}).team_weekly_over() is False  # no claude meter at all
+
+
+def test_team_publishes_weekly_pace_from_pool_status(tmp_path, monkeypatch):
+    monkeypatch.setenv('HOME', str(tmp_path))
+    pin = tmp_path / '.claude/state/proxy-claude-account-pin'
+    pin.parent.mkdir(parents=True)
+    pin.write_text('fixture')
+    monkeypatch.setattr(meter, '_switcher', lambda _: SimpleNamespace(
+        claude_files=lambda **_: [{'email': 'fixture', 'disabled': False}], reserved=lambda: set(), readback_account=lambda _: True))
+    mod = SimpleNamespace(LOG=str(tmp_path / 'no-history'), model_pool=lambda _: 'claude', read_config=lambda _: {},
+                          bindings=lambda *_: ('claude', ['fixture']), **weekly_pace())
+    rows = {'claude:fixture:weekly': {'ts': NOW, 'pct': 12, 'reset': NOW + 3 * 86400},
+            'claude:fixture:session': {'ts': NOW, 'pct': 8, 'reset': NOW + 2 * 3600}}
+    data = meter._team({'model': 'sonnet'}, mod, SimpleNamespace(CONFIG='unused'), rows, NOW, 600, NOW, {})
+    key = meter._team_key('fixture')
+    entry = data['team_accounts'][key]
+    assert entry['weekly_burn'] == 0.1 and entry['weekly_budget'] == 1.0
+    burn = fixture_burn(tmp_path, claude={'per_lane_rate': .1, **data})
+    assert burn.team_weekly_over() is False
