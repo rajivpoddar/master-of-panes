@@ -25,6 +25,7 @@ from proxy_settings import settings
 import grok_meter
 import harness_guard
 import proxy_lane_leases
+import proxy_last_run
 import proxy_wt_reclaim
 
 NO_CONTINUE = ('pm-lock-release', 'prod-', 'manual-lease-release', 'customer-artifact-investigator',
@@ -275,6 +276,10 @@ class Lane:
         self.harness_noted = False
         self.input_lock = threading.Lock()
         self.stream_input = None
+        try:
+            self.handoff_snapshot = proxy_last_run.snapshot(job['original_brief'], self.env)
+        except (OSError, ValueError):
+            self.handoff_snapshot = None  # footer must never prevent launch
 
     def steer(self, reads):
         text = (f'You have read {reads} files. Make the first edit now with an old_string copied verbatim '
@@ -662,6 +667,10 @@ class Lane:
                 self.log_line(log, 'PROXY_AGENT_UNKNOWN_CUSTODY survivors=' + text)
             return 2
         plan = self.reclaim_plan()
+        try:
+            proxy_last_run.write(self.handoff_snapshot, j, rc, self.stop_reason, plan)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            print('PROXY_AGENT_WARN reason=last_run_' + type(exc).__name__, file=sys.stderr)
         note = ' '.join(n for n in (plan.note() if plan is not None else '', self.release_leases()) if n)
         if note:
             env['PROXY_AGENT_STOP_WT'] = note  # proxy-agent-stop.sh appends it to the PROXY_STOP line: worktree=..., lease_released=..., lease_left=...

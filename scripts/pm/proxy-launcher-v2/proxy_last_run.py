@@ -20,6 +20,14 @@ def snapshot(brief, env):
         match = re.search(r'^\s*ISSUE\s*:\s*#?(\d{3,7})\b', text, re.I | re.M)
         issue = match[1] if match else ''
     if not issue:
+        match = re.search(r'^\s*PR\s*:\s*#?(\d{3,7})\b', text, re.I | re.M)
+        if match:
+            try:
+                linked = (directory / f'pr-{match[1]}.issue').read_text().strip()
+                issue = linked if re.fullmatch(r'\d{3,7}', linked) else ''
+            except FileNotFoundError:
+                pass
+    if not issue:
         return None
     path = directory / f'issue-{issue}.md'
     return path, version(path)
@@ -52,7 +60,11 @@ def write(snapshot_value, job, rc, reason, plan):
         fcntl.flock(lock, fcntl.LOCK_EX)
         if version(path) != before:
             return False
-        text = path.read_text() if before is not None else ''
+        text = path.read_text() if before is not None else (
+            f'# HANDOFF issue #{path.stem.removeprefix("issue-")}\n\n'
+            '## DONE\n- none yet\n\n## OPEN\n- Inspect the interrupted lane.\n\n'
+            '## NEXT\n- Inspect the LAST RUN reclaim paths before resuming.\n\n'
+            "## DECIDED + WHY\n- none yet\n\n## DON'T\n- none yet\n")
         # Replace only a complete system-owned block; never delete user prose.
         text = re.sub(r'(?ms)^' + re.escape(BEGIN) + r'\n.*?^' + re.escape(END) + r'\n?', '', text).rstrip()
         def safe(value):
