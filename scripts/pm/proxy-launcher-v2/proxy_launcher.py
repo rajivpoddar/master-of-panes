@@ -420,15 +420,13 @@ def release_ghosts(ghosts, env):
 
 
 def lane_start_epoch(root, name, env):
-    """Epoch seconds a live lane started from its manifest (fallback env), else None (unknown = count as in-window)."""
+    """Read this lane's own manifest; unknown starts count as in-window."""
     import datetime as dt
-    import os
     candidates = []
     try:
         candidates.append(json.loads((root / str(name) / 'manifest.json').read_text()).get('lane_started_at'))
     except (OSError, ValueError, AttributeError):
         pass
-    candidates.append(env.get('PROXY_LANE_STARTED_AT'))
     for value in candidates:
         try:
             stamp = dt.datetime.fromisoformat(str(value).replace('Z', '+00:00'))
@@ -459,8 +457,6 @@ def live_pools(env, *, exclude='', ps_text=None, grok_pending=None, grok_names=N
             pool = pool_of(fields['model'])
             if pool:
                 lanes[fields['name']] = pool
-                if starts is not None:
-                    starts.append((pool, lane_start_epoch(run_root(env), fields['name'], env)))
     root = run_root(env) / '.v2-admission'
     unreadable = False
     try:
@@ -489,8 +485,6 @@ def live_pools(env, *, exclude='', ps_text=None, grok_pending=None, grok_names=N
                             ghosts.append((name, value['token'], path))
                         continue
                     lanes.setdefault(name, value['pool'])
-                    if starts is not None:
-                        starts.append((value['pool'], lane_start_epoch(run_root(env), name, env)))
                     if grok_pending is not None and value['pool'] == 'grok' and value.get('grok_receipt'):
                         start, issue, log = value['grok_receipt']
                         grok_pending.append((start, name, issue, log))
@@ -500,6 +494,9 @@ def live_pools(env, *, exclude='', ps_text=None, grok_pending=None, grok_names=N
             unreadable = True
     if grok_names is not None:
         grok_names.update(name for name, pool in lanes.items() if pool == 'grok')
+    if starts is not None:
+        starts.extend((pool, lane_start_epoch(root.parent, name, env)) for name, pool in lanes.items())
+        starts.extend(('pm', None) for _ in range(pm))  # offers have no proven start
     counts = Counter([*lanes.values(), *(['pm'] * pm)])
     if unreadable:
         counts['grok'] = -1  # an unknown reservation may own a Grok slot; other pools keep their prior behavior

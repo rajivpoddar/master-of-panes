@@ -577,7 +577,8 @@ class Burn:
         # Measured burn already includes lanes older than the measured-burn anchor; only the new lane and
         # lanes started inside the anchor window need the per-lane rate added.
         if lane_starts is not None and _number(anchor_ts):
-            lanes = 1 + sum(1 for start in lane_starts if start is None or (_number(start) and start >= anchor_ts))
+            lanes = 1 + max(0, live - len(lane_starts)) + sum(
+                1 for start in lane_starts if not _number(start) or start >= anchor_ts)
         else:
             lanes = live + 1
         return burn + lanes * rate, budget
