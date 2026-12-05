@@ -1260,7 +1260,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-proxy-launcher",
-      "sha256": "f34b9d83d6c03063623eb2155f45e6f701afe3502d5737891c276af4a45b68ee",
+      "sha256": "56da9fe954a65b51b151c5a2333fb5544dad5806777b0b070687057620bd95e9",
       "source_path": "claude/scripts/proxy-handoff.py"
     },
     {
