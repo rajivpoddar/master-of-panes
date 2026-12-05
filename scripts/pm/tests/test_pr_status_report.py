@@ -101,15 +101,14 @@ def test_collect_renders_each_process_bound_proxy_and_latest_12b(tmp_path, monke
     monkeypatch.setattr(report, 'process_identity',
                         lambda pid: ('9', NOW - dt.timedelta(minutes=30), commands[pid]))
     monkeypatch.setattr(report.urllib.request, 'urlopen', lambda *a, **kw: io.StringIO('{"slots": []}'))
-    monkeypatch.setattr(report, 'gh', lambda *args: [[{'number': n} for n in by_pr]]
+    monkeypatch.setattr(report, 'gh', lambda *args, **kwargs: [[{'number': n} for n in by_pr]]
                         if args[0] == 'api' else by_pr[int(args[2])][0])
     monkeypatch.setattr(report, 'fetch_comments', lambda number: by_pr[number][0]['comments'])
     monkeypatch.setattr(report, 'fetch_checks', lambda *_: [])
     with patch.object(report.subprocess, 'run', return_value=subprocess.CompletedProcess(
             [], 0, '\n'.join(processes), '')) as run:
         inputs = report.collect()
-        lines, _ = report.render(*inputs, {str(pr['number']): {'gate': '12b', 'since': '2026-10-26T13:00:00Z'}
-                                          for pr in selected}, NOW)
+        lines, _ = report.render(*inputs, {}, NOW)
     assert run.call_args.args[0] == ['pgrep', '-fl', 'claude -p --name ']
     assert run.call_count == 1
     assert len(lines) == len(by_pr)
