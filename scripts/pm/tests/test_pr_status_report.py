@@ -830,3 +830,121 @@ def test_row_shows_only_the_count_and_the_count_gates_nothing():
             rows[(index, count)] = line.replace(f'rounds {count}', 'rounds N')
     # Same row whatever the count: the number never changes the gate, owner, action or whether the row is shown.
     assert len({rows[(3, c)] for c in (0, 1, 9)}) == 1 and len({rows[(5, c)] for c in (0, 1, 9)}) == 1
+
+
+# --- open-PR-first issue/branch binding (CTO follow-up on 93c858de) ---------------------------
+
+@pytest.fixture(autouse=True)
+def _fresh_binding_state():
+    report._LOOKUP_CACHE.clear()
+    report.OPEN_PRS = None
+    yield
+    report._LOOKUP_CACHE.clear()
+    report.OPEN_PRS = None
+
+
+def _timeline(*nodes):
+    return {'data': {'repository': {'issue': {'timelineItems': {'nodes': list(nodes)}}}}}
+
+
+def _xref(number, state, closes):
+    return {'willCloseTarget': closes, 'source': {'number': number, 'state': state}}
+
+
+def _bound_lanes(tmp_path, specs):
+    """specs: [(lane name, pid, brief text)] -> owners via live_proxy_lanes with every lane live."""
+    commands, lines = {}, []
+    for name, pid, text in specs:
+        lane = tmp_path / name
+        lane.mkdir()
+        brief = lane / 'brief.md'
+        brief.write_text(text)
+        (lane / 'manifest.json').write_text(json.dumps(dict(
+            name=name, pid=pid, state='running', type='hd-builder',
+            started_at=NOW.isoformat(), running_at=NOW.isoformat(), brief=str(brief))))
+        commands[str(pid)] = f'/bin/claude -p --name {name}'
+        lines.append(f'{pid} {commands[str(pid)]}')
+    with (patch.object(report.subprocess, 'run', return_value=subprocess.CompletedProcess(
+            [], 0, '\n'.join(lines))),
+          patch.object(report, 'process_identity', side_effect=lambda pid: ('9', NOW, commands[str(pid)]))):
+        return report.live_proxy_lanes(tmp_path)
+
+
+def test_open_pr_list_binds_issue_and_branch_without_graphql(tmp_path):
+    report.OPEN_PRS = [dict(number=15847, headRefName='feature/x', closing_issues=[15821]),
+                       dict(number=15900, headRefName='other', closing_issues=[])]
+    with patch.object(report, '_graphql', side_effect=AssertionError('no GraphQL when open PRs are in memory')):
+        (tmp_path / 'a').mkdir()
+        (tmp_path / 'b').mkdir()
+        by_issue = _bound_lanes(tmp_path / 'a', [('proxy-a', 41, 'Issue #15821\n')])
+        by_branch = _bound_lanes(tmp_path / 'b', [('proxy-b', 42, 'BRANCH: feature/x\n')])
+    assert by_issue == {15847: ('proxy-a', 'build/rework')}
+    assert by_branch == {15847: ('proxy-b', 'build/rework')}
+
+
+def test_closed_or_merged_pr_never_binds_from_open_list(tmp_path):
+    # the open list holds only open PRs; a merged PR that once closed #15821 is simply absent
+    report.OPEN_PRS = [dict(number=15900, headRefName='other', closing_issues=[999])]
+    with patch.object(report, '_graphql', side_effect=AssertionError('unexpected GraphQL')):
+        owners = _bound_lanes(tmp_path, [('proxy-a', 41, 'Issue #15821\nBRANCH: gone/branch\n')])
+    assert owners == {}
+
+
+def test_two_open_closing_prs_do_not_bind(tmp_path):
+    report.OPEN_PRS = [dict(number=1, headRefName='a', closing_issues=[15821]),
+                       dict(number=2, headRefName='b', closing_issues=[15821])]
+    with patch.object(report, '_graphql', side_effect=AssertionError('unexpected GraphQL')):
+        owners = _bound_lanes(tmp_path, [('proxy-a', 41, 'Issue #15821\n')])
+    assert owners == {}
+
+
+def test_graphql_fallback_ignores_closed_prs(monkeypatch):
+    monkeypatch.setattr(report, 'REPO', 'o/r')
+    doc = _timeline(_xref(10, 'MERGED', True), _xref(11, 'CLOSED', True))
+    with patch.object(report, '_graphql', return_value=doc):
+        assert report.prs_closing_issue(15821) == []
+    report._LOOKUP_CACHE.clear()
+    doc = _timeline(_xref(10, 'MERGED', True), _xref(12, 'OPEN', True))
+    with patch.object(report, '_graphql', return_value=doc):
+        assert report.prs_closing_issue(15821) == [12]
+
+
+def test_graphql_fallback_ignores_mention_only_references(monkeypatch):
+    monkeypatch.setattr(report, 'REPO', 'o/r')
+    # one real closing PR plus a mention-only PR: the mention must not break len(prs) == 1
+    doc = _timeline(_xref(12, 'OPEN', True), _xref(13, 'OPEN', False))
+    with patch.object(report, '_graphql', return_value=doc):
+        assert report.prs_closing_issue(15821) == [12]
+    report._LOOKUP_CACHE.clear()
+    with patch.object(report, '_graphql', return_value=_timeline(_xref(13, 'OPEN', False))):
+        assert report.prs_closing_issue(15821) == []
+
+
+def test_one_graphql_lookup_per_issue_per_run(tmp_path, monkeypatch):
+    monkeypatch.setattr(report, 'REPO', 'o/r')
+    doc = _timeline(_xref(12, 'OPEN', True))
+    with patch.object(report, '_graphql', return_value=doc) as graphql:
+        owners = _bound_lanes(tmp_path, [('proxy-a', 41, 'Issue #15821\n'),
+                                         ('proxy-b', 42, 'Issue #15821\n'),
+                                         ('proxy-c', 43, 'Issue #15821\n')])
+    assert graphql.call_count == 1
+    assert set(owners) == {12}
+    # a repeat lookup in the same run is served from the cache too
+    with patch.object(report, '_graphql', side_effect=AssertionError('cache miss')):
+        assert report.prs_closing_issue(15821) == [12]
+
+
+def test_one_graphql_lookup_per_branch_per_run(monkeypatch):
+    monkeypatch.setattr(report, 'REPO', 'o/r')
+    doc = {'data': {'repository': {'pullRequests': {'nodes': [{'number': 7}]}}}}
+    with patch.object(report, '_graphql', return_value=doc) as graphql:
+        assert report.prs_with_head_branch('feature/x') == [7]
+        assert report.prs_with_head_branch('feature/x') == [7]
+    assert graphql.call_count == 1
+
+
+def test_closing_issue_numbers_from_github_list_or_body():
+    item = {'body': 'Closes #5 and fixes #6. See also #7'}
+    assert report._closing_issue_numbers({'closingIssuesReferences': [{'number': 9}]}, item) == [9]
+    assert report._closing_issue_numbers({'closingIssuesReferences': []}, item) == []
+    assert report._closing_issue_numbers({}, item) == [5, 6]

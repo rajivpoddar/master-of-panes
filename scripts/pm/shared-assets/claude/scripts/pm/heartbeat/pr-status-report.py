@@ -210,21 +210,42 @@ def _graphql(query):
     return doc if isinstance(doc, dict) and not doc.get('errors') else {}
 
 
+OPEN_PRS = None   # the run's already-fetched open PR list; collect() sets it before lane binding
+_LOOKUP_CACHE = {}  # per-run memo of GraphQL fallbacks, so N lanes naming one issue/branch cost one call
+
+
+def _cached(key, lookup):
+    if key not in _LOOKUP_CACHE:
+        _LOOKUP_CACHE[key] = lookup()
+    return _LOOKUP_CACHE[key]
+
+
 def prs_closing_issue(number):
+    """Open PRs that will close the issue. Closed/merged PRs and mention-only references never match."""
+    return _cached(('issue', number), lambda: _query_prs_closing_issue(number))
+
+
+def _query_prs_closing_issue(number):
     owner, repo = _repo_owner_name()
     if not owner:
         return []
     query = (f'query {{ repository(owner:"{owner}", name:"{repo}") {{ issue(number:{number}) {{ '
              'timelineItems(itemTypes:[CROSS_REFERENCED_EVENT], first:50) '
-             '{ nodes { ... on CrossReferencedEvent { source { ... on PullRequest { number } } } } } } } }}')
+             '{ nodes { ... on CrossReferencedEvent { willCloseTarget '
+             'source { ... on PullRequest { number state } } } } } } } }}')
     doc = _graphql(query)
     issue = ((doc.get('data') or {}).get('repository') or {}).get('issue') or {}
     nodes = ((issue.get('timelineItems') or {}).get('nodes')) or []
     return sorted({node['source']['number'] for node in nodes
-                   if node.get('source') and node['source'].get('number')})
+                   if node.get('willCloseTarget') and node.get('source')
+                   and node['source'].get('state') == 'OPEN' and node['source'].get('number')})
 
 
 def prs_with_head_branch(branch):
+    return _cached(('branch', branch), lambda: _query_prs_with_head_branch(branch))
+
+
+def _query_prs_with_head_branch(branch):
     owner, repo = _repo_owner_name()
     if not owner:
         return []
@@ -234,6 +255,14 @@ def prs_with_head_branch(branch):
     doc = _graphql(query)
     prs = ((doc.get('data') or {}).get('repository') or {}).get('pullRequests') or {}
     return sorted({node['number'] for node in (prs.get('nodes') or []) if node.get('number')})
+
+
+def _open_pr_numbers_for_issue(number):
+    return sorted({pr['number'] for pr in OPEN_PRS if number in (pr.get('closing_issues') or ())})
+
+
+def _open_pr_numbers_for_branch(branch):
+    return sorted({pr['number'] for pr in OPEN_PRS if pr.get('headRefName') == branch})
 
 
 def _bind_by_issue_or_branch(base, manifest):
@@ -265,14 +294,17 @@ def _bind_by_issue_or_branch(base, manifest):
     for number in sorted(issue_numbers):
         if not re.fullmatch(r'[1-9]\d*', number):
             continue
-        prs = prs_closing_issue(int(number))
+        # In-memory open-PR list is authoritative when present: no per-lane GraphQL.
+        prs = (_open_pr_numbers_for_issue(int(number)) if OPEN_PRS is not None
+               else prs_closing_issue(int(number)))
         if len(prs) == 1:
             return prs[0]
     for branch in sorted(branches):
         branch = branch.strip()
         if not branch:
             continue
-        prs = prs_with_head_branch(branch)
+        prs = (_open_pr_numbers_for_branch(branch) if OPEN_PRS is not None
+               else prs_with_head_branch(branch))
         if len(prs) == 1:
             return prs[0]
     return None
@@ -313,12 +345,23 @@ def mergeability(pr):
     return value if value in MERGEABLE_OK or value == 'CONFLICTING' else None
 
 
+CLOSING_KEYWORD = re.compile(r'\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s+#([1-9]\d*)\b', re.I)
+
+
+def _closing_issue_numbers(pr, item):
+    """Issues this open PR will close: GitHub's own link list, else closing keywords in the PR body."""
+    refs = pr.get('closingIssuesReferences')
+    if isinstance(refs, list):
+        return sorted({ref['number'] for ref in refs if isinstance(ref, dict) and ref.get('number')})
+    return sorted({int(n) for n in CLOSING_KEYWORD.findall(item.get('body') or '')})
+
+
 def fetch_pr(item):
     number = str(item['number'])
     for attempt in range(2):
         try:
             pr = gh('pr', 'view', number, '--repo', REPO, '--json',
-                    'number,isDraft,headRefOid,headRefName,labels,mergeable,reviewDecision')
+                    'number,isDraft,headRefOid,headRefName,labels,mergeable,reviewDecision,closingIssuesReferences')
             break
         except GH_ERRORS as exc:
             print(f'WARN pr view #{number} failed (attempt {attempt + 1}): {exc}', file=sys.stderr)
@@ -338,6 +381,8 @@ def fetch_pr(item):
     if not mergeability(pr):
         pr.pop('mergeable', None)
     pr['createdAt'] = item.get('created_at')
+    pr['closing_issues'] = _closing_issue_numbers(pr, item)
+    pr.pop('closingIssuesReferences', None)
     return pr
 
 
@@ -451,6 +496,8 @@ def collect():
             pr['merge_ask_sent'] = any(
                 re.search(r'#' + str(pr['number']) + r'\b', body)
                 and pr['headRefOid'][:12] in body for body in messages)
+    global OPEN_PRS
+    OPEN_PRS = prs
     proxies = live_proxy_lanes()
     proxy_unavailable = proxies is UNAVAILABLE
     for pr in prs:

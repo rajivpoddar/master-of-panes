@@ -1170,7 +1170,7 @@
       "dependency_status": "closed",
       "mode": 493,
       "ownership_class": "shared-claude-hourly-heartbeat",
-      "sha256": "0141b99d7fecf83d9a13133290a37ebc27586d6bee28f604db94768857b87045",
+      "sha256": "b841d3128b18d3e4ee775eb44029a40ee5552786e611cc1b009eb1076d6a2881",
       "source_path": "claude/scripts/pm/heartbeat/pr-status-report.py"
     },
     {
