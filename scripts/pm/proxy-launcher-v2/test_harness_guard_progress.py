@@ -261,3 +261,13 @@ def test_settings_install_the_read_block_hook_for_hd_builder_only(tmp_path, monk
     pretool = json.loads((tmp_path / 'settings.json').read_text())['hooks']['PreToolUse']
     has = any('read_block_hook.py' in h['command'] for group in pretool for h in group['hooks'])
     assert has is expected
+
+@pytest.mark.parametrize('pm_role', (False, True))
+def test_settings_disable_typescript_lsp_but_not_pyright(tmp_path, monkeypatch, pm_role):
+    monkeypatch.setattr(proxy_settings, 'shared_hooks', lambda: [])
+    job = {'dir': str(tmp_path), 'model': 'claude-sonnet-5-5', 'name': 'proxy-build-1', 'type': 'hd-builder', 'pm_role': pm_role,
+           'agent_doc': str(tmp_path / 'agent.md'), 'original_brief': str(tmp_path / 'brief.md'), 'cwd': str(tmp_path)}
+    proxy_settings.settings(job, {'PROXY_AGENT_SKILL_ALLOWLIST': '0'}, 'brief', None)
+    plugins = json.loads((tmp_path / 'settings.json').read_text())['enabledPlugins']
+    assert plugins['typescript-lsp@claude-plugins-official'] is False
+    assert 'pyright-lsp@claude-plugins-official' not in plugins

@@ -13,6 +13,9 @@ from proxy_pools import INK, first_line
 PM_PRETOOL = ('block-cto-mention-without-ladder', 'block-invalid-backlog-issue-create',
               'block-status-todo-without-ready-pool', 'block-missing-directive-contract-issue-create',
               'block-modal-secret-create')
+# typescript-language-server indexes a whole worktree (hundreds of MB each), so it stays out of capped proxy lanes (Rajiv, CTO
+# C0ALZJHGE49 ts 1796432756.879899). Interactive sessions keep it; pyright-lsp is left enabled. A --settings file outranks user settings.
+LANE_PLUGINS_OFF = ('typescript-lsp@claude-plugins-official',)
 COMPANION_ROLES = {'codex-diag-reviewer', 'codex-plan-reviewer', 'codex-code-reviewer', 'codex-qa-reviewer',
                    'codex-arch-reviewer', 'hd-planner', 'hd-builder', 'hd-proof-qa'}
 
@@ -79,7 +82,7 @@ def settings(job, env, brief, log):
                   for script in ('remote-test-box.sh', 'remote-browser-box.sh', 'remote-qa-spec.sh')]
     exclusions.append(str(HOME / '.local/share/master-of-panes/current/scripts/bulk-read-lane') + ' *')
     pretool = shared_hooks() + (read_block_hooks(job) if job['type'] == 'hd-builder' else [])
-    data = {'hooks': {'PreToolUse': pretool}, 'permissions': {'deny': [f'Bash({d})' for d in deny]},
+    data = {'hooks': {'PreToolUse': pretool}, 'enabledPlugins': {name: False for name in LANE_PLUGINS_OFF}, 'permissions': {'deny': [f'Bash({d})' for d in deny]},
             'sandbox': {'enabled': pi, 'failIfUnavailable': pi, 'autoAllowBashIfSandboxed': True,
                         'allowUnsandboxedCommands': False, 'enableWeakerNetworkIsolation': True, 'excludedCommands': exclusions,
                         'filesystem': {'allowWrite': roots, 'denyWrite': [], 'denyRead': []}}}
