@@ -17,7 +17,8 @@ and the lane wall clock still bounds everything.
 Live background tasks (Rajiv ts 1796432323.233969 "Why did they stall?"; root cause /tmp/pm-asks/inkling-stall-rootcause-1205.md):
 a background Bash or Monitor that is still running counts as a tool in flight, so neither the silent nor the no-tool-call clock
 runs while one is live. The stream says so itself: system `background_tasks_changed` carries the live list, `task_started`
-(is_backgrounded) adds one and `task_notification` ends one; a new `init` (new CLI session) clears the set. When a task ends the
+(is_backgrounded) adds one and `task_notification` ends one; an `init` from a different CLI process (new session id or socket) clears the set; a repeat `init` from the same process, which
+the CLI emits for every queued wake-up turn, does not (lane 13233e, 5 Dec). When a task ends the
 clocks restart from that moment, and the CLI wakes the session with the task notification. The lane wall clock still bounds a
 task that never ends.
 Inkling lanes (model inkling-*) use the patient no-tool-call limit from the start: at 7-9 tok/s on an uncached 100k+ prompt one
@@ -417,6 +418,7 @@ class Guard:
         self.patient_always = bool(patient_always)
         # Ids of background tasks the CLI reports as still running. A live one is a tool in flight.
         self.live_tasks = set()
+        self.cli_ident = None  # (session_id, socket) of the CLI process whose init was last seen
         # 0 or None disables the zero-edit cap (watched lanes).
         self.zero_turns = int(zero_turns or 0)
         self.scope = scope
@@ -476,7 +478,13 @@ class Guard:
         """Track live background tasks from the CLI's own system events."""
         sub = event.get('subtype')
         if sub == 'init':
-            self.live_tasks.clear()  # a new CLI session starts with no background tasks
+            # The CLI emits `init` at every command it starts, including the turn a queued task notification wakes in the
+            # same process (lane 13233e: second init, same session_id and socket, two tasks still live). Only a different
+            # CLI process (resumed segment) starts with no background tasks; the same one keeps its set.
+            ident = (event.get('session_id'), event.get('messaging_socket_path'))
+            if self.cli_ident is None or ident != self.cli_ident:
+                self.live_tasks.clear()
+            self.cli_ident = ident
         elif sub == 'background_tasks_changed':
             tasks = event.get('tasks')
             ids = {str(t.get('task_id')) for t in tasks if isinstance(t, dict) and t.get('task_id')} \

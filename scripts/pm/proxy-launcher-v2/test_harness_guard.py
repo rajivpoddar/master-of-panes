@@ -879,10 +879,39 @@ def test_task_started_and_notification_track_tasks():
 
 def test_new_cli_session_clears_stale_tasks():
     guard = hg.Guard(silent_s=720, zero_turns=0, started=0, patient_s=2400)
+    guard.feed({'type': 'system', 'subtype': 'init', 'session_id': 's1', 'messaging_socket_path': '/tmp/cc-socks/1.sock'}, 0)
     guard.feed(_bg_changed('old'), 1)
-    guard.feed({'type': 'system', 'subtype': 'init', 'session_id': 's2'}, 100)  # resumed segment: new CLI session
-    assert guard.live_tasks == set()
+    guard.feed({'type': 'system', 'subtype': 'init', 'session_id': 's2', 'messaging_socket_path': '/tmp/cc-socks/2.sock'}, 100)
+    assert guard.live_tasks == set()           # resumed segment: different CLI process
     assert guard.poll(100 + 721) == 'silent'
+    # No earlier init seen (first init of a guard, or a fixture without ids) still clears.
+    fresh = hg.Guard(silent_s=720, zero_turns=0, started=0, patient_s=2400)
+    fresh.feed(_bg_changed('old'), 1)
+    fresh.feed({'type': 'system', 'subtype': 'init', 'session_id': 's2'}, 100)
+    assert fresh.live_tasks == set()
+
+
+def test_repeat_init_from_same_cli_keeps_live_tasks_lane_13233e_shape():
+    # proxy-build-13233e: a background control run and a Monitor were live, the turn ended (result), a queued wake-up
+    # started a new command in the SAME CLI process (second init, same session_id and socket) and the model ended that
+    # turn with text. The old guard cleared live_tasks on that init and killed the lane 'silent' 12 min later.
+    ident = {'session_id': '19d9a83b', 'messaging_socket_path': '/tmp/cc-socks/87529.sock'}
+    guard = hg.Guard(silent_s=720, zero_turns=0, started=0, patient_s=2400, wall_s=7200)
+    guard.feed({'type': 'system', 'subtype': 'init', **ident}, 0)
+    _bg_tool_turn(guard, 1, 10)
+    guard.feed(_bg_changed('bk4rha2do'), 10)
+    guard.feed(_bg_changed('bk4rha2do', 'blfo51dyy'), 20)
+    guard.feed({'type': 'result', 'subtype': 'success'}, 30)
+    guard.feed({'type': 'system', 'subtype': 'init', **ident}, 3000)       # queued wake-up turn, same process
+    assert guard.live_tasks == {'bk4rha2do', 'blfo51dyy'}
+    guard.feed({'type': 'assistant', 'message': {'id': 'm9', 'content': [{'type': 'text', 'text': 'Monitor armed.'}]}}, 3010)
+    guard.feed({'type': 'result', 'subtype': 'success'}, 3020)
+    for t in (3020 + 721, 3020 + 2500, 6000):
+        assert guard.poll(t) == '', t
+    guard.feed({'type': 'system', 'subtype': 'task_notification', 'task_id': 'bk4rha2do'}, 6100)
+    guard.feed({'type': 'system', 'subtype': 'task_notification', 'task_id': 'blfo51dyy'}, 6100)
+    assert guard.live_tasks == set()
+    assert guard.poll(6100 + 721) == 'silent'  # tasks really ended and the stream is dead: still stopped
 
 
 def test_live_task_never_outlives_the_wall_clock():
