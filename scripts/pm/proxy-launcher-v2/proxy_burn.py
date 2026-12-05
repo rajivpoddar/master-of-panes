@@ -662,7 +662,7 @@ class Burn:
         name = min(pressures, key=lambda w: pressures[w][1] - pressures[w][0])
         effective, budget = pressures[name]
         detail = f'window={name} burn={effective:.4f} ceiling={budget:.4f}'
-        return (False, 'over_budget ' + detail) if effective > budget else (True, detail)
+        return (False, 'over_budget ' + detail) if effective >= budget else (True, detail)
 
     def check(self, pool: str, live: int, lane_starts=None) -> tuple[bool, str]:
         if pool not in (*POOLS, 'agy') or isinstance(live, bool) or not isinstance(live, int) or live < 0:
@@ -721,11 +721,11 @@ class Burn:
                 name = min(pressures, key=lambda w: pressures[w][1] - pressures[w][0])
                 effective, budget = pressures[name]
                 detail = f'window={name} burn={effective:.4f} ceiling={budget:.4f}'
-                return (False, 'over_budget ' + detail) if effective > budget else (True, detail)
+                return (False, 'over_budget ' + detail) if effective >= budget else (True, detail)
             else:
                 effective, budget = self._pressure(d, d.get('per_lane_rate'), live, now, age, lane_starts, d.get('anchor_ts'))
             detail = f'burn={effective:.4f} ceiling={budget:.4f}'
-            return (False, 'over_budget ' + detail) if effective > budget else (True, detail)
+            return (False, 'over_budget ' + detail) if effective >= budget else (True, detail)
         except MeterUnavailable as exc:
             return False, str(exc)
         except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
