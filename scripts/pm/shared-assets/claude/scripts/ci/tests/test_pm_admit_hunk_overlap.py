@@ -37,6 +37,20 @@ def base_lines():
     return out
 
 
+def jsdoc_lines():
+    """Two exported functions, each with a 3-line JSDoc block directly above it and an 802-line function.
+
+    alpha: JSDoc lines 1-3, function lines 4-805. beta: JSDoc lines 806-808, function lines 809-1610. A JSDoc line is NOT part of the
+    declaration's getStart() range, so it used to be ownerless (live case: PR #15943, convex/editorSessions.ts).
+    """
+    out = []
+    for name in ('alpha', 'beta'):
+        out += ['/**', ' * Docs for %s.' % name, ' */', 'export function %s() {' % name]
+        out += ['  const v%d = %d;' % (i, i) for i in range(800)]
+        out.append('}')
+    return out
+
+
 def template_lines():
     return ['export function editorConfig() {', '  const version = 1;', '  const help = `'] + [
         'Line of help copy %d' % i for i in range(1, 40)
@@ -213,6 +227,40 @@ class HelperDecisionTest(unittest.TestCase):
         b = base_lines()
         f = self.fx(edit(b, 10, '  const v8 = 800;'), edit(b, 90, '  const v88 = 8800;'))
         self.assertEqual(f.helper(), 'overlap 1 symbol lib/editor.ts:80@sym=alpha')
+
+    def test_jsdoc_hunk_far_from_pr_hunk_is_no_overlap(self):
+        """Main edits beta's JSDoc, PR edits alpha's body 797 lines away: different symbols, outside the window -> NO_OVERLAP."""
+        b = jsdoc_lines()
+        f = self.fx(edit(b, 10, '  const v6 = 600;'), edit(b, 807, ' * Docs for beta, reworded.'), base=b)
+        self.assertEqual(f.helper(), 'no_overlap 0 none lib/editor.ts:797')
+
+    def test_jsdoc_hunk_on_symbol_pr_also_changes_is_overlap(self):
+        """Main edits alpha's JSDoc, PR edits alpha's body 698 lines away: the JSDoc belongs to alpha -> shared symbol."""
+        b = jsdoc_lines()
+        f = self.fx(edit(b, 700, '  const v695 = 1;'), edit(b, 2, ' * Docs for alpha, reworded.'), base=b)
+        self.assertEqual(f.helper(), 'overlap 1 symbol lib/editor.ts:698@sym=alpha')
+
+    def test_jsdoc_hunk_on_both_sides_of_one_symbol_is_overlap(self):
+        b = jsdoc_lines()
+        f = self.fx(edit(b, 2, ' * Docs for alpha, PR.'), edit(b, 3, ' */ '), base=b)
+        self.assertEqual(f.helper().split(' ')[:3], ['overlap', '1', 'hunk'])
+
+    def test_line_comment_block_above_declaration_stays_ownerless(self):
+        """Scope boundary (pinned with the stray-comment tests): only block comments (JSDoc) lead a declaration, `//` blocks refuse."""
+        b = ['export const a = 1;'] + ['// pad %d' % i for i in range(40)] + ['// beta note', 'export function beta() {', '}']
+        f = self.fx(edit(b, 1, 'export const a = 2;'), edit(b, 42, '// beta note, reworded'), base=b)
+        self.assertEqual(f.helper(expected_rc=3).split(' ')[:3], ['unknown', '0', 'ownership'])
+
+    def test_jsdoc_separated_by_blank_line_stays_ownerless(self):
+        b = ['export const a = 1;'] + ['// pad %d' % i for i in range(40)] + ['/** detached */', '', 'export const z = 1;']
+        f = self.fx(edit(b, 1, 'export const a = 2;'), edit(b, 42, '/** detached, reworded */'), base=b)
+        self.assertEqual(f.helper(expected_rc=3).split(' ')[:3], ['unknown', '0', 'ownership'])
+
+    def test_comment_with_no_following_statement_stays_unknown(self):
+        """Fail closed: a trailing comment block that precedes no declaration still has no owner."""
+        b = ['export const a = 1;'] + ['// pad %d' % i for i in range(60)]
+        f = self.fx(edit(b, 1, 'export const a = 2;'), edit(b, 61, '// pad changed'), base=b)
+        self.assertEqual(f.helper(expected_rc=3).split(' ')[:3], ['unknown', '0', 'ownership'])
 
     def test_b_hunks_within_window_overlap(self):
         b = base_lines()
@@ -551,6 +599,15 @@ class MergeOnlyDecisionTest(unittest.TestCase):
         self.assertIn('RULE62_HELPER_STDERR: pm-admit-hunk-overlap: parse failure file=lib/spec.test.ts', r.stderr)
         with open(f.calls) as fh:
             self.assertNotIn('update-branch', fh.read())
+
+    def test_jsdoc_main_hunk_far_from_pr_hunk_skips(self):
+        """Live case PR #15943: main's hunk sits in a declaration's JSDoc 797 lines from the PR hunk -> skip, never refuse."""
+        b = jsdoc_lines()
+        f, out = self.run_case(edit(b, 10, '  const v6 = 600;'), edit(b, 807, ' * Docs for beta, reworded.'), base=b)
+        self.assertEqual(reason_line(out), 'MAIN_MERGE_REASON: decision=skip reason=none rule=62 head=%s main=%s '
+                         'files=0 shared=lib/editor.ts nearest=lib/editor.ts:797' % (f.head, f.main))
+        self.assertNotIn('RULE62_OWNERSHIP_UNKNOWN', out)
+        self.assertIn('MAIN_MERGE: skipped head=%s reason=no_conflict_no_overlap' % f.head, out.splitlines())
 
     def test_d_github_conflict_merges(self):
         b = base_lines()

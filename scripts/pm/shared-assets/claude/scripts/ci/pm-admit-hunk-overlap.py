@@ -33,6 +33,11 @@ declares no name, so every changed line used to be ownerless and the decision fe
 owned by property key: `defineSchema > transcripts` (leading comments included). The same table on both sides is a shared symbol; different
 tables more than the window apart are not; the call's own lines (header, closing line) share with every table, like a describe's own lines.
 
+Leading JSDoc (PR #15943, convex/editorSessions.ts): a declaration's JSDoc sits before node.getStart(), so it used to be ownerless and a hunk
+inside one refused with `unknown 0 ownership`. A declaration (and a module mock or unnamed top-level call) now owns a block comment that
+touches it, from that comment's first line. `//` line-comment blocks, comments separated from the declaration by a blank line and comments
+that precede no statement still own nothing.
+
 Import declarations (CTO C0ALZJHGE49 ts 1796280332.697909, follow-up to PR #15689): a TS `import` / `import type` / `export ... from` or a Python
 `import` / `from ... import` is owned by `import:<module>` plus the local names it binds, never left ownerless. Same module, or the same bound name
 from two modules, is a shared symbol (a duplicate identifier); disjoint modules and names are independent and are judged by the +-20 line hunk rule
@@ -84,6 +89,22 @@ function names(node) {
 const line = pos => source.getLineAndCharacterOfPosition(pos).line + 1;
 const startLine = node => line(node.getStart(source));
 const endLine = node => line(node.getEnd() - 1);
+// getStart() skips leading trivia, so a declaration's JSDoc sits on lines no range covers (ownerless -> ownership unknown). A block comment
+// (/** JSDoc */ or /* */) that touches the declaration, directly or through an unbroken run of comments, belongs to it: its range begins at
+// that block. A blank line ends the run, and `//` line-comment blocks and comments before a blank line stay ownerless (a stray comment
+// still refuses rather than guessing; the tests pin that). A comment on the previous statement's own last line is that statement's trailing
+// comment and is never a leading one.
+const ownStart = node => {
+  const lead = ts.getLeadingCommentRanges(source.text, node.getFullStart()) || [];
+  let start = startLine(node), next = start;
+  for (let i = lead.length - 1; i >= 0; i--) {
+    const r = lead[i];
+    if (next - line(r.end - 1) > 1) break;
+    next = line(r.pos);
+    if (r.kind === ts.SyntaxKind.MultiLineCommentTrivia) start = next;
+  }
+  return start;
+};
 // line -> {n: owner names, z: neutral (owns nothing), top: painted by a top-level declaration}
 const grid = new Array(line(source.getEnd()) + 2).fill(null);
 function paint(lo, hi, cell) { for (let l = lo; l <= hi; l++) grid[l] = cell; }
@@ -136,7 +157,7 @@ function paintCallObjects(stmt) {
   const call = topCall(stmt);
   if (!call || !call.arguments.some(ts.isObjectLiteralExpression)) return;
   const callee = call.expression.getText(source).replace(/\s+/g, ' ');
-  paint(startLine(stmt), endLine(stmt), { n: [callee], top: 1 });
+  paint(ownStart(stmt), endLine(stmt), { n: [callee], top: 1 });
   const text = source.text.split('\n');
   for (const arg of call.arguments) {
     if (!ts.isObjectLiteralExpression(arg)) continue;
@@ -211,11 +232,11 @@ for (const stmt of source.statements) {
   }
   if (stmt.modifiers?.some(m => m.kind === ts.SyntaxKind.DefaultKeyword)) ids.push('default');
   if (ids.length) {
-    for (let l = startLine(stmt); l <= endLine(stmt); l++) {
+    for (let l = ownStart(stmt); l <= endLine(stmt); l++) {
       grid[l] = grid[l] && grid[l].top ? { n: [...grid[l].n, ...ids], top: 1 } : { n: ids, top: 1 };
     }
   } else if (moduleMock(stmt)) {
-    paint(startLine(stmt), endLine(stmt), { n: [moduleMock(stmt)], top: 1 });
+    paint(ownStart(stmt), endLine(stmt), { n: [moduleMock(stmt)], top: 1 });
   } else paintCallObjects(stmt);
   walk(stmt, []);
 }
