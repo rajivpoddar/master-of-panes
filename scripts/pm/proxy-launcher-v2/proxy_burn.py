@@ -174,14 +174,15 @@ def _history(path, keys):
 
 
 def _measured(rows, latest, min_seconds):
+    """(%/h burn rate over the anchor window, anchor ts). (0.0, None) is a known zero; None marks no anchor."""
     if latest['pct'] == 0:
-        return 0.0
+        return 0.0, None
     # No averaging across resets, or treating an unmeasured nonzero window as idle.
     anchor = max((r for r in rows if abs(r['reset'] - latest['reset']) < 60
                   and min_seconds <= latest['ts'] - r['ts']), key=lambda r: r['ts'], default=None)
     if anchor is None or anchor['pct'] > latest['pct']:
-        return None
-    return (latest['pct'] - anchor['pct']) * 3600 / (latest['ts'] - anchor['ts'])
+        return None, None
+    return (latest['pct'] - anchor['pct']) * 3600 / (latest['ts'] - anchor['ts']), anchor['ts']
 
 
 OC_WINDOWS = {'rolling': 5, 'weekly': 7 * 24, 'monthly': 31 * 24}
@@ -191,6 +192,10 @@ def _opencode(dial, mod, now, age):
     windows = dial.opencode_status(mod, now).get('windows') or []
     if len(windows) != len(OC_WINDOWS) or {w.get('window') for w in windows} != OC_WINDOWS.keys():
         raise MeterUnavailable('opencode_windows_missing')
+    try:
+        history = _history(mod.LOG, {f'opencode:go:{name}' for name in OC_WINDOWS}) if mod is not None else None
+    except OSError:
+        history = None
     result = {}
     for w in windows:
         name = w['window']
@@ -203,6 +208,14 @@ def _opencode(dial, mod, now, age):
         if idle and reset is None and _number(ts):
             reset = ts + OC_WINDOWS[name] * 3600
         result[name] = _pace(ts, pct, reset, 0 if idle else w.get('burn'), now, age)
+        anchor = None
+        rows = (history or {}).get(f'opencode:go:{name}') or []
+        if rows:
+            latest = max(rows, key=lambda r: r['ts'])
+            same = [r for r in rows if r['reset'] is not None and latest.get('reset') and abs(r['reset'] - latest['reset']) < 60 and r['ts'] < latest['ts']]
+            first = min(same, key=lambda r: r['ts']) if same else None
+            anchor = first['ts'] if first else None
+        result[name]['anchor_ts'] = anchor
     return {'observed_at': min(w['observed_at'] for w in result.values()),
             'valid_until': min(w['valid_until'] for w in result.values()), 'windows': result}
 
@@ -223,16 +236,19 @@ def _agy_windows(env, now):
             # `agy usage` omits a 5h window that is not open, so no fresh row exists: a fresh weekly row proves it idle (0% used),
             # as for the ultra and pm pools. Without this the first lane of a new 5h window could never be admitted.
             windows[name] = _pace(weekly['ts'], 0, min(weekly['reset'], now + AGY_SPAN_HOURS[name] * 3600), 0.0, now, AGY_MAX_AGE_S)
+            windows[name]['anchor_ts'] = weekly['ts']
             continue
         latest = rows[-1]
         ts, pct, reset = latest['ts'], latest['pct'], latest['reset']
-        burn = _measured(rows, latest, AGY_BURN_ANCHOR_S[name])
+        burn, anchor_ts = _measured(rows, latest, AGY_BURN_ANCHOR_S[name])
         if burn is None:  # no same-window anchor yet: the window's average since it opened, floored at 15 minutes
             elapsed = ts - (reset - AGY_SPAN_HOURS[name] * 3600)
             if not 0 <= elapsed <= AGY_SPAN_HOURS[name] * 3600:
                 raise MeterUnavailable('agy_burn_unknown')
             burn = pct * 3600 / max(elapsed, 900)
+            anchor_ts = reset - AGY_SPAN_HOURS[name] * 3600
         windows[name] = _pace(ts, pct, reset, burn, now, AGY_MAX_AGE_S)
+        windows[name]['anchor_ts'] = anchor_ts
         if name == 'weekly':
             weekly = latest
     return windows
@@ -310,7 +326,7 @@ def _team(config, mod, dial, rows, now, age, refreshed, env):
             elif not _fresh(session.get('ts'), now, age) or session['ts'] < refreshed:
                 raise MeterUnavailable('team_5h_sample_unknown')
             ts, pct, reset = (session.get(k) for k in ('ts', 'pct', 'reset'))
-            burn = _measured(history[key], session, 900) if all(_number(v) for v in (ts, pct, reset)) else None
+            burn, anchor_ts = _measured(history[key], session, 900) if all(_number(v) for v in (ts, pct, reset)) else (None, None)
             comparable_history = (all(_number(v) for v in (ts, pct, reset)) and
                                   any(abs(row['reset'] - reset) < 60 and ts - row['ts'] >= 900
                                       for row in history[key]))
@@ -320,7 +336,9 @@ def _team(config, mod, dial, rows, now, age, refreshed, env):
                 elapsed = ts - (reset - 5 * 3600)
                 if 0 <= elapsed <= 5 * 3600:
                     burn = pct * 3600 / max(elapsed, 900)
+                    anchor_ts = reset - 5 * 3600
             pace = _pace(ts, pct, reset, burn, now, age)
+            pace['anchor_ts'] = anchor_ts
             weekly_burn, weekly_budget = _team_weekly(mod, email, rows, now)
             pace.update(observed_at=min(ts, weekly['ts']), valid_until=min(reset, weekly['reset']),
                         weekly_burn=weekly_burn, weekly_budget=weekly_budget)
@@ -338,10 +356,15 @@ def _subscription(pool, config, mod, dial, rows, now, age):
         d = dial.pm_snapshot(mod, now)
         if dial.pm_burn_untrusted(d) or d.get('decision') not in ('allow', 'over_budget'):
             raise MeterUnavailable('pm_pace_unavailable')
+        email = dial._pm_keychain_email() if hasattr(dial, '_pm_keychain_email') else None
+        keys = ['claude:keychain:weekly'] + ([f'claude:keychain-{email}:weekly'] if email else [])
+        anchors = [mod.pace_baseline_from(k) for k in keys] if hasattr(mod, 'pace_baseline_from') else []
+        anchor = min([a for a in anchors if _number(a)], default=None)
         ts, burn, budget = d.get('ts'), d.get('burn'), d.get('budget')
         if _number(budget):
             budget *= 0.85  # additional reserve for short PM offers
         valid_until = session_reset
+        data_anchor = anchor
     elif pool == 'ultra':
         key = config.get('weekly_key')
         if not isinstance(key, str) or not key:
@@ -352,6 +375,8 @@ def _subscription(pool, config, mod, dial, rows, now, age):
         ultra_horizon = mod.active_horizon('ultra', horizons, now)
         d = mod.account_detail(key, rows, 'claude' if ultra_horizon is None else 'ultra', now, horizons)
         ts, burn, budget = d.get('ts'), d.get('burn'), d.get('budget')
+        prev = mod.prev(key) if hasattr(mod, 'prev') else None
+        data_anchor = prev.get('ts') if isinstance(prev, dict) else None
         valid_until = min(session_reset, d.get('reset') or 0)
         if ultra_horizon is not None:
             # Expire the cache entry at the horizon, like the codex branch, so the
@@ -385,13 +410,21 @@ def _subscription(pool, config, mod, dial, rows, now, age):
                         for _, d in details if d['decision'] in ('allow', 'over_budget')]
         burn = sum(d['burn'] for d in open_windows)
         budget = sum(d['budget'] for d in open_windows)
+        anchors = []
+        if hasattr(mod, 'prev'):
+            for a in accounts:
+                prev = mod.prev(f'codex:{a}:weekly')
+                if isinstance(prev, dict) and _number(prev.get('ts')):
+                    anchors.append(prev['ts'])
+        data_anchor = min(anchors) if anchors else None
     if not _fresh(ts, now, age) or not _number(burn) or burn < 0 or not _number(budget) or budget <= 0:
         raise MeterUnavailable('weekly_usage_missing_stale_or_exhausted')
     if session_ts is not None:
         ts = min(ts, session_ts)
     if not _number(valid_until) or valid_until <= now:
         raise MeterUnavailable('reset_expired')
-    return {'observed_at': ts, 'burn': burn, 'budget': budget, 'valid_until': valid_until}
+    return {'observed_at': ts, 'burn': burn, 'budget': budget, 'valid_until': valid_until,
+            'anchor_ts': data_anchor}
 
 
 def sarvam_transcripts(env):
@@ -531,7 +564,7 @@ class Burn:
         return marks
 
     @staticmethod
-    def _pressure(d, rate, live, now, age):
+    def _pressure(d, rate, live, now, age, lane_starts=None, anchor_ts=None):
         if d.get('error'):
             raise MeterUnavailable(d['error'])
         if not _fresh(d.get('observed_at'), now, age):
@@ -541,7 +574,13 @@ class Burn:
             raise MeterUnavailable('budget_unavailable')
         if end is not None and (not _number(end) or end <= now):
             raise MeterUnavailable('budget_period_expired')
-        return burn + (live + 1) * rate, budget
+        # Measured burn already includes lanes older than the measured-burn anchor; only the new lane and
+        # lanes started inside the anchor window need the per-lane rate added.
+        if lane_starts is not None and _number(anchor_ts):
+            lanes = 1 + sum(1 for start in lane_starts if start is None or (_number(start) and start >= anchor_ts))
+        else:
+            lanes = live + 1
+        return burn + lanes * rate, budget
 
     def _sarvam_finished_since(self, observed):
         """Lanes recorded as finished at or after the balance sample (not yet absorbed by it)."""
@@ -553,12 +592,12 @@ class Burn:
             raise ValueError('invalid finished-lane state')
         return sum(v >= observed for v in stamps)
 
-    def _team_pressure(self, d, pin, live, now, age, exhausted):
+    def _team_pressure(self, d, pin, live, now, age, exhausted, lane_starts=None):
         key = _team_key(pin)
         if pin in exhausted or self._marks('claude').get(key, 0) > now:
             raise MeterUnavailable('team_account_exhausted')
         pace = d.get('team_accounts', {}).get(key, {})
-        effective, budget = self._pressure(pace, d.get('per_lane_rate'), live, now, age)
+        effective, budget = self._pressure(pace, d.get('per_lane_rate'), live, now, age, lane_starts, pace.get('anchor_ts'))
         # The 5h pressure above is not enough: an account can be far under its 5h pace and far over its weekly/horizon
         # pace. A cache entry without the weekly numbers predates this gate and fails closed until the next refresh.
         weekly_burn, weekly_ceiling = pace.get('weekly_burn'), pace.get('weekly_budget')
@@ -579,15 +618,16 @@ class Burn:
             raise ValueError('invalid Claude exhaustion state')
         return {pin for pin, end in marks.items() if end > now}
 
-    def _check_agy(self, live, now):
+    def _check_agy(self, live, now, lane_starts=None):
         windows = _agy_windows(self.env, now)
-        pressures = {name: self._pressure(window, AGY_PER_LANE_RATE, live, now, AGY_MAX_AGE_S) for name, window in windows.items()}
+        pressures = {name: self._pressure(window, AGY_PER_LANE_RATE, live, now, AGY_MAX_AGE_S,
+                                          lane_starts, window.get('anchor_ts')) for name, window in windows.items()}
         name = min(pressures, key=lambda w: pressures[w][1] - pressures[w][0])
         effective, budget = pressures[name]
         detail = f'window={name} burn={effective:.4f} ceiling={budget:.4f}'
         return (False, 'over_budget ' + detail) if effective > budget else (True, detail)
 
-    def check(self, pool: str, live: int) -> tuple[bool, str]:
+    def check(self, pool: str, live: int, lane_starts=None) -> tuple[bool, str]:
         if pool not in (*POOLS, 'agy') or isinstance(live, bool) or not isinstance(live, int) or live < 0:
             return False, 'grok_live_unavailable' if pool == 'grok' else 'invalid_pool_or_live'
         try:
@@ -603,7 +643,7 @@ class Burn:
                 return True, (f'grok_pace projected={sample.burn + (live + 1) * sample.per_lane_rate:.4f} '
                               f'budget={sample.budget:.4f}')
             if pool == 'agy':
-                return self._check_agy(live, now)
+                return self._check_agy(live, now, lane_starts)
             d, age = self._cached(pool, now)
             if pool == 'sarvam':
                 marks = self._marks(pool)
@@ -633,19 +673,20 @@ class Burn:
                 receipt = Path.home() / '.claude/state/proxy-claude-account-pin.verified.json'
                 if receipt.is_file() and not _load(receipt):
                     return False, 'team_binding_unverified'
-                effective, budget = self._team_pressure(d, _team_pin(), live, now, age, self._team_exhausted(now))
+                effective, budget = self._team_pressure(d, _team_pin(), live, now, age, self._team_exhausted(now), lane_starts)
             elif pool == 'opencode':
                 windows = d.get('windows', {})
                 if windows.keys() != OC_WINDOWS.keys():
                     return False, 'opencode_windows_missing'
-                pressures = {name: self._pressure(window, d.get('per_lane_rate'), live, now, age)
+                pressures = {name: self._pressure(window, d.get('per_lane_rate'), live, now, age,
+                                                  lane_starts, window.get('anchor_ts'))
                              for name, window in windows.items()}
                 name = min(pressures, key=lambda w: pressures[w][1] - pressures[w][0])
                 effective, budget = pressures[name]
                 detail = f'window={name} burn={effective:.4f} ceiling={budget:.4f}'
                 return (False, 'over_budget ' + detail) if effective > budget else (True, detail)
             else:
-                effective, budget = self._pressure(d, d.get('per_lane_rate'), live, now, age)
+                effective, budget = self._pressure(d, d.get('per_lane_rate'), live, now, age, lane_starts, d.get('anchor_ts'))
             detail = f'burn={effective:.4f} ceiling={budget:.4f}'
             return (False, 'over_budget ' + detail) if effective > budget else (True, detail)
         except MeterUnavailable as exc:

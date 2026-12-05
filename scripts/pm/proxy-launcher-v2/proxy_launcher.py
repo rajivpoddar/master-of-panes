@@ -419,7 +419,28 @@ def release_ghosts(ghosts, env):
             note(f'WARN reason=ghost_release_failed lane={name}')
 
 
-def live_pools(env, *, exclude='', ps_text=None, grok_pending=None, grok_names=None, ghosts=None):
+def lane_start_epoch(root, name, env):
+    """Epoch seconds a live lane started from its manifest (fallback env), else None (unknown = count as in-window)."""
+    import datetime as dt
+    import os
+    candidates = []
+    try:
+        candidates.append(json.loads((root / str(name) / 'manifest.json').read_text()).get('lane_started_at'))
+    except (OSError, ValueError, AttributeError):
+        pass
+    candidates.append(env.get('PROXY_LANE_STARTED_AT'))
+    for value in candidates:
+        try:
+            stamp = dt.datetime.fromisoformat(str(value).replace('Z', '+00:00'))
+        except (TypeError, ValueError):
+            continue
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=dt.timezone.utc)
+        return stamp.timestamp()
+    return None
+
+
+def live_pools(env, *, exclude='', ps_text=None, grok_pending=None, grok_names=None, ghosts=None, starts=None):
     """Use the same ownership view for drain previews, launch and continuation.
 
     An unconfirmed reservation counts only while custody is provable; one whose custody is disproved is not counted and, when
@@ -438,6 +459,8 @@ def live_pools(env, *, exclude='', ps_text=None, grok_pending=None, grok_names=N
             pool = pool_of(fields['model'])
             if pool:
                 lanes[fields['name']] = pool
+                if starts is not None:
+                    starts.append((pool, lane_start_epoch(run_root(env), fields['name'], env)))
     root = run_root(env) / '.v2-admission'
     unreadable = False
     try:
@@ -466,6 +489,8 @@ def live_pools(env, *, exclude='', ps_text=None, grok_pending=None, grok_names=N
                             ghosts.append((name, value['token'], path))
                         continue
                     lanes.setdefault(name, value['pool'])
+                    if starts is not None:
+                        starts.append((value['pool'], lane_start_epoch(run_root(env), name, env)))
                     if grok_pending is not None and value['pool'] == 'grok' and value.get('grok_receipt'):
                         start, issue, log = value['grok_receipt']
                         grok_pending.append((start, name, issue, log))
@@ -483,13 +508,18 @@ def live_pools(env, *, exclude='', ps_text=None, grok_pending=None, grok_names=N
 
 def evaluate(req, *, env, name='', ps_text=None, offer=True, health=None, rotate=False, continuation=False, release=False):
     pending, live_names, ghosts = [], set(), []
-    live = live_pools(env, exclude=name, ps_text=ps_text, grok_pending=pending, grok_names=live_names, ghosts=ghosts)
+    starts = []
+    live = live_pools(env, exclude=name, ps_text=ps_text, grok_pending=pending, grok_names=live_names, ghosts=ghosts, starts=starts)
     if release and ghosts:  # only a launch holding admission.lock releases; previews just stop counting the ghosts
         release_ghosts(ghosts, env)
     meter = Burn(env, grok_pending=pending, grok_names=live_names)
+    lane_starts = {}
+    for pool, ts in starts:
+        lane_starts.setdefault(pool, []).append(ts)
     return decide(req, meter, live, health or spark_health(env), spark_limit(env),
                   (HOME / '.claude/state/proxy-no-codex').is_file(), offer=offer,
-                  spark_throughput=spark_throughput(env, continuation=continuation), rotate_team=meter.rotate_team if rotate else None)
+                  spark_throughput=spark_throughput(env, continuation=continuation), rotate_team=meter.rotate_team if rotate else None,
+                  lane_starts=lane_starts)
 
 
 def team_rotation_preview(env, *, name='', ps_text=None):

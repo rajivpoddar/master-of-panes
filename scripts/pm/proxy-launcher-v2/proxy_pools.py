@@ -260,24 +260,26 @@ def ultra_first(models):
     return tuple(out)
 
 
-def ultra_preferred(models, burn, live):
+def ultra_preferred(models, burn, live, lane_starts=None):
     """Auto launches only (the caller checks): team Claude is over its WEEKLY pace (the dial's Claude pool DOWN) and Ultra passes
     its own check. Read-only; decided before any rotate_team. Any meter error keeps today's order."""
     if not (set(models) & set(ULTRA) and set(models) & set(TEAM)):
         return False
     try:
-        return bool(burn.team_weekly_over()) and bool(burn.check('ultra', live.get('ultra', 0))[0])
+        return bool(burn.team_weekly_over()) and bool(
+            (burn.check('ultra', live.get('ultra', 0), lane_starts.get('ultra') or []) if lane_starts is not None
+             else burn.check('ultra', live.get('ultra', 0)))[0])
     except Exception:
         return False
 
 
 def decide(req, burn, live, spark_health, spark_limit, no_codex=False, *, offer=True, spark_throughput, rotate_team=None,
-           grok_pace=None):
+           grok_pace=None, lane_starts=None):
     pinned = req.model != 'auto'
     rejections, preempt = [], []
     models = candidates(req)
     note = ''
-    if not pinned and ultra_preferred(models, burn, live):
+    if not pinned and ultra_preferred(models, burn, live, lane_starts):
         models, note = ultra_first(models), 'ultra_preferred_team_over_pace'
     for model in models:
         reason = policy_reason(req, model or req.model, no_codex)
@@ -301,7 +303,8 @@ def decide(req, burn, live, spark_health, spark_limit, no_codex=False, *, offer=
                 ok, detail = spark_throughput(live.get(pool, 0))
         else:
             count = live.get(pool, 0)
-            ok, detail = burn.check(pool, count)
+            ok, detail = (burn.check(pool, count, lane_starts.get(pool) or []) if lane_starts is not None
+                          else burn.check(pool, count))
             if ok and pool == 'grok' and grok_pace is not None:
                 pace = grok_pace()
                 if pace:
@@ -318,7 +321,8 @@ def decide(req, burn, live, spark_health, spark_limit, no_codex=False, *, offer=
             preempt.append((model, pool))
     # PM in-process is the last pool: any auto launch may take it while PM burn has headroom (same check as before).
     if offer and req.in_process:
-        ok, detail = burn.check('pm', live.get('pm', 0))
+        ok, detail = (burn.check('pm', live.get('pm', 0), lane_starts.get('pm') or []) if lane_starts is not None
+                      else burn.check('pm', live.get('pm', 0)))
         if ok:
             return Decision(None, tuple(rejections), offer=detail)
     # Every pool is full. Only a FULL pool (capacity, not a missing meter, cooldown or health failure) can be freed, and only

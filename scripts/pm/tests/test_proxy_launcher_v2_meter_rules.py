@@ -436,3 +436,23 @@ def test_team_publishes_weekly_pace_from_pool_status(tmp_path, monkeypatch):
     assert entry['weekly_burn'] == 0.1 and entry['weekly_budget'] == 1.0
     burn = fixture_burn(tmp_path, claude={'per_lane_rate': .1, **data})
     assert burn.team_weekly_over() is False
+
+
+def test_old_lanes_inside_anchor_window_do_not_add_per_lane_rate():
+    """9 old live lanes (started before the measured-burn anchor, already counted by the measurement) + new lane admits;
+    9 lanes launched inside the anchor window means every one is unreflected: refuse. (Incident: ultra weekly 23%->39% over
+    12h; 1.9646 measured + 10*0.08 = 2.7646 > 2.7598 ceiling.)"""
+    d = {'observed_at': NOW, 'burn': 1.9646, 'budget': 2.7598, 'per_lane_rate': 0.08, 'valid_until': NOW + 3600}
+    anchor = NOW - 3600
+    old_lanes = [anchor - 3600] * 9
+    effective, budget = meter.Burn._pressure(d, 0.08, 9, NOW, 600, lane_starts=old_lanes, anchor_ts=anchor)
+    assert effective == pytest.approx(1.9646 + 0.08) and effective <= budget
+    in_window = [anchor + 60] * 9
+    effective, budget = meter.Burn._pressure(d, 0.08, 9, NOW, 600, lane_starts=in_window, anchor_ts=anchor)
+    assert effective == pytest.approx(1.9646 + 10 * 0.08) and effective > budget
+    unknown = [None] * 9  # unprovable start counts as in-window (conservative)
+    effective, _ = meter.Burn._pressure(d, 0.08, 9, NOW, 600, lane_starts=unknown, anchor_ts=anchor)
+    assert effective == pytest.approx(1.9646 + 10 * 0.08)
+    # no anchor known: conservative fallback, everyone counts
+    effective, _ = meter.Burn._pressure(d, 0.08, 9, NOW, 600, lane_starts=old_lanes, anchor_ts=None)
+    assert effective == pytest.approx(1.9646 + 10 * 0.08)
