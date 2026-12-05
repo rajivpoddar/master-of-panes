@@ -182,6 +182,15 @@ function importOwners(stmt) {
   } else return null;
   return ['import:' + (ts.isStringLiteralLike(spec) ? spec.text : spec.getText(source)), ...bound];
 }
+// A top-level module mock `vi.mock('<module>', factory)` (also doMock / unmock / doUnmock, and jest.*) is owned like an import of that module:
+// `import:<module>`. The same module mocked or imported on both sides is a shared symbol; mocks of different modules are independent and
+// are judged by the +-20 line hunk rule alone. Any other top-level call with no declared name still owns nothing (ownership unknown).
+function moduleMock(stmt) {
+  const call = topCall(stmt);
+  if (!call || !/^(vi|jest)\.(mock|doMock|unmock|doUnmock)$/.test(call.expression.getText(source))) return null;
+  const spec = call.arguments[0];
+  return spec && ts.isStringLiteralLike(spec) ? 'import:' + spec.text : null;
+}
 let prevImportEnd = 0;
 for (const stmt of source.statements) {
   let ids = [];
@@ -205,8 +214,19 @@ for (const stmt of source.statements) {
     for (let l = startLine(stmt); l <= endLine(stmt); l++) {
       grid[l] = grid[l] && grid[l].top ? { n: [...grid[l].n, ...ids], top: 1 } : { n: ids, top: 1 };
     }
+  } else if (moduleMock(stmt)) {
+    paint(startLine(stmt), endLine(stmt), { n: [moduleMock(stmt)], top: 1 });
   } else paintCallObjects(stmt);
   walk(stmt, []);
+}
+// The blank and comment-only lines that border a module mock (between it and the previous or next top-level statement) belong to it:
+// they are neutral. Stray comment lines elsewhere at top level still own nothing (ownership unknown).
+const inStatement = new Array(grid.length).fill(false);
+for (const stmt of source.statements) for (let l = startLine(stmt); l <= endLine(stmt); l++) inStatement[l] = true;
+for (const stmt of source.statements) {
+  if (!moduleMock(stmt)) continue;
+  for (let l = startLine(stmt) - 1; l >= 1 && !inStatement[l]; l--) if (!grid[l]) grid[l] = { n: [], z: 1 };
+  for (let l = endLine(stmt) + 1; l < grid.length - 1 && !inStatement[l]; l++) if (!grid[l]) grid[l] = { n: [], z: 1 };
 }
 const owners = [];
 for (let l = 1; l < grid.length; l++) {

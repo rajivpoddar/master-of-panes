@@ -330,6 +330,34 @@ class HelperDecisionTest(unittest.TestCase):
         f = self.fx(edit(b, 1, "register('a2');"), edit(b, 52, "register('b2');"), base=b)
         self.assertEqual(f.helper(expected_rc=3), 'unknown 0 ownership lib/editor.ts:51')
 
+    # Rule 62 tooling fix (PR #15894 refusal RULE62_OWNERSHIP_UNKNOWN): a top-level vi.mock('<module>', factory) added between other mocks,
+    # with its comment and blank line, owned nothing, so a PR hunk 287 lines from main's was "unknown" instead of no_overlap.
+    @staticmethod
+    def mock_lines():
+        return (["import { a } from './a';", "vi.mock('./m1', () => ({ m1: 1 }));"] + ['// pad %d' % i for i in range(50)]
+                + ["vi.mock('./m2', () => ({ m2: 1 }));"])
+
+    def test_new_module_mock_with_comment_and_blank_is_independent_of_far_main_edit(self):
+        b = self.mock_lines()
+        pr = b[:2] + ['', '// stub the reviewer', "vi.mock('./m3', () => ({ m3: 1 }));"] + b[2:]
+        f = self.fx(pr, edit(b, 52, "vi.mock('./m2', () => ({ m2: 2 }));"), base=b)
+        self.assertEqual(f.helper(), 'no_overlap 0 none lib/editor.ts:50')
+
+    def test_same_module_mocked_on_both_sides_far_apart_overlaps(self):
+        b = self.mock_lines()
+        f = self.fx(edit(b, 2, "vi.mock('./m1', () => ({ m1: 9 }));"), edit(b, 52, "vi.mock('./m1', () => ({ m1: 2 }));"), base=b)
+        self.assertEqual(f.helper(), 'overlap 1 symbol lib/editor.ts:50@sym=import:./m1')
+
+    def test_module_mock_shares_with_an_import_of_the_same_module(self):
+        b = ["import { a } from './a';", "import { m } from './m1';"] + ['// pad %d' % i for i in range(50)] + ["vi.mock('./m1', () => ({}));"]
+        f = self.fx(edit(b, 2, "import { m, n } from './m1';"), edit(b, 53, "vi.mock('./m1', () => ({ n: 1 }));"), base=b)
+        self.assertEqual(f.helper(), 'overlap 1 symbol lib/editor.ts:51@sym=import:./m1')
+
+    def test_stray_top_level_comment_beside_a_non_mock_statement_still_owns_nothing(self):
+        b = ["import { a } from './a';", "vi.mock('./m1', () => ({}));", 'export const x = 1;', '// note'] + ['// pad %d' % i for i in range(50)] + ["export const y = 1;"]
+        f = self.fx(edit(b, 4, '// note v2'), edit(b, 55, 'export const y = 2;'), base=b)
+        self.assertEqual(f.helper(expected_rc=3), 'unknown 0 ownership lib/editor.ts:51')
+
     SPEC = 'lib/spec.test.ts'
     ITS = [('first', 12), ('second', 30), ('third', 12)]
 
