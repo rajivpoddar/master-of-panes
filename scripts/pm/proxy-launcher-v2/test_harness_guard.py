@@ -816,3 +816,128 @@ def test_make_guard_wires_patient_limit():
     assert guard.silent_s == 720 and guard.patient_s == 2400
     watched = hg.make_guard('admit-1', 'claude', {'PROXY_PATIENT_NO_TOOL_S': '3000'}, started=0)
     assert watched.patient_s == 3000
+
+
+# --- live background tasks and Inkling patience (Rajiv ts 1796432323.233969; /tmp/pm-asks/inkling-stall-rootcause-1205.md) ---
+
+def _bg_changed(*ids):
+    return {'type': 'system', 'subtype': 'background_tasks_changed',
+            'tasks': [{'task_id': i, 'task_type': 'local_bash', 'description': 'box run'} for i in ids]}
+
+
+def _bg_tool_turn(guard, turn, now):
+    """A background Bash call that returns at once, then the model ends the turn with plain text."""
+    guard.feed({'type': 'assistant', 'message': {'id': f'm{turn}', 'content': [
+        {'type': 'tool_use', 'id': f't{turn}', 'name': 'Bash',
+         'input': {'command': 'remote-box-run.sh ...', 'run_in_background': True}}]}}, now)
+    guard.feed({'type': 'user', 'message': {'content': [{'type': 'tool_result', 'tool_use_id': f't{turn}', 'content': 'started'}]}}, now)
+
+
+def test_live_background_task_pauses_silent_clock():
+    # The 15848b shape: background box run, text-only end_turn, result event, then no events at all.
+    guard = hg.Guard(silent_s=720, zero_turns=0, started=0, patient_s=2400)
+    _bg_tool_turn(guard, 1, 10)
+    guard.feed(_bg_changed('b21'), 10)
+    guard.feed({'type': 'result', 'subtype': 'success'}, 20)
+    assert guard.live_tasks == {'b21'}
+    for t in (740, 1500, 2500, 5000):
+        assert guard.poll(t) == '', t          # old guard: 'silent' at 740
+    assert guard.reason == ''
+
+
+def test_live_background_task_pauses_no_tool_call_clock():
+    # Events keep arriving (text/thinking), no tool call: a live task holds the no-tool-call clock too.
+    guard = hg.Guard(silent_s=720, zero_turns=0, started=0, patient_s=2400)
+    guard.feed(_bg_changed('b1'), 1)
+    for t in range(100, 6000, 100):
+        guard.feed({'type': 'system', 'subtype': 'thinking_tokens'}, t)
+        assert guard.poll(t) == '', t
+
+
+def test_background_task_end_restarts_clocks_then_normal_limits_apply():
+    guard = hg.Guard(silent_s=720, zero_turns=0, started=0, patient_s=2400)
+    guard.feed(_bg_changed('a', 'b'), 5)
+    guard.feed(_bg_changed('b'), 3000)         # 'a' ended: clocks restart at 3000
+    assert guard.live_tasks == {'b'} and guard.poll(5000) == ''
+    guard.feed(_bg_changed(), 4000)            # 'b' ended too
+    assert guard.live_tasks == set()
+    assert guard.poll(4000 + 719) == ''
+    assert guard.poll(4000 + 721) == 'silent'  # dead stream after the tasks ended is still silent
+
+
+def test_task_started_and_notification_track_tasks():
+    guard = hg.Guard(silent_s=720, zero_turns=0, started=0, patient_s=2400)
+    # A foreground local_bash task_started is an ordinary tool call, not a background task.
+    guard.feed({'type': 'system', 'subtype': 'task_started', 'task_id': 'fg', 'is_backgrounded': False}, 1)
+    assert guard.live_tasks == set()
+    guard.feed({'type': 'system', 'subtype': 'task_started', 'task_id': 'bg', 'is_backgrounded': True}, 2)
+    assert guard.live_tasks == {'bg'} and guard.poll(5000) == ''
+    guard.feed({'type': 'system', 'subtype': 'task_notification', 'task_id': 'bg', 'status': 'completed'}, 6000)
+    assert guard.live_tasks == set()
+    assert guard.poll(6000 + 721) == 'silent'
+
+
+def test_new_cli_session_clears_stale_tasks():
+    guard = hg.Guard(silent_s=720, zero_turns=0, started=0, patient_s=2400)
+    guard.feed(_bg_changed('old'), 1)
+    guard.feed({'type': 'system', 'subtype': 'init', 'session_id': 's2'}, 100)  # resumed segment: new CLI session
+    assert guard.live_tasks == set()
+    assert guard.poll(100 + 721) == 'silent'
+
+
+def test_live_task_never_outlives_the_wall_clock():
+    guard = hg.Guard(silent_s=720, zero_turns=0, started=0, patient_s=2400, wall_s=3600)
+    guard.feed(_bg_changed('forever'), 1)
+    assert guard.poll(3599) == ''
+    assert guard.poll(3600) == 'wall-clock'
+
+
+def test_malformed_system_events_are_ignored():
+    guard = hg.Guard(silent_s=720, zero_turns=0, started=0, patient_s=2400)
+    for event in ({'type': 'system'}, {'type': 'system', 'subtype': 'background_tasks_changed'},
+                  {'type': 'system', 'subtype': 'background_tasks_changed', 'tasks': 'x'},
+                  {'type': 'system', 'subtype': 'background_tasks_changed', 'tasks': [None, {'no_id': 1}]},
+                  {'type': 'system', 'subtype': 'task_notification'}):
+        guard.feed(event, 1)
+    assert guard.live_tasks == set()
+    assert guard.poll(721) == 'silent'
+
+
+def test_inkling_model_detection():
+    for yes in ('inkling-2-mini', 'INKLING-2-MINI', 'inkling-2-mini(high)', 'pi/inkling-2-mini', ' inkling-3 '):
+        assert hg.inkling_model(yes), yes
+    for no in ('', None, 'gpt-6.1-terra', 'claude-sonnet-5-5', 'grok-4.7', 'swift-qwen3.8-27b-nvfp4', 'x-inkling-2'):
+        assert not hg.inkling_model(no), no
+
+
+def test_inkling_lane_gets_patient_no_tool_limit_from_start():
+    # 15848c / mop-v1-retire shape: events keep arriving, no tool call, no edit, no background seen.
+    for kind, name in (('hd-builder', 'proxy-build-1'), ('claude', 'admit-1')):
+        ink = hg.make_guard(name, kind, {}, started=0, model='inkling-2-mini')
+        assert ink.patient_always and not ink.edited and not ink.background
+        ink.feed({'type': 'system', 'subtype': 'thinking_tokens'}, 1500)
+        assert ink.poll(1500) == '', name            # old guard: no-tool-call at 720
+        ink.feed({'type': 'system', 'subtype': 'thinking_tokens'}, 2399)
+        assert ink.poll(2399) == ''
+        ink.feed({'type': 'system', 'subtype': 'thinking_tokens'}, 2401)
+        assert ink.poll(2401) == 'no-tool-call'      # patient limit still bounds a chatty lane
+    # A dead Inkling stream is still silent at the short timeout.
+    dead = hg.make_guard('proxy-build-2', 'hd-builder', {}, started=0, model='inkling-2-mini')
+    assert dead.poll(721) == 'silent'
+
+
+def test_non_inkling_lane_keeps_short_no_tool_limit():
+    for model in ('gpt-6.1-terra', 'claude-sonnet-5-5', None):
+        guard = hg.make_guard('proxy-build-3', 'hd-builder', {}, started=0, model=model)
+        assert not guard.patient_always
+        guard.feed({'type': 'system', 'subtype': 'thinking_tokens'}, 721)
+        assert guard.poll(721) == 'no-tool-call', model
+
+
+def test_replayed_stalled_lane_stream_survives_with_the_fix():
+    """The real 15848b stream shape (result event while tasks are live) is not stopped in a long quiet window."""
+    guard = hg.make_guard('proxy-build-15848b', 'hd-builder', {}, started=0, model='inkling-2-mini')
+    for event in (_bg_changed('bwid'), {'type': 'result', 'subtype': 'success'}):
+        guard.feed(event, 0.0)
+    for now in (800.0, 1600.0, 2300.0):
+        assert guard.poll(now) == ''

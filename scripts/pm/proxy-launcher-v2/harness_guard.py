@@ -14,6 +14,14 @@ PROXY_PATIENT_NO_TOOL_S default 2400 (40 minutes). Once the lane has a verified 
 turns are expected (the background call returns at once), so the no-tool-call tolerance rises
 from the silent timeout to this value. A dead stream is still "silent" at PROXY_SILENT_TIMEOUT_S,
 and the lane wall clock still bounds everything.
+Live background tasks (Rajiv ts 1796432323.233969 "Why did they stall?"; root cause /tmp/pm-asks/inkling-stall-rootcause-1205.md):
+a background Bash or Monitor that is still running counts as a tool in flight, so neither the silent nor the no-tool-call clock
+runs while one is live. The stream says so itself: system `background_tasks_changed` carries the live list, `task_started`
+(is_backgrounded) adds one and `task_notification` ends one; a new `init` (new CLI session) clears the set. When a task ends the
+clocks restart from that moment, and the CLI wakes the session with the task notification. The lane wall clock still bounds a
+task that never ends.
+Inkling lanes (model inkling-*) use the patient no-tool-call limit from the start: at 7-9 tok/s on an uncached 100k+ prompt one
+legitimate turn can run past 720 s.
 PROXY_ZERO_EDIT_TURNS   default 60 for any named-model lanes, 25 for unknown lanes, BUILDER lanes only. Fires when that many turns
 have closed with no progress. Progress is a successful Edit or Write result, a git commit that moved the lane
 worktree HEAD, a successful git push, or a remote box run (remote-box-run.sh, remote-browser-box.sh,
@@ -101,6 +109,14 @@ def patient_limit(env, silent_s):
     """No-tool-call tolerance for a lane that edited or went to background/Monitor work.
     Never below the silent timeout."""
     return max(float(silent_s), _num(env, 'PROXY_PATIENT_NO_TOOL_S', 2400))
+
+
+def inkling_model(model):
+    """True for an Inkling-pool model id (inkling-*), also behind a pi/ prefix or a (effort) suffix."""
+    name = re.split(r'[(\[]', str(model or '').strip().lower(), maxsplit=1)[0].strip()
+    if name.startswith('pi/'):
+        name = name[3:]
+    return name.startswith('inkling-')
 
 
 def limits(env, model=None):
@@ -191,6 +207,7 @@ def make_guard(name, lane_type, env, started=None, lane_age=0.0, head_fn=None, m
     started = time.monotonic() if started is None else float(started)
     silent_s, zero_turns = limits(env, model)
     patient_s = patient_limit(env, silent_s)
+    patient_always = inkling_model(model)
     if scope == 'builder':
         nudging = nudge_model(model, env)
         strict = lane_type == 'hd-builder'
@@ -199,9 +216,10 @@ def make_guard(name, lane_type, env, started=None, lane_age=0.0, head_fn=None, m
                      wall_origin=started - max(0.0, float(lane_age)), diff_fn=diff_fn,
                      nudge=((lambda reads: nudge_pi(name, env, reads)) if str(model or '').startswith('pi/') else nudge_fn)
                      if nudging else None,
-                     strict=strict, warn=warn_fn if strict and nudging else None, block_fn=block_fn if strict else None)
+                     strict=strict, warn=warn_fn if strict and nudging else None, block_fn=block_fn if strict else None,
+                     patient_always=patient_always)
     return Guard(silent_s=silent_s, zero_turns=0, started=started, scope=scope, patient_s=patient_s,
-                 wall_s=wall_limit(env, lane_type), wall_origin=started - max(0.0, float(lane_age)))
+                 wall_s=wall_limit(env, lane_type), wall_origin=started - max(0.0, float(lane_age)), patient_always=patient_always)
 
 
 def git_commit(command):
@@ -390,11 +408,15 @@ def nudge_pi(name, env, reads):
 
 class Guard:
     def __init__(self, silent_s, zero_turns, started=None, wall_s=None, wall_origin=None, head_fn=None, scope='builder',
-                 diff_fn=None, nudge=None, patient_s=None, strict=False, warn=None, block_fn=None):
+                 diff_fn=None, nudge=None, patient_s=None, strict=False, warn=None, block_fn=None, patient_always=False):
         self.silent_s = float(silent_s)
         # No-tool-call tolerance once edited or backgrounded; None keeps the old behaviour.
         self.patient_s = max(self.silent_s, float(patient_s)) if patient_s else self.silent_s
         self.background = False
+        # Inkling lanes take the patient no-tool-call limit from the first turn (slow uncached generation).
+        self.patient_always = bool(patient_always)
+        # Ids of background tasks the CLI reports as still running. A live one is a tool in flight.
+        self.live_tasks = set()
         # 0 or None disables the zero-edit cap (watched lanes).
         self.zero_turns = int(zero_turns or 0)
         self.scope = scope
@@ -436,6 +458,9 @@ class Guard:
             return self.reason
         self.last_event_at = float(now)
         kind = event.get('type')
+        if kind == 'system':
+            self._system(event, float(now))
+            return self.reason
         if kind in ('message_end', 'tool_execution_start', 'tool_execution_end', 'turn_end'):
             self._pi_event(event, float(now))
             return self.reason
@@ -446,6 +471,28 @@ class Guard:
                 self._release_results(event, float(now))
             self._close()
         return self.reason
+
+    def _system(self, event, now):
+        """Track live background tasks from the CLI's own system events."""
+        sub = event.get('subtype')
+        if sub == 'init':
+            self.live_tasks.clear()  # a new CLI session starts with no background tasks
+        elif sub == 'background_tasks_changed':
+            tasks = event.get('tasks')
+            ids = {str(t.get('task_id')) for t in tasks if isinstance(t, dict) and t.get('task_id')} \
+                if isinstance(tasks, list) else set()
+            if self.live_tasks - ids:
+                self.last_tool_at = now  # a task ended: restart the clocks, the CLI wakes the session
+            self.live_tasks = ids
+            if ids:
+                self.background = True
+        elif sub == 'task_started' and event.get('is_backgrounded') and event.get('task_id'):
+            self.live_tasks.add(str(event['task_id']))
+            self.background = True
+        elif sub == 'task_notification' and event.get('task_id'):
+            if str(event['task_id']) in self.live_tasks:
+                self.live_tasks.discard(str(event['task_id']))
+                self.last_tool_at = now
 
     def _pi_event(self, event, now):
         kind = event.get('type')
@@ -489,10 +536,10 @@ class Guard:
 
     def poll(self, now):
         """Time-based stop. The wall deadline holds even while a tool is still running;
-        the silence clock does not run while a tool is in flight."""
+        the silence clock does not run while a tool or a background task is in flight."""
         if self.reason:
             return self.reason
-        if self.check_wall(now) or self.inflight:
+        if self.check_wall(now) or self.inflight or self.live_tasks:
             return self.reason
         now = float(now)
         idle = now - self.last_tool_at
@@ -500,7 +547,7 @@ class Guard:
             if now - self.last_event_at >= self.silent_s:
                 # A dead stream is silent at the short timeout, edited or not.
                 self.reason = 'silent'
-            elif idle >= (self.patient_s if (self.edited or self.background) else self.silent_s):
+            elif idle >= (self.patient_s if (self.edited or self.background or self.patient_always) else self.silent_s):
                 self.reason = 'no-tool-call'
         return self.reason
 
