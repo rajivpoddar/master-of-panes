@@ -539,6 +539,7 @@ class Lane:
             self.log_line(log, f'LAUNCH name={j["name"]} ISSUE:{refs[0][1] if refs[0] else "UNKNOWN"} '
                           f'PR:{refs[1][1] if refs[1] else "UNKNOWN"} model_id={j["model"]} model_alias={j["model"]} '
                           f'MODE:{"pm" if j["pm_role"] else "dev"} route={route}', mirror)
+            self.record_usage('launch')
             argv = worker_cmd(j, self.env, original.read_text(), log)
             prompt = make_prompt(j, self.env, original, log)
             started, sid = time.monotonic(), ''
@@ -650,6 +651,22 @@ class Lane:
             print('PROXY_AGENT_WARN reason=lease_release_' + type(exc).__name__, file=sys.stderr)
             return ''
 
+    def record_usage(self, event, rc=None):
+        """Append this run's launch/exit row to the usage ledger (proxy-lane-usage.py: tokens, verdict, heads, predecessor).
+
+        Observability only: a missing helper, an unwritable ledger or a slow scan is swallowed here and by the helper, so it can never
+        change rc, the receipt or the stop relay. The helper gets a scrubbed env (no provider or GitHub tokens)."""
+        try:
+            command = [*PY, helper('proxy-lane-usage.py'), 'record', '--event', event, '--job', str(self.jobfile)]
+            if rc is not None:
+                command += ['--rc', str(rc), '--stop-reason', self.stop_reason]
+            keep = ('HOME', 'PATH', 'LANG', 'PROXY_AGENT_RUN_STATE_DIR', 'PROXY_AGENT_LAUNCH_HEAD', 'PROXY_PREDECESSOR',
+                    'PROXY_LANE_USAGE_LEDGER')
+            subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           env={k: v for k, v in self.env.items() if k in keep}, timeout=number(self.env, 'PROXY_LANE_USAGE_TIMEOUT_S', 20, lo=1, hi=60))
+        except Exception:  # noqa: BLE001 - never let ledger trouble reach the lane
+            pass
+
     def finish(self, rc):
         j = self.job
         env = {**self.env, 'PROXY_AGENT_RUN_TOKEN': j['token'], 'PROXY_AGENT_RUN_NAME': j['name'],
@@ -667,6 +684,7 @@ class Lane:
             print('PROXY_AGENT_UNKNOWN_CUSTODY lane=' + j['name'] + ' survivors=' + text, file=sys.stderr)
             with self.log.open('a', encoding='utf-8') as log:
                 self.log_line(log, 'PROXY_AGENT_UNKNOWN_CUSTODY survivors=' + text)
+            self.record_usage('exit', rc)
             return 2
         plan = self.reclaim_plan()
         try:
@@ -683,6 +701,7 @@ class Lane:
             self.stop_settled = True
         except (OSError, subprocess.SubprocessError) as exc:
             print('PROXY_AGENT_WARN reason=stop_settlement_' + type(exc).__name__, file=sys.stderr)
+            self.record_usage('exit', rc)
             return 2  # no receipt; ownership is uncertain and must not be replayed
         try:
             if j['type'] in CONVEYOR:
@@ -697,6 +716,7 @@ class Lane:
                                  cwd=str(HOME))
         except (OSError, subprocess.SubprocessError) as exc:
             print('PROXY_AGENT_WARN reason=stop_delivery_' + type(exc).__name__, file=sys.stderr)
+        self.record_usage('exit', rc)  # worktree still present: the helper reads its upstream head
         self.reclaim_execute(plan)  # before the receipt: the launcher's own cleanup then finds nothing left to race
         atomic(Path(j['dir']) / 'receipt.json', {'rc': rc, 'marker': terminal_marker(self.out), 'reason': self.stop_reason})
         return rc
