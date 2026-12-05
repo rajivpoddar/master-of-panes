@@ -6,6 +6,8 @@ For a remote run, use a unique RUN_ID with separate log and terminal receipt fil
 
 For a leased test box, call only ~/.claude/scripts/remote-box-run.sh <lease-args> -- <cmd>. It leases the box, polls until the command exits, releases the lease on EXIT, INT and TERM, and prints the exit code, the last 40 log lines and one RESULT: line. Do not lease, poll or down a box yourself.
 
+GitHub API is shared and rate-limited: never use `gh run watch`; poll with one `gh run view <id> --json status,conclusion` (or one `gh run list --commit <sha>` for several runs) at most every 5 min.
+
 Print the following RESULT block once, as valid JSON, immediately before your final marker line. Do not include secrets, raw customer data, or local log content in the result.
 RESULT_BEGIN
 LANE_AND_TYPE, "issue": <number or null>, "pr": <number or null>, "head": "<pushed 40-character lowercase SHA>", "verdict": "<DONE|BLOCKED|FAILED|HANDOFF>", "proof_links": ["<HTTPS report or CI URL>"], "next_stage": "<next stage or null>", "notes": "<one or two plain sentences>"}
