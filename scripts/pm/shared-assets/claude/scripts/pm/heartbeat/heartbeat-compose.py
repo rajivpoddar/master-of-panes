@@ -3462,9 +3462,12 @@ def _pace_accounts(config: Path) -> list[dict]:
         raise ValueError("pace config has no accounts")
     for row in rows:
         if not isinstance(row, dict) or not all(isinstance(row.get(f), str) and row[f].strip()
-                                                for f in ("label", "name", "key", "horizon")):
-            raise ValueError("pace config account needs label, name, key and horizon")
-        _pace_epoch(row["horizon"])
+                                                for f in ("label", "name", "key")):
+            raise ValueError("pace config account needs label, name and key")
+        if row.get("horizon") is not None:  # optional: a missing horizon falls back to the measured weekly reset
+            if not (isinstance(row["horizon"], str) and row["horizon"].strip()):
+                raise ValueError("pace config horizon must be a non-empty string")
+            _pace_epoch(row["horizon"])
         if row.get("baseline_from") is not None:
             _pace_epoch(row["baseline_from"])
         if row.get("display") is not None and not (isinstance(row["display"], str) and row["display"].strip()):
@@ -3620,7 +3623,7 @@ def _pace_clause(acct: dict, found: dict, stored, ts_now: float) -> tuple[str, d
     Basis: rate, remaining quota, ceiling and ETA all run from the last observation (the sample), not from report
     time, so an aged sample is judged against the time it was taken. A baseline is bound to its weekly window by the
     reset stamp: a window change or an expired sample window is UNKNOWN and re-baselines; nothing is averaged across
-    windows and no zero is invented at a reset. A passed horizon is UNKNOWN; it never falls back to a weekly reset.
+    windows and no zero is invented at a reset. A missing or passed horizon falls back to the measured weekly reset (horizon_source=measured_reset); with neither it is UNKNOWN.
     The cells feed the table renderer only; the clause text is unchanged and still drives pace_status.
     """
     name = f"{acct['label']} {acct['name']}"
@@ -3654,9 +3657,18 @@ def _pace_clause(acct: dict, found: dict, stored, ts_now: float) -> tuple[str, d
                 None, unknown_cells)
     cache = _pace_cache(stamp, base)
 
-    horizon = _pace_epoch(acct["horizon"])
-    if horizon <= ts_now:
-        return (f"{head}, UNKNOWN (horizon {_ist(horizon, '%a %m-%d %H:%M')} has passed, "
+    # Rajiv D0AMF0XE6TS thread 1796488757.219949 ("can't we use the eta horizon?"): a configured horizon that is missing or
+    # not in the future falls back to the account's MEASURED weekly reset (the sample's resets_at), so the budget never
+    # goes UNKNOWN just because the config was not rolled forward. A future configured horizon always wins.
+    configured_horizon = _pace_epoch(acct["horizon"]) if acct.get("horizon") else None
+    if configured_horizon is not None and configured_horizon > ts_now:
+        horizon, horizon_source = configured_horizon, "configured"
+    elif reset > ts_now:
+        horizon, horizon_source = reset, "measured_reset"
+    else:
+        why = (f"horizon {_ist(configured_horizon, '%a %m-%d %H:%M')} has passed" if configured_horizon is not None
+               else "no horizon configured")
+        return (f"{head}, UNKNOWN ({why} and the measured weekly reset is not in the future, "
                 "update the pace config with the next horizon)"), cache, unknown_cells
 
     hours = (sampled - base[0]) / 3600
@@ -3669,7 +3681,7 @@ def _pace_clause(acct: dict, found: dict, stored, ts_now: float) -> tuple[str, d
         rate = (used - base[1]) / hours
         measured = f"{rate:.2f} %/h over {hours:.1f}h" + (", thin data" if hours < PACE_THIN_HOURS else "")
     ceiling = (100 - used) / ((horizon - sampled) / 3600)   # observation-time basis, same as the rate
-    to = _ist(horizon, "%a %m-%d %H:%M")
+    to = _ist(horizon, "%a %m-%d %H:%M") + (", measured reset" if horizon_source == "measured_reset" else "")
     if rate is None:
         verdict, eta, runs_out = "UNKNOWN", "ETA UNKNOWN", "UNKNOWN"
     elif used >= 100:
@@ -3682,7 +3694,7 @@ def _pace_clause(acct: dict, found: dict, stored, ts_now: float) -> tuple[str, d
         runs_out = ("not at this rate" if eta_hours > PACE_MAX_ETA_HOURS
                     else _ist(sampled + eta_hours * 3600, "%a %d %b %H:%M"))
     cells = {"used": used, "rate": rate, "hours": hours, "verdict": verdict, "runs_out": runs_out,
-             "ceiling": ceiling, "to": _ist(horizon, "%a %d %b %H:%M")}
+             "ceiling": ceiling, "to": _ist(horizon, "%a %d %b %H:%M"), "horizon_source": horizon_source}
     return f"{head}, measured {measured} vs ceiling {ceiling:.2f} %/h (to {to}) → {verdict}, {eta}", cache, cells
 
 

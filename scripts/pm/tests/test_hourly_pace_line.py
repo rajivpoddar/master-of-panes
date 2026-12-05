@@ -142,13 +142,48 @@ def test_usage_decrease_means_unknown_not_a_negative_rate(tmp_path):
     assert '→ UNKNOWN' in _clause(line, 'Claude')
 
 
-def test_passed_horizon_is_unknown_with_an_update_hint_and_no_weekly_fallback(tmp_path):
+def _resolved(tmp_path, rows, now, config=None):
+    resolved = composer._pace_resolve(_at(now), _write_log(tmp_path / 'log.jsonl', rows),
+                                      config or _write_config(tmp_path / 'cfg.json'), tmp_path / 'state.json', False)
+    return {acct['label']: (clause, cells) for acct, clause, cells in resolved}
+
+
+def test_passed_horizon_falls_back_to_the_measured_weekly_reset(tmp_path):
+    """Rajiv D0AMF0XE6TS thread 1796488757.219949: a passed horizon must not make the budget UNKNOWN."""
     now = datetime(2026, 11, 18, 5, 0, tzinfo=timezone.utc).timestamp()                # after Claude's 04:00Z horizon
-    # the sample's live weekly reset is still in the future; it must NOT stand in for the passed horizon
-    line = _pace(tmp_path, [(BASE, CLAUDE, 45), (now, CLAUDE, 90)], now)
+    clause, cells = _resolved(tmp_path, [(BASE, CLAUDE, 45), (now, CLAUDE, 90)], now)['Claude']
+    assert cells['horizon_source'] == 'measured_reset'
+    assert cells['ceiling'] == (100 - 90) / ((WINDOW - now) / H)                         # budget from resets_at, not UNKNOWN
+    assert cells['verdict'] in ('ABOVE', 'BELOW')
+    assert 'has passed' not in clause and ', measured reset)' in clause
+
+
+def test_future_horizon_is_unchanged_and_marked_configured(tmp_path):
+    now = BASE + 4 * H
+    clause, cells = _resolved(tmp_path, [(BASE, CLAUDE, 45), (now, CLAUDE, 48)], now)['Claude']
+    assert cells['horizon_source'] == 'configured'
+    assert cells['ceiling'] == (100 - 48) / ((datetime(2026, 11, 18, 4, 0, tzinfo=timezone.utc).timestamp() - now) / H)
+    assert '(to Wed 11-18 09:30 IST) → BELOW' in clause and 'measured reset' not in clause
+
+
+def test_missing_horizon_in_config_uses_the_measured_reset(tmp_path):
+    now = BASE + 4 * H
+    cfg = tmp_path / 'cfg.json'
+    cfg.write_text(json.dumps({'accounts': [{'label': 'Claude', 'name': 'rajiv@scribie', 'key': CLAUDE,
+                                             'baseline_from': '2026-11-17T00:45:00Z'}]}))
+    _, cells = _resolved(tmp_path, [(BASE, CLAUDE, 45), (now, CLAUDE, 48)], now, cfg)['Claude']
+    assert cells['horizon_source'] == 'measured_reset' and cells['ceiling'] == (100 - 48) / ((WINDOW - now) / H)
+
+
+def test_neither_future_horizon_nor_future_reset_stays_unknown(tmp_path):
+    now = BASE + 4 * H
+    stale_reset = now - 300                                                              # live at sample time, already past
+    rows = [(BASE, CLAUDE, 45, stale_reset), (now - 600, CLAUDE, 90, stale_reset)]
+    cfg = _write_config(tmp_path / 'cfg.json', horizon='2026-11-17T01:00:00Z')            # also in the past
+    line = _pace(tmp_path, rows, now, config=cfg)
     clause = _clause(line, 'Claude')
-    assert 'horizon Wed 11-18 09:30 IST has passed, update the pace config' in clause
-    assert 'own weekly reset' not in clause and 'ABOVE' not in clause and 'BELOW' not in clause
+    assert 'has passed and the measured weekly reset is not in the future' in clause
+    assert 'ABOVE' not in clause and 'BELOW' not in clause
 
 
 def test_re_baselining_through_config_changes_the_window(tmp_path):
