@@ -66,6 +66,16 @@ def test_linked_pr_and_pushed_head(tmp_path):
     assert last.pushed_head(repo) == sha
 
 
+def test_footer_redacts_secret_like_fields(tmp_path):
+    brief = tmp_path / 'brief'
+    brief.write_text('ISSUE: #12345\n')
+    snap = last.snapshot(brief, {'PROXY_HANDOFF_DIR': str(tmp_path / 'handoffs')})
+    token = 'ghp_' + 'a' * 20
+    assert last.write(snap, {'name': token, 'model': 'model', 'cwd': str(tmp_path)}, 1, token, None)
+    assert token not in snap[0].read_text()
+    assert '[redacted]' in snap[0].read_text()
+
+
 def test_worker_fake_abnormal_exit_writes_footer(tmp_path, monkeypatch):
     brief = tmp_path / 'brief'
     brief.write_text('ISSUE: #12345\n')

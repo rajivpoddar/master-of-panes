@@ -10,6 +10,7 @@ import tempfile
 
 BEGIN = '<!-- SYSTEM LAST RUN BEGIN -->'
 END = '<!-- SYSTEM LAST RUN END -->'
+SECRET_LIKE = re.compile(r'(?i)(bearer\s+[a-z0-9._~+/=-]{20,}|\b(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-)[A-Za-z0-9_-]{10,})')
 
 
 def snapshot(brief, env):
@@ -68,7 +69,7 @@ def write(snapshot_value, job, rc, reason, plan):
         # Replace only a complete system-owned block; never delete user prose.
         text = re.sub(r'(?ms)^' + re.escape(BEGIN) + r'\n.*?^' + re.escape(END) + r'\n?', '', text).rstrip()
         def safe(value):
-            return re.sub(r'[\r\n]+', ' ', str(value or 'unknown'))[:400]
+            return SECRET_LIKE.sub('[redacted]', re.sub(r'[\r\n]+', ' ', str(value or 'unknown')))[:400]
         reclaim = plan.note() if plan is not None else 'worktree=unknown'
         footer = (f'{BEGIN}\n## SYSTEM LAST RUN\n'
                   f'- lane/model: {safe(job.get("name"))} / {safe(job.get("model"))}\n'
