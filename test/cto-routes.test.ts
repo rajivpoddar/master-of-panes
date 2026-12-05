@@ -309,3 +309,102 @@ test("ctoIsBusy: a lost Stop hook cannot hold the CTO busy forever", () => {
   assert.equal(ctoIsBusy(BUSY, null), true);
   assert.equal(ctoIsBusy(IDLE, null), false);
 });
+
+// ─── stale composer submit + stuck-source alert (Rajiv DM D0AMF0XE6TS thread 1796451024.379739) ───
+
+const MIN = 60_000;
+/** Fake pane with a controllable clock: every sleep advances it, so a wait loop observes elapsed time. */
+function staleHarness(screen: string, extra: Partial<CtoRouteDeps> = {}) {
+  const clock = { t: 1_000_000 };
+  const alerts: string[] = [];
+  let submits = 0;
+  const h = harness({
+    now: () => clock.t,
+    sleep: async (ms) => { clock.t += ms; },
+    waitIdleMs: 20_000,
+    // Enter that does not clear the composer, so "once" is observable over many retries.
+    submit: async () => { submits++; return true; },
+    alert: (text) => { alerts.push(text); },
+    ...extra,
+  }, { screen });
+  /** One bridge retry per minute for `minutes`, all for the same source key. */
+  const retryFor = async (minutes: number, keyFor: (i: number) => string = () => "slack:C0ALZJHGE49:1.1") => {
+    const out: Array<{ status: number; reason: unknown }> = [];
+    for (let i = 0; i < minutes; i++) {
+      const res = await h.send(keyFor(i), "inbound slack text");
+      out.push({ status: res.status, reason: ((await res.json()) as Record<string, unknown>).reason });
+      clock.t += 40_000;
+    }
+    return out;
+  };
+  return { ...h, clock, alerts, submits: () => submits, retryFor };
+}
+
+test("stale composer: the SAME unsent text on an idle pane for 5+ min is submitted exactly once, never cleared or overwritten", async () => {
+  const h = staleHarness(typed("merge ask nobody pressed Enter on"));
+  const early = await h.retryFor(3);
+  assert.equal(h.submits(), 0, "not stale yet (< 5 min)");
+  assert.ok(early.every((r) => r.reason === "cto_composer_not_empty"));
+  await h.retryFor(15);
+  assert.equal(h.submits(), 1, "submitted once, and not re-submitted on later retries");
+  assert.equal(h.fake.pastes.length, 0, "composer text is never overwritten");
+  const submitted = h.fake.events.filter(([type]) => type === "cto_stale_composer_submitted");
+  assert.equal(submitted.length, 1);
+  assert.equal(submitted[0][1].submitted, true);
+  assert.ok(!JSON.stringify(submitted[0][1]).includes("merge ask"), "the event never logs composer text");
+});
+
+test("stale composer: a composer whose text keeps changing is left alone", async () => {
+  const h = staleHarness(typed("draft 0"));
+  for (let i = 0; i < 20; i++) {
+    h.fake.screen = typed(`draft ${i}`);
+    await h.send("slack:C0ALZJHGE49:2.2", "inbound slack text");
+    h.clock.t += 40_000;
+  }
+  assert.equal(h.submits(), 0);
+  assert.equal(h.fake.pastes.length, 0);
+});
+
+test("stale composer: a busy pane (spinner / esc to cancel) is never submitted", async () => {
+  const h = staleHarness(`${typed("text typed while the agent works")}\n⣷  Running command... 4s\nesc to cancel`);
+  const results = await h.retryFor(12);
+  assert.equal(h.submits(), 0);
+  assert.ok(results.every((r) => r.status === 503 && r.reason === "cto_busy"));
+});
+
+test("stale composer: observations too far apart do not prove the text sat unchanged", async () => {
+  const h = staleHarness(typed("same text, long gaps"));
+  for (let i = 0; i < 6; i++) {
+    await h.send("slack:C0ALZJHGE49:3.3", "inbound slack text");
+    h.clock.t += 3 * MIN; // beyond the continuity gap: the pane could have been cleared and retyped between
+  }
+  assert.equal(h.submits(), 0);
+});
+
+test("stuck source: ONE alert after 15 min of composer refusals, none before, none repeated", async () => {
+  const h = staleHarness(typed("held text"), { submit: async () => true });
+  await h.retryFor(10);
+  assert.equal(h.alerts.length, 0);
+  await h.retryFor(30);
+  assert.equal(h.alerts.length, 1);
+  assert.match(h.alerts[0], /slack:C0ALZJHGE49:1\.1/);
+  assert.ok(!h.alerts[0].includes("held text"), "alert never carries composer text");
+  assert.equal(h.fake.events.filter(([type]) => type === "cto_inject_stuck_alert").length, 1);
+});
+
+test("stuck source: an unreadable composer is alerted once and never submitted", async () => {
+  const h = staleHarness("no input box on this frame");
+  const results = await h.retryFor(25);
+  assert.ok(results.every((r) => r.reason === "cto_composer_unreadable"));
+  assert.equal(h.alerts.length, 1);
+  assert.equal(h.submits(), 0);
+  assert.equal(h.fake.pastes.length, 0);
+});
+
+test("stuck source: every key has its own 15-minute clock", async () => {
+  const h = staleHarness(typed("held text"), { submit: async () => true });
+  await h.retryFor(20, () => "slack:C0ALZJHGE49:4.4");
+  await h.retryFor(10, () => "slack:C0ALZJHGE49:5.5");
+  assert.equal(h.alerts.length, 1, "the first key crossed 15 min; the second only 10");
+  assert.match(h.alerts[0], /4\.4/);
+});

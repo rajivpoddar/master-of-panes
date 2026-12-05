@@ -29,6 +29,7 @@ import {
 import { CTO_AGENT_COMMAND, CTO_SLOT_ID, type CtoPaneConfig, type CtoPaneResult } from "./ctoPane.js";
 import { withSlotSendLock } from "./slotSendLock.js";
 import { execShell } from "./asyncCommand.js";
+import { StaleComposerWatch, StuckSourceAlerts } from "./ctoStaleComposer.js";
 import { sha256Hex, type SendCustodyJournal, parseIdempotencyKey, type SendOutcome } from "./sendCustody.js";
 
 export type CtoHookPayload = {
@@ -128,7 +129,15 @@ export type CtoRouteDeps = {
   waitIdleMs?: number;
   acceptanceTimeoutMs?: number;
   pasteDwellMs?: number;
+  /** Fire-and-forget operator alert (one Slack line). Absent in tests that do not care. */
+  alert?: (text: string) => void;
+  /** Stale-composer thresholds (tests shrink them; production uses the ctoStaleComposer defaults). */
+  staleComposerMs?: number;
+  stuckAlertMs?: number;
 };
+
+/** A live braille spinner row ("⣷ Running command... 2s"): the agent is mid-turn even if hooks are stale. */
+const SPINNER_ROW = /[\u2800-\u28ff]\s+\S/;
 
 const json = (body: unknown, status: number): Response =>
   new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
@@ -145,6 +154,8 @@ export function registerCtoRoutes(app: Hono, deps: CtoRouteDeps) {
   const waitIdleMs = deps.waitIdleMs ?? 20_000;
   const acceptanceTimeoutMs = deps.acceptanceTimeoutMs ?? 15_000;
   const dwellMs = deps.pasteDwellMs ?? 400;
+  const staleWatch = new StaleComposerWatch(deps.staleComposerMs);
+  const stuckAlerts = new StuckSourceAlerts(deps.stuckAlertMs);
   const readHookToken = deps.readHookToken ?? ((home: string) => readFile(join(home, ".mop/hook-token"), "utf8"));
   app.post("/hooks/cto", async (c) => {
     // Observer only: agy must proceed even if MoP or its journal is down.
@@ -233,17 +244,39 @@ export function registerCtoRoutes(app: Hono, deps: CtoRouteDeps) {
       { scope: `${CTO_SLOT_ID}:${key}`, slot: CTO_SLOT_ID, key, digest: sha256Hex(text), commandDigest: sha256Hex(text), destination: `${paneId}:${pid}` },
       () => withSlotSendLock(CTO_SLOT_ID, async (): Promise<SendOutcome> => {
         // 1. Wait (bounded) for the current turn to end, then require an idle, EMPTY composer.
+        //    Operator text is never cleared or typed over; but the SAME text left unsubmitted on an idle
+        //    pane for 5+ min is submitted once (the operator evidently meant to send it).
         const deadline = now() + waitIdleMs;
+        const settleStaleComposer = async (screen: string, composer: ReturnType<typeof agyComposer>): Promise<void> => {
+          const idle = !ctoIsBusy(screen, deps.tracker.openAgeMs(), profile) && !SPINNER_ROW.test(screen.split("\n").slice(-12).join("\n"));
+          const decision = staleWatch.observe(now(), composer.kind === "text" ? composer.text : null, idle);
+          if (decision.action !== "submit" || !(await recipientIntact())) return;
+          const submitted = await deps.submit(paneId, pid).catch(() => false);
+          deps.logEvent(CTO_SLOT_ID, "cto_stale_composer_submitted", {
+            key, textSha: decision.textSha, chars: decision.chars, heldMs: decision.heldMs, submitted,
+          });
+        };
         let screen = await deps.capture(paneId).catch(() => "");
         let composer = agyComposer(screen, profile);
+        await settleStaleComposer(screen, composer);
         while ((ctoIsBusy(screen, deps.tracker.openAgeMs(), profile) || composer.kind === "text") && now() < deadline) {
           await sleep(500);
           screen = await deps.capture(paneId).catch(() => "");
           composer = agyComposer(screen, profile);
+          await settleStaleComposer(screen, composer);
         }
         if (ctoIsBusy(screen, deps.tracker.openAgeMs(), profile)) { deps.tracker.markPending(); return refusal("cto_busy", 503); }
-        if (composer.kind === "text") return refusal("cto_composer_not_empty", 409);
-        if (composer.kind === "unknown") return refusal("cto_composer_unreadable", 409, composer.reason);
+        if (composer.kind === "text" || composer.kind === "unknown") {
+          const stuckMs = stuckAlerts.refused(key, now());
+          if (stuckMs !== null) {
+            deps.logEvent(CTO_SLOT_ID, "cto_inject_stuck_alert", { key, stuckMs, composer: composer.kind });
+            try {
+              deps.alert?.(`CTO inject ${key} has been refused for ${Math.round(stuckMs / 60_000)} min (composer ${composer.kind === "text" ? "holds unsent text" : "unreadable"}). `
+                + "Check the CTO pane (agy, 0:0.1); MoP never clears composer text.");
+            } catch { /* alerting must never fail the send path */ }
+          }
+          return composer.kind === "text" ? refusal("cto_composer_not_empty", 409) : refusal("cto_composer_unreadable", 409, composer.reason);
+        }
         if (!(await recipientIntact())) return refusal("recipient_changed", 409);
 
         // 2. Paste as one bracketed paste and prove it landed before submitting.
@@ -281,6 +314,7 @@ export function registerCtoRoutes(app: Hono, deps: CtoRouteDeps) {
         });
         if (proof.accepted) {
           deps.tracker.clearPending();
+          stuckAlerts.settled(key);
           deps.logEvent(CTO_SLOT_ID, "cto_send_accepted", { key, via: proof.via ?? null });
           return { status: 200, body: { success: true, accepted: true, acceptance: proof.reason, idempotency_key: key } };
         }

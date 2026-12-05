@@ -3292,6 +3292,8 @@ const sendToCto = registerCtoRoutes(app, {
   submit: tmuxEnter,
   acceptanceTimeoutMs: PM_ACCEPTANCE_TIMEOUT_MS,
   logEvent: (slot, type, payload) => db.logEvent(slot, type, null, null, payload),
+  // ONE alert per stuck injection key (CTO composer held unsent text 15+ min); fire-and-forget.
+  alert: (text) => { execFile(join(homedir(), ".claude/scripts/slack-send.sh"), ["-c", "C0ALZJHGE49", text], { timeout: 15_000 }, () => undefined); },
 });
 
 app.post("/slots/:slotNum/send", async (c) => {
