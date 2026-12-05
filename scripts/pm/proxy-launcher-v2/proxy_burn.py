@@ -33,8 +33,8 @@ proxy-burn-shadow pool_status: weekly burn vs (100 - weekly used%) / hours to th
 admitted accounts far over their weekly budget (Rajiv DM D0AMF0XE6TS ts 1796389113.220999). Both gates run at
 launch admission and at every segment-boundary recheck; rotation only picks an account that passes both.
 
-Damping projects measured burn + (live + 1) * per_lane_rate. It does not
-reserve concurrent admissions: the caller must serialize count/check/admit.
+Damping adds one prospective lane and live lanes started since the measurement anchor;
+unknown starts or anchors remain counted. The caller serializes count/check/admit.
 The optional max_age_seconds is bounded to 600 seconds (default 600).
 """
 from __future__ import annotations
@@ -173,6 +173,31 @@ def _history(path, keys):
     return rows
 
 
+def _weekly_anchor(mod, key, detail):
+    """Reconstruct the precise anchor only when it reproduces the reported burn."""
+    ts, pct, reset, burn = (detail.get(k) for k in ('ts', 'pct', 'reset', 'burn'))
+    if not all(_number(v) for v in (ts, pct, reset, burn)):
+        return None
+    try:
+        rows = _history(mod.LOG, [key])[key]
+        if detail.get('burn_measure') == 'rolling':
+            baseline = mod.pace_baseline_from(key)
+            candidates = [r for r in rows if _number(baseline) and r['ts'] >= baseline
+                          and r['ts'] < ts and abs(r['reset'] - reset) < 60]
+            anchor = min(candidates, key=lambda r: r['ts'], default=None)
+        else:
+            # prev() uses the last log entry more than one hour before the sample.
+            candidates = [r for r in rows if ts - r['ts'] > 3600]
+            anchor = candidates[-1] if candidates else None
+        if (anchor and abs(anchor['reset'] - reset) < 60 and pct >= anchor['pct']
+                and math.isclose((pct - anchor['pct']) * 3600 / (ts - anchor['ts']), burn,
+                                 rel_tol=1e-9, abs_tol=1e-9)):
+            return anchor['ts']
+    except (OSError, AttributeError, ValueError, ZeroDivisionError):
+        pass
+    return None  # unknown or reset-derived measurement: conservatively count every live lane
+
+
 def _measured(rows, latest, min_seconds):
     """(%/h burn rate over the anchor window, anchor ts). (0.0, None) is a known zero; None marks no anchor."""
     if latest['pct'] == 0:
@@ -210,11 +235,12 @@ def _opencode(dial, mod, now, age):
         result[name] = _pace(ts, pct, reset, 0 if idle else w.get('burn'), now, age)
         anchor = None
         rows = (history or {}).get(f'opencode:go:{name}') or []
-        if rows:
-            latest = max(rows, key=lambda r: r['ts'])
-            same = [r for r in rows if r['reset'] is not None and latest.get('reset') and abs(r['reset'] - latest['reset']) < 60 and r['ts'] < latest['ts']]
+        if rows and not idle and _number(ts) and _number(reset):
+            same = [r for r in rows if abs(r['reset'] - reset) < 60 and r['ts'] < ts]
             first = min(same, key=lambda r: r['ts']) if same else None
-            anchor = first['ts'] if first else None
+            if first and math.isclose((pct - first['pct']) * 3600 / (ts - first['ts']), w['burn'],
+                                      rel_tol=1e-9, abs_tol=1e-9):
+                anchor = first['ts']
         result[name]['anchor_ts'] = anchor
     return {'observed_at': min(w['observed_at'] for w in result.values()),
             'valid_until': min(w['valid_until'] for w in result.values()), 'windows': result}
@@ -356,15 +382,29 @@ def _subscription(pool, config, mod, dial, rows, now, age):
         d = dial.pm_snapshot(mod, now)
         if dial.pm_burn_untrusted(d) or d.get('decision') not in ('allow', 'over_budget'):
             raise MeterUnavailable('pm_pace_unavailable')
-        email = dial._pm_keychain_email() if hasattr(dial, '_pm_keychain_email') else None
-        keys = ['claude:keychain:weekly'] + ([f'claude:keychain-{email}:weekly'] if email else [])
-        anchors = [mod.pace_baseline_from(k) for k in keys] if hasattr(mod, 'pace_baseline_from') else []
-        anchor = min([a for a in anchors if _number(a)], default=None)
         ts, burn, budget = d.get('ts'), d.get('burn'), d.get('budget')
+        data_anchor = None
+        # The dial's hours is measured from the composer's actual (possibly cached) baseline.
+        # Verify against same-key, same-reset snapshots before trusting it.
+        hours = d.get('hours')
+        if all(_number(v) for v in (ts, burn, hours)) and hours > 0:
+            email = dial._pm_keychain_email() if hasattr(dial, '_pm_keychain_email') else None
+            keys = ['claude:keychain:weekly'] + ([f'claude:keychain-{email}:weekly'] if email else [])
+            try:
+                histories = _history(mod.LOG, keys)
+                for rows_for_key in histories.values():
+                    latest = next((r for r in rows_for_key if r['ts'] == ts and r['pct'] == d.get('pct')), None)
+                    first = next((r for r in rows_for_key if abs(r['ts'] - (ts - hours * 3600)) < 0.001), None)
+                    if (latest and first and abs(latest['reset'] - first['reset']) < 60
+                            and math.isclose((latest['pct'] - first['pct']) / hours, burn,
+                                             rel_tol=1e-9, abs_tol=1e-9)):
+                        data_anchor = first['ts']
+                        break
+            except (OSError, AttributeError):
+                pass
         if _number(budget):
             budget *= 0.85  # additional reserve for short PM offers
         valid_until = session_reset
-        data_anchor = anchor
     elif pool == 'ultra':
         key = config.get('weekly_key')
         if not isinstance(key, str) or not key:
@@ -375,8 +415,7 @@ def _subscription(pool, config, mod, dial, rows, now, age):
         ultra_horizon = mod.active_horizon('ultra', horizons, now)
         d = mod.account_detail(key, rows, 'claude' if ultra_horizon is None else 'ultra', now, horizons)
         ts, burn, budget = d.get('ts'), d.get('burn'), d.get('budget')
-        prev = mod.prev(key) if hasattr(mod, 'prev') else None
-        data_anchor = prev.get('ts') if isinstance(prev, dict) else None
+        data_anchor = _weekly_anchor(mod, key, d)
         valid_until = min(session_reset, d.get('reset') or 0)
         if ultra_horizon is not None:
             # Expire the cache entry at the horizon, like the codex branch, so the
@@ -410,13 +449,10 @@ def _subscription(pool, config, mod, dial, rows, now, age):
                         for _, d in details if d['decision'] in ('allow', 'over_budget')]
         burn = sum(d['burn'] for d in open_windows)
         budget = sum(d['budget'] for d in open_windows)
-        anchors = []
-        if hasattr(mod, 'prev'):
-            for a in accounts:
-                prev = mod.prev(f'codex:{a}:weekly')
-                if isinstance(prev, dict) and _number(prev.get('ts')):
-                    anchors.append(prev['ts'])
-        data_anchor = min(anchors) if anchors else None
+        anchors = [_weekly_anchor(mod, f'codex:{account}:weekly', detail)
+                   for account, detail in details if detail['decision'] in ('allow', 'over_budget')]
+        # Any unknown account makes the combined measurement's anchor unknown.
+        data_anchor = max(anchors) if anchors and all(_number(a) for a in anchors) else None
     if not _fresh(ts, now, age) or not _number(burn) or burn < 0 or not _number(budget) or budget <= 0:
         raise MeterUnavailable('weekly_usage_missing_stale_or_exhausted')
     if session_ts is not None:
