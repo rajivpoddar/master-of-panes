@@ -531,7 +531,7 @@
       "dependency_status": "closed",
       "mode": 493,
       "ownership_class": "shared-ci-admission",
-      "sha256": "9653e039f18d49b5e1e9e3deb1621c448f22116a415b6da664e3ad1b062c9a4f",
+      "sha256": "6803a5504ea90345a28ac19f1b035687d28cf0cd3fc40844b9a5aa7e4bc47766",
       "source_path": "claude/scripts/ci/pm-admit-ci.sh"
     },
     {
@@ -576,7 +576,7 @@
       "dependency_status": "closed",
       "mode": 493,
       "ownership_class": "shared-ci-admission",
-      "sha256": "6a4b158c4010d56f85b745a703b2a2756b78823329589d63942cfef6b9610d8b",
+      "sha256": "6e799a36945b000d2f474d719861c482b5c2442ac55a3164d2ecfeac35dcdd7c",
       "source_path": "claude/scripts/ci/tests/test-pm-admit-ci.sh"
     },
     {
@@ -587,6 +587,15 @@
       "ownership_class": "shared-ci-admission",
       "sha256": "a541dd5bc1c4639dd4c283c6481a9e8ce91013b8006013a06ff6ab12c4abc225",
       "source_path": "claude/scripts/ci/tests/test_pm_admit_cap.py"
+    },
+    {
+      "canonical_target": "/Users/rajiv/.claude/scripts/ci/tests/test_pm_admit_ci_input_skew.py",
+      "dependencies": [],
+      "dependency_status": "closed",
+      "mode": 420,
+      "ownership_class": "shared-ci-admission",
+      "sha256": "e39eec0f65d29616b990df6c0b667de4430bc5698a935e3518ed904ec2ca745a",
+      "source_path": "claude/scripts/ci/tests/test_pm_admit_ci_input_skew.py"
     },
     {
       "canonical_target": "/Users/rajiv/.claude/scripts/ci/tests/test_pm_admit_ci_inputs.py",
