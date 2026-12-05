@@ -731,6 +731,40 @@ def shadow_lane_env(env, cwd):
     return clean
 
 
+def repair_missing_mirror_head():
+    """Restore only a missing HEAD in an otherwise verified bare mirror, under .source.lock."""
+    head = MIRROR / 'HEAD'
+    if os.path.lexists(head):
+        return
+    config = MIRROR / 'config'
+    if (MIRROR.is_symlink() or not MIRROR.is_dir() or MIRROR.stat().st_uid != os.getuid()
+            or config.is_symlink() or not config.is_file()
+            or any((MIRROR / d).is_symlink() or not (MIRROR / d).is_dir() for d in ('objects', 'refs'))):
+        raise Refusal(2, 'unverified_worktree_mirror')
+    bare = capture(['git', 'config', '--file', str(config), '--get', 'core.bare'], timeout=20)
+    origin = capture(['git', 'config', '--file', str(config), '--get', 'remote.origin.url'], timeout=20)
+    if (bare.returncode or bare.stdout.strip().lower() != 'true' or origin.returncode
+            or origin.stdout.strip() != git(PM_REPO, 'remote', 'get-url', 'origin')):
+        raise Refusal(2, 'unverified_worktree_mirror')
+    try:
+        fd = os.open(head, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+    except FileExistsError:
+        return
+    with os.fdopen(fd, 'w') as out:
+        out.write('ref: refs/heads/master\n')
+    note('MIRROR_HEAD_RESTORED')
+
+
+def subprocess_diagnostic(exc):
+    """Never log argv or output: either may contain credentials or private content."""
+    command = exc.cmd if isinstance(exc.cmd, (list, tuple)) else []
+    executable = os.path.basename(str(command[0])) if command else ''
+    executable = executable if executable in ('git', 'gh', 'tmux') else 'other'
+    stderr = exc.stderr if isinstance(exc.stderr, str) else ''
+    category = 'not_git_repository' if 'not a git repository' in stderr.lower() else 'redacted'
+    return f' command={executable} exit={exc.returncode} stderr={category}'
+
+
 def cwd_for(args, req, env=None):
     if env is None:
         env = os.environ
@@ -762,6 +796,7 @@ def cwd_for(args, req, env=None):
         if not MIRROR.exists():
             git(WORKTREES, 'init', '--bare', str(MIRROR))
             git(MIRROR, 'remote', 'add', 'origin', git(PM_REPO, 'remote', 'get-url', 'origin'))
+        repair_missing_mirror_head()
         if MIRROR.is_symlink() or MIRROR.stat().st_uid != os.getuid() or git(MIRROR, 'remote', 'get-url', 'origin') != git(PM_REPO, 'remote', 'get-url', 'origin'):
             raise Refusal(2, 'unverified_worktree_mirror')
         if branch:
@@ -1271,7 +1306,8 @@ def main(argv=None):
             note(f'PROXY_AGENT_UNKNOWN_CUSTODY lane={args.name} job={handoff[0]} reason={type(exc).__name__} (no receipt, no live worker '
                  'proven; the name stays occupied until the receipt lands or the run is abandoned; do not relaunch)')
         else:
-            note(f'PROXY_AGENT_FAILED reason={type(exc).__name__}')
+            detail = subprocess_diagnostic(exc) if isinstance(exc, subprocess.CalledProcessError) else ''
+            note(f'PROXY_AGENT_FAILED reason={type(exc).__name__}{detail}')
     finally:
         if owned and not handoff:
             try:

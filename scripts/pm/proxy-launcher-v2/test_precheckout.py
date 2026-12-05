@@ -62,6 +62,41 @@ class Precheckout(unittest.TestCase):
             return real(args, **kwargs)
         return run
 
+    def test_missing_mirror_head_self_heals_and_preserves_existing_lane(self):
+        first = self.checkout('No branch line\n', 'lane-first')
+        head = launcher.MIRROR / 'HEAD'
+        head.rename(launcher.MIRROR / 'HEAD.saved')
+        second = self.checkout('No branch line\n', 'lane-second')
+        self.assertEqual(head.read_text(), 'ref: refs/heads/master\n')
+        self.assertEqual(git(first, 'rev-parse', 'HEAD'), git(second, 'rev-parse', 'HEAD'))
+
+    def test_missing_head_does_not_repair_unverified_origin(self):
+        self.checkout('No branch line\n', 'lane-first')
+        head = launcher.MIRROR / 'HEAD'
+        head.rename(launcher.MIRROR / 'HEAD.saved')
+        subprocess.run(['git', 'config', '--file', str(launcher.MIRROR / 'config'),
+                        'remote.origin.url', '/wrong/origin'], check=True)
+        with self.assertRaises(launcher.Refusal):
+            self.checkout('No branch line\n', 'lane-second')
+        self.assertFalse(head.exists())
+
+    def test_existing_head_is_never_overwritten(self):
+        self.checkout('No branch line\n', 'lane-first')
+        head = launcher.MIRROR / 'HEAD'
+        head.write_text('invalid existing head\n')
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.checkout('No branch line\n', 'lane-second')
+        self.assertEqual(head.read_text(), 'invalid existing head\n')
+
+    def test_called_process_diagnostic_never_exposes_output_or_arguments(self):
+        exc = subprocess.CalledProcessError(128, ['git', 'secret-argument'],
+                                             output='secret-output', stderr='fatal: not a git repository secret-stderr')
+        diagnostic = launcher.subprocess_diagnostic(exc)
+        self.assertEqual(diagnostic, ' command=git exit=128 stderr=not_git_repository')
+        self.assertNotIn('secret', diagnostic)
+        exc = subprocess.CalledProcessError(1, ['secret-command'], stderr='secret-stderr')
+        self.assertEqual(launcher.subprocess_diagnostic(exc), ' command=other exit=1 stderr=redacted')
+
     def test_plan_branch(self):
         path = self.checkout('PLAN: docs/plan.md on feature/example\n')
         self.assertEqual(git(path, 'branch', '--show-current'), 'feature/example')
