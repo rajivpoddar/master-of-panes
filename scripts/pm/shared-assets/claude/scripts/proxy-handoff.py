@@ -150,6 +150,8 @@ def canon_head(title: str) -> str | None:
 
 
 def parse(text: str) -> tuple[list[str], dict[str, list[str]], list[str]]:
+    # System-generated exit receipts are not DON'T entries and may be replaced.
+    text = re.sub(r"(?ms)^<!-- SYSTEM LAST RUN BEGIN -->\n.*?^<!-- SYSTEM LAST RUN END -->\n?", "", text)
     pre: list[str] = []
     sections: dict[str, list[str]] = {}
     order: list[str] = []
