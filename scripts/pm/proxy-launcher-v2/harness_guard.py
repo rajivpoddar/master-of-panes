@@ -41,6 +41,9 @@ PROXY_GUARD_WALL_MIN    default 60 minutes (120 for hd-builder and remote browse
 remote-qa-runner and hd-proof-qa). An explicit value always wins. Wall clock for the
 whole lane, counted from the manifest lane_started_at, so continuations and
 resumes share one clock. It fires even while a tool is still running.
+Time the lane spends waiting in an RTB pool queue (ticket enqueue to grant or cancel) is not counted toward the wall cap (PM 5 Dec 2026:
+lanes died waiting for a cx33 box and their successors re-queued). The credit is capped at one wall cap, so a lane can never live past
+2x PROXY_GUARD_WALL_MIN. Unreadable ledgers credit nothing (the old behaviour).
 """
 import json
 import os
@@ -160,6 +163,65 @@ def lane_age_s(name, env, now_epoch=None):
     return 0.0
 
 
+RTB_QUEUE_POOLS = ('pool-cx33', 'pool')
+RTB_EVENT_TAIL_BYTES = 4 << 20
+WALL_CREDIT_REFRESH_S = 15
+
+
+def rtb_queue_wait_fn(lane, lane_age, env=None, root=None):
+    """credit(now, full=False) -> seconds this lane spent waiting in the RTB pool queues since it started.
+
+    A waiting lane owns a ticket in <pool>/queue/*.json (`at` = enqueue, `seen` = requester heartbeat). Tickets are read on every call and
+    remembered per request id, so a ticket that later vanishes (cancelled or granted) keeps its observed wait. With full=True the tail of
+    <pool>/events.jsonl is also read: each `grant` of this lane carries `wait_s`, which covers waits seen before this process started.
+    Any unreadable file adds nothing."""
+    env = os.environ if env is None else env
+    base = Path(root or env.get('RTB_STATE') or Path.home() / '.cache/rtb-state')
+    since = time.time() - max(0.0, float(lane_age))
+    waits = {}
+
+    def note(key, seconds):
+        if seconds > waits.get(key, 0.0):
+            waits[key] = seconds
+
+    def credit(_now=None, full=False):
+        now = time.time()
+        for pool in RTB_QUEUE_POOLS:
+            try:
+                tickets = list((base / pool / 'queue').glob('*.json'))
+            except OSError:
+                tickets = []
+            for path in tickets:
+                try:
+                    ticket = json.loads(path.read_text())
+                    if ticket.get('owner') != lane:
+                        continue
+                    at = float(ticket['at'])
+                    note(str(ticket.get('req') or f'{pool}:{path.stem}'), min(now, float(ticket.get('seen') or at)) - max(at, since))
+                except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                    continue
+            if not full:
+                continue
+            try:
+                with (base / pool / 'events.jsonl').open('rb') as handle:
+                    handle.seek(0, os.SEEK_END)
+                    size = handle.tell()
+                    handle.seek(max(0, size - RTB_EVENT_TAIL_BYTES))
+                    lines = handle.read().splitlines()
+            except OSError:
+                continue
+            for raw in lines:
+                try:
+                    event = json.loads(raw)
+                    if event.get('ev') == 'grant' and event.get('owner') == lane and float(event['t']) >= since:
+                        note(str(event.get('req') or f"{pool}:{event['t']}"), min(float(event['wait_s']), float(event['t']) - since))
+                except (ValueError, KeyError, TypeError, AttributeError):
+                    continue
+        return sum(max(0.0, seconds) for seconds in waits.values())
+
+    return credit
+
+
 def served_models(url):
     """Read only model IDs from the configured local health endpoint."""
     import urllib.request
@@ -193,7 +255,7 @@ def nudge_model(model, env):
 
 
 def make_guard(name, lane_type, env, started=None, lane_age=0.0, head_fn=None, model=None, diff_fn=None, nudge_fn=None,
-               warn_fn=None, block_fn=None):
+               warn_fn=None, block_fn=None, queue_wait_fn=None):
     """The Guard for this lane, or None when the lane is unguarded.
 
     hd-builder lanes also get `warn_fn(text)` (the turn-18 steer, only where the turn-12 nudge exists) and
@@ -201,7 +263,8 @@ def make_guard(name, lane_type, env, started=None, lane_age=0.0, head_fn=None, m
 
     `started` is the guard clock now (time.monotonic by default); `lane_age` is how
     long the lane already ran, so the wall deadline is lane_started + wall.
-    `head_fn` returns the lane worktree HEAD sha, or '' when unknown."""
+    `head_fn` returns the lane worktree HEAD sha, or '' when unknown.
+    `queue_wait_fn(now, full)` returns seconds spent waiting in the RTB queue; it is not counted toward the wall cap (see rtb_queue_wait_fn)."""
     scope = lane_scope(name, lane_type)
     if scope is None:
         return None
@@ -214,13 +277,14 @@ def make_guard(name, lane_type, env, started=None, lane_age=0.0, head_fn=None, m
         strict = lane_type == 'hd-builder'
         return Guard(silent_s=silent_s, zero_turns=zero_turns, patient_s=patient_s, started=started, head_fn=head_fn, scope=scope,
                      wall_s=wall_limit(env, lane_type) if strict else None,
-                     wall_origin=started - max(0.0, float(lane_age)), diff_fn=diff_fn,
+                     wall_origin=started - max(0.0, float(lane_age)), wall_credit_fn=queue_wait_fn, diff_fn=diff_fn,
                      nudge=((lambda reads: nudge_pi(name, env, reads)) if str(model or '').startswith('pi/') else nudge_fn)
                      if nudging else None,
                      strict=strict, warn=warn_fn if strict and nudging else None, block_fn=block_fn if strict else None,
                      patient_always=patient_always)
     return Guard(silent_s=silent_s, zero_turns=0, started=started, scope=scope, patient_s=patient_s,
-                 wall_s=wall_limit(env, lane_type), wall_origin=started - max(0.0, float(lane_age)), patient_always=patient_always)
+                 wall_s=wall_limit(env, lane_type), wall_origin=started - max(0.0, float(lane_age)), wall_credit_fn=queue_wait_fn,
+                 patient_always=patient_always)
 
 
 def git_commit(command):
@@ -409,7 +473,8 @@ def nudge_pi(name, env, reads):
 
 class Guard:
     def __init__(self, silent_s, zero_turns, started=None, wall_s=None, wall_origin=None, head_fn=None, scope='builder',
-                 diff_fn=None, nudge=None, patient_s=None, strict=False, warn=None, block_fn=None, patient_always=False):
+                 diff_fn=None, nudge=None, patient_s=None, strict=False, warn=None, block_fn=None, patient_always=False,
+                 wall_credit_fn=None):
         self.silent_s = float(silent_s)
         # No-tool-call tolerance once edited or backgrounded; None keeps the old behaviour.
         self.patient_s = max(self.silent_s, float(patient_s)) if patient_s else self.silent_s
@@ -430,6 +495,10 @@ class Guard:
         # Whole-lane wall clock: the deadline is wall_origin + wall_s, in the same clock as `now`.
         self.wall_s = float(wall_s) if wall_s else 0.0
         self.wall_origin = float(started if wall_origin is None else wall_origin)
+        # RTB queue wait is not lane work: wall_credit_fn(now, full) -> seconds to leave out of the wall clock, capped at one wall cap.
+        self.wall_credit_fn = wall_credit_fn
+        self.credited_s = 0.0
+        self._credit_at = None
         # A commit counts as progress only when the lane worktree HEAD moved. The
         # command text and its output are never evidence.
         self.head_fn = head_fn
@@ -533,8 +602,27 @@ class Guard:
         self.last_head = head
         return True
 
+    def _refresh_credit(self, now, full):
+        """Queue wait to leave out of the wall clock, capped at one wall cap (hard ceiling: 2x the cap). Never raises."""
+        if self.wall_credit_fn is None:
+            return 0.0
+        if full or self._credit_at is None or not 0 <= now - self._credit_at < WALL_CREDIT_REFRESH_S:
+            try:
+                self.credited_s = min(max(0.0, float(self.wall_credit_fn(now, full))), self.wall_s)
+            except Exception:
+                pass  # keep the last credit; a broken ledger must not stop or extend a lane unpredictably
+            self._credit_at = now
+        return self.credited_s
+
     def wall_expired(self, now):
-        return bool(self.wall_s) and float(now) - self.wall_origin >= self.wall_s
+        if not self.wall_s:
+            return False
+        now = float(now)
+        self._refresh_credit(now, False)  # watch tickets while they exist so a cancelled wait is still counted
+        age = now - self.wall_origin
+        if age < self.wall_s:
+            return False
+        return age - self._refresh_credit(now, True) >= self.wall_s
 
     def check_wall(self, now):
         """Set the wall-clock reason if the lane deadline passed. Used before a segment starts."""
@@ -562,7 +650,8 @@ class Guard:
     def handoff_line(self, worktree):
         if self.reason == 'wall-clock':
             minutes = self.wall_s / 60
-            return (f'HANDOFF: harness stop wall-clock after {self.turns} turns, lane wall cap {minutes:g} min '
+            queue = f', {self.credited_s / 60:.0f} min of RTB queue wait not counted' if self.credited_s >= 60 else ''
+            return (f'HANDOFF: harness stop wall-clock after {self.turns} turns, lane wall cap {minutes:g} min{queue} '
                     f'(PROXY_GUARD_WALL_MIN) reached, WIP at {worktree}\n')
         return f'HANDOFF: harness stop {self.reason} after {self.turns} turns, WIP at {worktree}\n'
 

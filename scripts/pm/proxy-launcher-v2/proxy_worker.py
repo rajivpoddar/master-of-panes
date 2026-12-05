@@ -551,9 +551,11 @@ class Lane:
                 self.set_read_block(False)  # a resumed lane counts turns again from zero; a stale marker must not block it
             except OSError:
                 pass
-            self.harness = harness_guard.make_guard(j['name'], j['type'], self.env, lane_age=harness_guard.lane_age_s(j['name'], self.env),
+            lane_age = harness_guard.lane_age_s(j['name'], self.env)
+            self.harness = harness_guard.make_guard(j['name'], j['type'], self.env, lane_age=lane_age,
                                                     head_fn=self.lane_head, model=j['model'], diff_fn=self.lane_tracked_diff,
-                                                    nudge_fn=self.steer, warn_fn=self.send_stream_input, block_fn=self.set_read_block)
+                                                    nudge_fn=self.steer, warn_fn=self.send_stream_input, block_fn=self.set_read_block,
+                                                    queue_wait_fn=harness_guard.rtb_queue_wait_fn(j['name'], lane_age, self.env))
             for idx in range(min(limit + 1, 6) if j['type'] == 'hd-builder' else limit + 1):
                 segment_dir = Path(j['dir'])
                 out, events = (self.out, self.jsonl) if not idx else (segment_dir / f'result-{idx}.md', segment_dir / f'events-{idx}.jsonl')

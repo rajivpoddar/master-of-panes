@@ -4,7 +4,8 @@
 On 4 Dec 2026 six of eight cx33 pool boxes were held by dead (wall-capped) lanes while 19 runs queued; the pool's own idle sweep needs
 15 idle minutes plus a reap tick. The worker calls release() after the lane's process groups are gone and before the PROXY_STOP relay,
 so the outcome rides the PROXY_STOP line (via PROXY_AGENT_STOP_WT):
-- exact-owner active pool leases are read under their ledger locks; QA leases are excluded;
+- exact-owner active pool leases (leased, running, expired) are read under their ledger locks; QA leases are excluded. EVERY lease the
+  lane owns is released or reported (lease_released= / lease_left=): a lease in releasing, broken or preempting is noted as state_<state>;
 - remote-test-box.sh down <lease alias | Mac or ephemeral box>; a non-zero exit (preempted, pending, quarantined, failed) or a
   call still running after the wait is left as it is and noted. down is never retried and never killed.
 A lane name still held by another live process (same-name relaunch) releases nothing.
@@ -24,6 +25,7 @@ ALIAS = re.compile(r'rtbl-[0-9a-f]{16}-[0-9]{6}')
 BOX = re.compile(r'rtb-(?!t?pool-)[A-Za-z0-9][A-Za-z0-9._-]{0,80}')  # Mac / ephemeral name; a bare pool server is never a down target
 POOL = re.compile(r'rtb-t?pool-[0-9]{2}-[0-9]{6}')
 FRESH_KEEPALIVE_S = 600
+RELEASABLE = ('leased', 'running', 'expired')  # states `down` can finish; releasing/broken/preempting belong to reap or pool-reset
 
 
 def owned(list_text, lane):
@@ -72,9 +74,14 @@ def pool_owned(state_root, lane, now=None):
                     if not isinstance(record, dict):
                         errors.append((pool, 'unreadable'))
                         continue
-                    alias = record.get('alias')
-                    if (record.get('owner') == lane and record.get('state') in ('leased', 'running')
-                            and isinstance(alias, str) and ALIAS.fullmatch(alias)):
+                    if record.get('owner') != lane:
+                        continue
+                    alias, state = record.get('alias'), record.get('state')
+                    if not (isinstance(alias, str) and ALIAS.fullmatch(alias)):
+                        errors.append((path.stem, 'bad_alias'))  # still reported: every lease the lane owns shows on the PROXY_STOP line
+                    elif state not in RELEASABLE:
+                        errors.append((alias, 'state_' + re.sub(r'[^a-z_]', '', str(state))[:16]))
+                    else:
                         kept = record.get('last_keepalive')
                         if kept is not None and type(kept) not in (int, float):
                             errors.append((alias, 'unverified'))

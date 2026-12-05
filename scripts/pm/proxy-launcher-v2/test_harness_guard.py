@@ -613,7 +613,8 @@ def test_worker_cmd_appends_the_footer_to_the_loaded_agent_definition(tmp_path, 
 def _lane(tmp_path, guard):
     import proxy_worker as pw
     job = {'out': str(tmp_path / 'out.md'), 'jsonl': str(tmp_path / 'events.jsonl'), 'log': str(tmp_path / 'lane.log'),
-           'cwd': '/private/tmp/wt', 'name': 'proxy-rqa-15194', 'type': 'hd-proof-qa', 'env': {}}
+           'cwd': '/private/tmp/wt', 'name': 'proxy-rqa-15194', 'type': 'hd-proof-qa', 'env': {},
+           'original_brief': str(tmp_path / 'brief.md')}  # Lane.__init__ snapshots the brief (stale fixture, failing on main since the last-run snapshot landed)
     lane = pw.Lane(job, tmp_path / 'job.json')
     lane.harness = guard
     return pw, lane
@@ -970,3 +971,63 @@ def test_replayed_stalled_lane_stream_survives_with_the_fix():
         guard.feed(event, 0.0)
     for now in (800.0, 1600.0, 2300.0):
         assert guard.poll(now) == ''
+
+
+# ---- RTB queue wait is not counted toward the wall cap (PM 5 Dec 2026), hard ceiling 2x the cap ----
+
+def test_rtb_queue_wait_is_excluded_from_the_wall_cap_up_to_a_hard_ceiling():
+    def guard(credit, lane_type='hd-proof-qa', age=0.0):
+        return hg.make_guard('proxy-rqa-15194', lane_type, {}, started=0.0, lane_age=age, queue_wait_fn=lambda now, full=False: credit)
+
+    g = guard(3000)  # hd-proof-qa cap is 7200
+    assert not g.wall_expired(7200) and not g.wall_expired(10199) and g.wall_expired(10200)
+    g = guard(10 ** 6)  # a huge credit is capped at one cap: dies at 2x the cap
+    assert not g.wall_expired(14399) and g.wall_expired(14400)
+    b = guard(600, 'hd-builder')
+    assert not b.wall_expired(7799) and b.wall_expired(7800)
+    plain = hg.make_guard('proxy-rqa-15194', 'hd-proof-qa', {}, started=0.0)
+    assert not plain.wall_expired(7199) and plain.wall_expired(7200)  # no credit fn: unchanged
+    g = guard(3000)
+    g.wall_expired(10200)
+    g.reason = 'wall-clock'
+    assert '50 min of RTB queue wait not counted' in g.handoff_line('/wt')
+
+
+def test_a_broken_queue_credit_never_extends_or_stops_a_lane():
+    def boom(now, full=False):
+        raise OSError('ledger gone')
+
+    g = hg.make_guard('proxy-rqa-15194', 'hd-proof-qa', {}, started=0.0, queue_wait_fn=boom)
+    assert not g.wall_expired(7199) and g.wall_expired(7200)
+
+
+def _ticket(root, pool, name, **fields):
+    queue = root / pool / 'queue'
+    queue.mkdir(parents=True, exist_ok=True)
+    (queue / (name + '.json')).write_text(json.dumps(fields))
+
+
+def test_queue_wait_credit_reads_tickets_and_grants_for_this_lane_only(tmp_path):
+    lane, now = 'proxy-rqa-15194', time.time()
+    _ticket(tmp_path, 'pool-cx33', 'a', owner=lane, at=now - 900, seen=now - 600, req='r1')  # waited 300 s, then it vanished from the queue
+    _ticket(tmp_path, 'pool-cx33', 'b', owner='someone-else', at=now - 900, seen=now, req='r2')
+    _ticket(tmp_path, 'pool', 'c', owner=lane, at=now - 100, seen=now, req='r3')  # still waiting: ~100 s so far
+    credit = hg.rtb_queue_wait_fn(lane, 3600.0, {}, root=tmp_path)
+    assert 395 <= credit() <= 405
+    (tmp_path / 'pool-cx33' / 'queue' / 'a.json').unlink()  # granted or cancelled: the observed wait stays counted
+    assert 395 <= credit() <= 405
+    events = [{'ev': 'grant', 'owner': lane, 'req': 'r9', 't': now - 50, 'wait_s': 1200},  # earlier wait, clipped to the lane's life: 1200 stays under 3550
+              {'ev': 'grant', 'owner': 'someone-else', 'req': 'r8', 't': now - 50, 'wait_s': 999},
+              {'ev': 'grant', 'owner': lane, 'req': 'r1', 't': now - 590, 'wait_s': 310}]  # same request as ticket a: deduped (max, not sum)
+    (tmp_path / 'pool-cx33' / 'events.jsonl').write_text('\n'.join(json.dumps(e) for e in events) + '\nnot json\n')
+    assert 1595 <= credit(full=True) <= 1625  # 1200 + max(300, 310) + ~100
+    assert hg.rtb_queue_wait_fn(lane, 3600.0, {}, root=tmp_path / 'missing')() == 0
+
+
+def test_guard_with_a_real_ledger_excludes_a_lanes_queue_wait(tmp_path):
+    lane, now = 'proxy-rqa-15194', time.time()
+    _ticket(tmp_path, 'pool-cx33', 'a', owner=lane, at=now - 3000, seen=now, req='r1')  # 3000 s in the queue
+    fn = hg.rtb_queue_wait_fn(lane, 7300.0, {}, root=tmp_path)
+    g = hg.make_guard(lane, 'hd-proof-qa', {}, started=0.0, lane_age=7300.0, queue_wait_fn=fn)
+    assert not g.wall_expired(0.0)  # 7300 s old, 3000 s of it queue wait: 4300 s of work against a 7200 s cap
+    assert g.credited_s >= 2990

@@ -14,6 +14,7 @@ import proxy_worker as worker
 
 LANE = 'proxy-build-99001'
 A, B, C = 'rtbl-6c6e962124d46495-181033', 'rtbl-4d4917ae6e326f9b-182607', 'rtbl-72b9776069719e53-175025'
+D, E, F = 'rtbl-aaaaaaaaaaaaaaaa-111111', 'rtbl-bbbbbbbbbbbbbbbb-222222', 'rtbl-cccccccccccccccc-333333'
 MAC, EPH = 'rtb-mac-0557f2b85d7a46e3bd5e04171f38ad5b', 'rtb-eph-pm-1796380000'
 LIST = f'''== Mac test boxes ==
 BOX                          TYPE     OWNER            PR     AGE_MIN  TTL_MIN  BRANCH
@@ -71,8 +72,15 @@ class Stub:
             (self.state / pool).mkdir(parents=True)
             (self.state / pool / '.lock').touch()
 
-    def ledger(self, box, alias, **fields):
-        (self.state / 'pool-cx33' / (box + '.lease')).write_text(json.dumps({'box': box, 'alias': alias, 'owner': LANE, 'gen': 1, 'state': 'leased', **fields}))
+    def ledger(self, box, alias, pool='pool-cx33', **fields):
+        (self.state / pool / (box + '.lease')).write_text(json.dumps({'box': box, 'alias': alias, 'owner': LANE, 'gen': 1, 'state': 'leased', **fields}))
+
+    def extra_leases(self):
+        """The PM 5 Dec shape: one lane owning many leases at once, in both ledgers and in states `down` cannot all finish."""
+        self.ledger('rtb-tpool-03-043721', B, state='expired')
+        self.ledger('rtb-pool-04-043128', D, pool='pool', borrowed_by_test=True)  # a cx43 box borrowed for tests
+        self.ledger('rtb-tpool-04-043128', E, state='releasing')
+        self.ledger('rtb-tpool-06-043308', F, state='broken')
 
     def calls(self):
         f = self.dir / 'calls'
@@ -141,9 +149,31 @@ def test_lock_contention_waits_then_reads(stub):
     assert A in result.released and (C, 'run_active_keepalive_fresh') in result.left
 
 
-def test_a_lease_not_in_state_leased_is_left(stub):
+def test_a_lease_down_cannot_finish_is_left_and_named(stub):
+    stub.ledger('rtb-tpool-01-054749', A, state='releasing')
+    result = stub.release()
+    assert (A, 'state_releasing') in result.left and A not in result.released and f'down {A}' not in stub.calls()
+
+
+def test_an_expired_lease_of_the_lane_is_released(stub):
     stub.ledger('rtb-tpool-01-054749', A, state='expired')
-    assert A not in stub.release().released and f'down {A}' not in stub.calls()
+    assert A in stub.release().released and f'down {A}' in stub.calls()
+
+
+def test_multi_lease_exit_releases_every_lease_and_reports_the_rest(stub):
+    stub.extra_leases()
+    result = stub.release()
+    assert set(result.released) == {MAC, EPH, A, B, D}
+    assert set(result.left) == {(C, 'run_active_keepalive_fresh'), (E, 'state_releasing'), (F, 'state_broken')}
+    assert sorted(c for c in stub.calls() if c.startswith('down')) == sorted(f'down {t}' for t in (MAC, EPH, A, B, D))
+    note = result.note()
+    assert all(t in note for t in (A, B, D, f'{E}:state_releasing', f'{F}:state_broken'))
+
+
+def test_a_lease_record_with_a_bad_alias_is_reported_not_dropped(stub):
+    stub.ledger('rtb-tpool-07-000001', 'not-an-alias')
+    result = stub.release()
+    assert ('rtb-tpool-07-000001', 'bad_alias') in result.left and 'not-an-alias' not in stub.calls()
 
 
 def test_only_valid_targets_are_ever_passed_to_down(stub):
@@ -285,3 +315,12 @@ def test_a_lease_tooling_error_never_blocks_the_stop(stub, tmp_path, monkeypatch
     lane, seen, _ = make_lane(tmp_path, monkeypatch, stub)
     monkeypatch.setattr(leases, 'release', lambda *a, **k: (_ for _ in ()).throw(OSError('boom')))
     assert lane.finish(1) == 1 and seen.read_text() == 'UNSET'
+
+
+def test_finish_prints_every_released_and_left_lease_on_the_stop_line(stub, tmp_path, monkeypatch):
+    stub.extra_leases()
+    lane, seen, _ = make_lane(tmp_path, monkeypatch, stub)
+    assert lane.finish(143) == 143
+    released, left = seen.read_text().split(' lease_left=')
+    assert set(released.removeprefix('lease_released=').split(',')) == {MAC, EPH, A, B, D}
+    assert set(left.split(',')) == {f'{C}:run_active_keepalive_fresh', f'{E}:state_releasing', f'{F}:state_broken'}
