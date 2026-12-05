@@ -218,6 +218,12 @@ if [[ "$*" = *pm-admit-verdict.py*" descendant "* ]]; then   # inherited-overrid
     unavailable) echo 'ci_verdict: UNAVAILABLE reason=git rev-list rc=128'; exit 11 ;;
   esac
 fi
+if [[ "$*" = *pm-admit-ci-inputs.py* && "$*" != *" --base $STUB_LAG_SHA "* ]]; then   # the rule-62 probe's merge-base..main read (any --base but the lagging guard's older parent), logged apart from the lagging guard's reads (PROBE_CI_CHANGED '%b', PROBE_CI_FAIL=1 unreadable)
+  printf 'ci-inputs-probe %s\n' "$*" >> "$STUB_LOG"
+  [ "${PROBE_CI_FAIL:-}" != 1 ] || exit 1
+  printf '%b' "${PROBE_CI_CHANGED:-}"
+  exit 0
+fi
 if [[ "$*" = *pm-admit-ci-inputs.py* ]]; then   # the trusted-CI-input helper: changed inputs come from LAG_CI_INPUTS_CHANGED ('%b'), LAG_CI_INPUTS_FAIL=1 is an unreadable discovery
   printf 'ci-inputs %s\n' "$*" >> "$STUB_LOG"
   if [ -n "${LAG_REAL_REPO:-}" ]; then   # guard-level cases: run the REAL helper on a real temp git repo (the guard's stub shas are swapped for LAG_REAL_*); the stub git is taken off PATH for it
@@ -317,6 +323,22 @@ check 'rule 62 decision: the three triggers share one stop line shape (conflict/
 # The merge command: merges, never dispatches CI/E2E, and reports when the merge altered the PR's own diff (literal authored hunks) so the caller does not trust it blindly.
 S166_CASE=overlap GATE_MODE=none PID_CASE=changed run_script merge_only_pid_changed --merge-only 11173
 check 'merge command: when the merge changed the PR diff it prints MERGED_MAIN ... patch_id_same=no, exit 0, still no dispatch' '[ "$RC" = 0 ] && grep -qx "MERGED_MAIN pr=11173 head=$STUB_MERGED_SHA pre_head=$SHA main_parent=$STUB_MAIN_SHA patch_id_same=no" <<<"$OUT" && ! grep -qE "workflow run|run rerun|--add-label|pr edit" "$STUB_LOG"'
+
+# ---- Rule 62 trigger 3 is measured from the PR's MERGE-BASE (PM brief 2026-12-05, PR #15819 run 47454820938) ----
+# Incident: main ADDED scripts/ci/integration-gated-files.mjs after the PR's merge-base; admission printed ci_inputs_changed=0 + MAIN_MERGE skipped (the only CI-input check
+# diffed from the merge ref's main parent, and only on the lagging-ref path), CI ran the main workflow against the PR head's scripts and died with MODULE_NOT_FOUND.
+# Property (rule 60, no file list): ANY trusted CI input the helper reports in merge-base..main forces the merge, whatever the merge ref's parent is; none reported -> skip.
+S166_CASE=no_overlap GATE_MODE=exempt PROBE_CI_CHANGED='scripts/ci/integration-gated-files.mjs\n' run_script admission_ci_skew 11173
+check 'ci_skew admission: main added a CI input after the merge-base -> exit 20 with exactly one NEEDS_MAIN_MERGE reason=ci_input_changed files=1, nothing admitted' '[ "$RC" = 20 ] && grep -qx "NEEDS_MAIN_MERGE pr=11173 reason=ci_input_changed files=1" <<<"$OUT" && [ "$(grep -c "^NEEDS_MAIN_MERGE" <<<"$OUT")" = 1 ] && ! grep -q ADMITTED <<<"$OUT"'
+check 'ci_skew admission: the helper read is bound to the PR merge-base and current main, and nothing was merged, labelled or dispatched' 'grep -q "^ci-inputs-probe .*--base $STUB_BASE_SHA --main $STUB_MAIN_SHA" "$STUB_LOG" && ! grep -qE "update-branch|pr edit|label create|workflow run|run rerun" "$STUB_LOG"'
+S166_CASE=no_overlap GATE_MODE=exempt PROBE_CI_CHANGED='' run_script admission_ci_noskew 11173
+check 'ci_skew admission: no CI input changed in merge-base..main -> admits, the probe was consulted once and no merge was made' '[ "$RC" = 0 ] && grep -q "^ADMITTED" <<<"$OUT" && ! grep -q NEEDS_MAIN_MERGE <<<"$OUT" && [ "$(grep -c "^ci-inputs-probe " "$STUB_LOG")" = 1 ] && ! grep -q update-branch "$STUB_LOG"'
+S166_CASE=no_overlap GATE_MODE=exempt PROBE_CI_FAIL=1 run_script admission_ci_unverified 11173
+check 'ci_skew admission: helper fails closed (cannot verify) -> REFUSE exit 2, nothing admitted or merged' '[ "$RC" = 2 ] && grep -q "^REFUSE: .*could not be verified" <<<"$OUT" && ! grep -q ADMITTED <<<"$OUT" && ! grep -q update-branch "$STUB_LOG"'
+S166_CASE=no_overlap GATE_MODE=none UPDATE_OK=1 PROBE_CI_CHANGED='scripts/ci/integration-gated-files.mjs\n' run_script mo_ci_skew --merge-only 11173
+check 'ci_skew --merge-only: performs the merge for the added CI input (reason ci_input), one update-branch pinned to the reviewed head' '[ "$RC" = 0 ] && grep -qx "MAIN_MERGE_REASON: decision=merge reason=ci_input rule=62 head=$SHA main=$STUB_MAIN_SHA files=1 shared=- nearest=-" <<<"$OUT" && [ "$(grep -c update-branch "$STUB_LOG")" = 1 ] && grep -q "update-branch -f expected_head_sha=$SHA$" "$STUB_LOG"'
+S166_CASE=no_overlap GATE_MODE=none UPDATE_OK=1 PROBE_CI_CHANGED='' run_script mo_ci_noskew --merge-only 11173
+check 'ci_skew --merge-only: no CI input change and no overlap -> skipped, no update-branch' '[ "$RC" = 0 ] && grep -q "^MAIN_MERGE: skipped" <<<"$OUT" && ! grep -q update-branch "$STUB_LOG"'
 
 # ---- --merge-only and a changed trusted CI input (PM brief 2026-11-26, ladder pel-mwx1mo05-a904f753) ----
 # Deadlock: a lagging refs/pull/N/merge whose main parent M lacks a changed shared CI input (scripts/ci/change-scope-rules.json, scripts/ci/e2e-functional-areas.json,

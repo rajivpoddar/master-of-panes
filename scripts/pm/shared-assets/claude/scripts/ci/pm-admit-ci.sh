@@ -596,7 +596,7 @@ read_pr_head() {
 
 main_merge_probe() {
   local MAIN_REPO="$MERGE_PROBE_REPO"
-  local head="$1" mergeable="$2" main base pr_files main_files overlap count=0 rc=0 reason basis=none shared=- nearest=- hres hrc=0 hdec=no_overlap hn=0 hyd_fail=0
+  local head="$1" mergeable="$2" main base pr_files main_files overlap count=0 rc=0 reason basis=none shared=- nearest=- hres hrc=0 hdec=no_overlap hn=0 hyd_fail=0 ci_changed
   git -C "$MAIN_REPO" fetch -q --no-tags origin +refs/heads/main:refs/remotes/origin/main "refs/pull/$PR/head" || return 1
   main=$(git -C "$MAIN_REPO" rev-parse --verify 'origin/main^{commit}') || return 1
   base=$(git -C "$MAIN_REPO" merge-base --all "$main" "$head") || return 1
@@ -666,7 +666,21 @@ main_merge_probe() {
     1) reason=conflict; basis=conflict ;;
     0) case "$hdec" in
          overlap) reason=overlap; count=$hn ;;
-         no_overlap) reason=no_conflict_no_overlap; count=0 ;;
+         no_overlap) reason=no_conflict_no_overlap; count=0
+           # Rule 62 trigger 3, measured from the PR's MERGE-BASE (PM brief 2026-12-05, PR #15819: main ADDED scripts/ci/integration-gated-files.mjs after the PR's merge-base,
+           # admission printed ci_inputs_changed=0 and skipped the merge, and CI died MODULE_NOT_FOUND: the workflow runs from the merge ref but executes scripts from the PR
+           # HEAD checkout, which only has main as of the merge-base). So any ADDED, modified or deleted trusted CI input in merge-base..origin/main forces the merge, whether
+           # or not GitHub's test merge is exact or lagging. The lagging-ref guard's own check (merge ref's main parent..main) cannot see what main changed before that parent.
+           # Discovered by pm-admit-ci-inputs.py from the workflows' references (rule 60: no hand-kept list). An unreadable discovery is UNKNOWN, never "no change".
+           if [ "$base" != "$main" ]; then
+             ci_changed=$(timeout --kill-after=5 "$OVERLAP_TIMEOUT" python3 -I "$SCRIPT_DIR/pm-admit-ci-inputs.py" --repo "$MAIN_REPO" --base "$base" --main "$main") || {
+               printf '%s 0 %s %s %s %s %s\n' ci_input_unverified "$main" none "$shared" - "$base"; return 0; }
+             ci_changed=$(printf '%s\n' "$ci_changed" | sed '/^$/d')
+             if [ -n "$ci_changed" ]; then
+               reason=ci_input_changed; basis=ci_input
+               count=$(printf '%s\n' "$ci_changed" | wc -l | tr -d ' ')
+             fi
+           fi ;;
          unknown) if [ "$basis" = ownership ]; then reason=ownership_unknown; count=0
                   else reason=overlap_unverified; count=0; fi ;;
        esac ;;
@@ -698,6 +712,11 @@ plan_main_merge() {
   if [ "$MERGE_REASON" = overlap_unverified ]; then
     merge_reason_line refuse
     echo 'REFUSE: Rule 62 hunk/symbol overlap could not be verified; retry admission'
+    exit 2
+  fi
+  if [ "$MERGE_REASON" = ci_input_unverified ]; then
+    merge_reason_line refuse
+    echo 'REFUSE: Rule 62 trusted CI input check (merge-base..main) could not be verified; retry admission'
     exit 2
   fi
   if [ "$MERGE_REASON" = merge_probe_timeout ]; then
