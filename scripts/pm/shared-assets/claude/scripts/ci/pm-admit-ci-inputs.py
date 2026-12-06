@@ -35,7 +35,12 @@ The set is DISCOVERED from the repository (rule 60: no hand-kept file list beyon
      assignment or `for VAR in a b c; do` loop in the SAME step (the value may itself use other
      variables, expanded the same way), else from the step's, job's or workflow's `env:` entry (a
      `${{ github.workflow_sha }}` style expression is a revision, never a path); every expansion is
-     an input, and a directory read lists every file in it. A recognized read is UNRESOLVED, and any
+     an input, and a directory read lists every file in it. An array reference `${NAME[3]}`, `${NAME[@]}` or `${NAME[*]}` resolves
+     only to the nearest earlier `NAME=(word word ...)` in the SAME step whose words are all literal (indexed: that element; `@`/`*`:
+     every element; the list is a plain bash array, so e2e.yml's `CLOSURE_PATHS=(a b c d)` then `--path "${CLOSURE_PATHS[2]}"` reads c).
+     Anything else is UNRESOLVED: a list built with `$(...)`, a backtick, a glob, a brace expansion or an unquoted variable, a `[i]=word`
+     entry, `NAME+=`, an element assign `NAME[i]=`, `read`, `mapfile`, `unset`, `declare`, a `for` loop, no list in the step, or an index
+     past the end. A recognized read is UNRESOLVED, and any
      UNRESOLVED read makes the whole run UNKNOWN (exit 1, no stdout, fail closed), when: a variable
      or expression in its path has no literal value (unbound, set by `$(...)`, `read`, `+=`, a
      glob or an env expression); an operand is a bare variable that is not known to be a revision
@@ -94,7 +99,11 @@ FOR_RE = re.compile(r"\bfor[ \t]+([A-Za-z_]\w*)[ \t]+in[ \t]+([^;\n]*?)[ \t]*(?:
 ASSIGN_RE = re.compile(r"(?<![\w$.-])([A-Za-z_]\w*)(\+?)=")
 READ_RE = re.compile(r"(?<![\w$.-])read(?![\w-])([^\n;|&<>]*)")
 REV_CMD_RE = re.compile(r"[\"']?\$\([ \t]*git[ \t]+(?:-C[ \t]+\S+[ \t]+)?(?:rev-parse|merge-base|rev-list|describe)(?![\w-])")
-PIECE_RE = re.compile(r"\$\{\{(.*?)\}\}|\$\{([A-Za-z_]\w*)\}|\$([A-Za-z_]\w*|[0-9@*#?!])")
+ARRAY_REF_RE = re.compile(r"\$\{([A-Za-z_]\w*)\[(\d+|@|\*)\]\}")  # ${NAME[3]}, ${NAME[@]}, ${NAME[*]}: no other subscript form is resolved
+PIECE_RE = re.compile(r"\$\{\{(.*?)\}\}|\$\{([A-Za-z_]\w*)\}|\$([A-Za-z_]\w*|[0-9@*#?!])|" + ARRAY_REF_RE.pattern)
+# an unquoted `$` or backtick left once the quoted parts of an array-literal word are removed: word splitting or a glob could then change how
+# many elements the list has, so no index into it can be trusted
+QUOTED_PART_RE = re.compile(r"\"(?:[^\"\\]|\\.)*\"|'[^']*'|\\.")
 SIMPLE_VAR_RE = re.compile(r"\$(?:[A-Za-z_]\w*|[0-9@*#?!])")
 MARKER_RE = re.compile(MARK + r"([^" + MARK + r"]*)" + MARK)
 # payloads that are a revision, never a path: GitHub's sha/ref expressions (and `a || b` of them), the GitHub-provided GITHUB_SHA style
@@ -247,13 +256,17 @@ def skip_parens(text, i):
 
 def dollar(text, i):
     """(piece, end) for the expansion that starts at text[i] == '$'. piece is None when it cannot be resolved statically (command
-    substitution, arithmetic, a parameter operator such as ${x:-y} or ${#x}); a `${{ expr }}` or variable reference is kept as is."""
+    substitution, arithmetic, a parameter operator such as ${x:-y} or ${#x}, any array subscript but a number, @ or *); a `${{ expr }}`,
+    variable reference or `${NAME[n]}` / `${NAME[@]}` array reference is kept as is."""
     if text.startswith("${{", i):
         j = text.find("}}", i)
         return (None, len(text)) if j < 0 else (text[i:j + 2], j + 2)
     if text.startswith("$(", i):
         return None, skip_parens(text, i)
     if text.startswith("${", i):
+        ref = ARRAY_REF_RE.match(text, i)
+        if ref:
+            return ref.group(0), ref.end()
         j = text.find("}", i)
         if j < 0:
             return None, len(text)
@@ -406,6 +419,8 @@ class Scope:
         for m in PIECE_RE.finditer(template):
             if m.group(1) is not None:
                 alts = [MARK + "gh=" + re.sub(r"\s+", " ", m.group(1).strip()).replace(":", "~") + MARK]
+            elif m.group(4) is not None:
+                alts = self.bind_array(m.group(4), m.group(5), pos, depth)
             else:
                 alts = self.bind(m.group(2) or m.group(3), pos, depth)
             out = [o + template[i:m.start()] + a for o in out for a in alts]
@@ -413,6 +428,19 @@ class Scope:
                 return [MARK + "many" + MARK]
             i = m.end()
         return [o + template[i:] for o in out]
+
+    def nearest_binding(self, name, lo, pos, array=False):
+        """(offset, kind, match) of the latest statement in mask[lo:pos] that sets NAME (`for`, `NAME=`, `read`), else None. With array=True
+        anything else that can change an array NAME (`NAME[i]=x`, `mapfile`, `readarray`, `unset`, `declare`, `typeset`, `local`) is a kind
+        "other": it only counts when no `NAME=` statement follows it, and bind_array treats it as opaque."""
+        best = None
+        kinds = [("for", FOR_RE), ("assign", ASSIGN_RE), ("read", READ_RE)] + ([("other", array_change_re(name))] if array else [])
+        for kind, matches in ((k, rx.finditer(self.mask, lo, pos)) for k, rx in kinds):
+            for m in matches:
+                named = name in re.findall(r"[A-Za-z_]\w*", m.group(1)) if kind == "read" else (kind == "other" or m.group(1) == name)
+                if named and (best is None or m.start() > best[0]):
+                    best = (m.start(), kind, m)
+        return best
 
     def bind(self, name, pos, depth):
         """The values VAR can hold at pos: the nearest earlier binding in the same step (`for VAR in ...; do`, `VAR=word`; a `read`
@@ -422,13 +450,7 @@ class Scope:
             return opaque
         span = self.span(pos)
         lo = span[0] if span else 0
-        best = None  # (offset, kind, match)
-        for kind, matches in (("for", FOR_RE.finditer(self.mask, lo, pos)), ("assign", ASSIGN_RE.finditer(self.mask, lo, pos)),
-                              ("read", READ_RE.finditer(self.mask, lo, pos))):
-            for m in matches:
-                named = name in re.findall(r"[A-Za-z_]\w*", m.group(1)) if kind == "read" else m.group(1) == name
-                if named and (best is None or m.start() > best[0]):
-                    best = (m.start(), kind, m)
+        best = self.nearest_binding(name, lo, pos)
         if best is None:
             return self.env_values(name, span, depth)
         _, kind, m = best
@@ -439,10 +461,54 @@ class Scope:
             for template, _, _ in shell_words(self.text[m.start(2):m.end(2)], 0):
                 alts += opaque if template is None else self.expand(template, m.start(), depth + 1)
             return alts or opaque
+        if self.text.startswith("(", m.end()):  # an array literal read as a plain $NAME: not a single literal value
+            return opaque
         template, _ = shell_word(self.text, m.end())  # the same offsets in the unmasked text
         if template is None:
             return [MARK + "cmd=rev" + MARK] if REV_CMD_RE.match(self.text, m.end()) else opaque
         return self.expand(template, m.start(), depth + 1)
+
+    def bind_array(self, name, index, pos, depth):
+        """The values `${NAME[index]}` can hold at pos (index: a number, `@` or `*`). Only a LITERAL list in the same step resolves: the
+        nearest earlier `NAME=(word word ...)` whose words are all statically known. A number takes that element, `@`/`*` takes every
+        element (one alternative each: every one is read). Anything else is opaque (fail closed): another kind of binding after the
+        list (`NAME=x`, `NAME+=(...)`, `NAME[i]=x`, `read`, `mapfile`, `unset`, `declare`, a `for` loop), a `$(...)`, backtick, glob, brace
+        expansion or unquoted variable in the list, `[i]=word` entries, an empty list, an index past the end, or no list in this step."""
+        opaque = [MARK + "opaque" + MARK]
+        if depth > MAX_DEPTH:
+            return opaque
+        span = self.span(pos)
+        lo = span[0] if span else 0
+        best = self.nearest_binding(name, lo, pos, array=True)
+        if best is None:
+            return [MARK + name + MARK]
+        _, kind, m = best
+        if kind != "assign" or m.group(2) or not self.text.startswith("(", m.end()):
+            return opaque
+        elements = self.array_elements(m.end(), m.start(), depth)
+        if not elements:
+            return opaque
+        if index in ("@", "*"):
+            return [alt for element in elements for alt in element]
+        return elements[int(index)] if int(index) < len(elements) else opaque
+
+    def array_elements(self, open_paren, pos, depth):
+        """[[alternatives of each element]] of the array literal whose '(' is at open_paren; None when any element is not statically
+        known (a later word could then shift every index), or the literal is not closed."""
+        text, n, i, elements = self.text, len(self.text), open_paren + 1, []
+        while True:
+            while i < n and text[i] in " \t\n":
+                i += 1
+            if i >= n or text[i] in ";&|<>":
+                return None
+            if text[i] == ")":
+                return elements
+            template, end = shell_word(text, i)
+            raw = text[i:end]
+            if template is None or end <= i or re.search(r"[$`]", QUOTED_PART_RE.sub("", raw)) or "{" in PIECE_RE.sub("", raw):
+                return None
+            elements.append(self.expand(template, pos, depth + 1))
+            i = end
 
     def env_values(self, name, span, depth):
         own = [v for n, v, sp in self.envs if n == name and sp is not None and sp == span]
@@ -450,6 +516,13 @@ class Scope:
         if not values:
             return [MARK + ("gh=" + name if name in GH_VARS else name) + MARK]
         return [alt for v in values for alt in self.expand(v, 0, depth + 1)]
+
+
+def array_change_re(name):
+    """A statement that changes the array NAME other than by `NAME=...`: an element assign `NAME[i]=`/`NAME[i]+=`, or mapfile, readarray,
+    unset, declare, typeset, local, export or readonly naming it."""
+    n = re.escape(name)
+    return re.compile(r"(?<![\w$.-])" + n + r"\[[^\]\n]*\]\+?=|(?<![\w$.-])(?:mapfile|readarray|unset|declare|typeset|local|export|readonly)(?![\w-])[^\n;|&<>]*(?<![\w$.-])" + n + r"(?![\w=])")
 
 
 def is_revision(operand):
