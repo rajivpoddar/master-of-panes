@@ -541,10 +541,10 @@ def preempt(args, req, env, decision):
     return subprocess.run(command, env={**env, 'PROXY_AGENT_PREEMPT': '1'}, timeout=200).returncode == 0
 
 
-def review(args, action):
+def review(args, action, *extra):
     if args.role not in REVIEW_TYPES:
         return ''
-    result = subprocess.run([*PY, helper('proxy-review-cap.py'), action, args.role, str(args.original)],
+    result = subprocess.run([*PY, helper('proxy-review-cap.py'), action, args.role, str(args.original), *extra],
                             stdout=subprocess.PIPE, text=True, timeout=35,
                             env={**os.environ, 'PROXY_REVIEW_CAP_CALLER': 'proxy-agent'})
     if result.stderr is not None:
@@ -552,6 +552,23 @@ def review(args, action):
     if result.returncode or action == 'reserve' and not result.stdout.strip():
         raise Refusal(76, 'REVIEW_CAP_REFUSED_OR_UNAVAILABLE')
     return result.stdout.strip()
+
+
+def release_unstarted_review(args, receipt, job_dir=None):
+    """Give back the review round reserved at launch when the lane was refused before any segment started.
+
+    A capacity refusal is not a used round. The worker touches `runtime-handoff` before it forks its first segment, so
+    that file is the proof a segment began; once it exists (or the proof is unreadable) the round stays counted.
+    Releases only this launch's exact token; best effort, never raises."""
+    if not receipt:
+        return
+    try:
+        if job_dir is not None and (Path(job_dir) / 'runtime-handoff').exists():
+            return
+        review(args, 'release', receipt)
+        note(f'REVIEW_RESERVATION_RELEASED lane={args.name} reason=refused_before_segment')
+    except (Refusal, OSError, subprocess.SubprocessError):
+        note('WARN reason=review_release_failed')
 
 
 def state(args, action, extra=(), *, check=True, capture_out=False):
@@ -1212,13 +1229,17 @@ def start(args, req, argv, handoff):
     agent_doc(args.role, cwd)
     host_gate(env)
     receipt = review(args, 'reserve')
-    job = stage_job(args, req, model, cwd, out, receipt, launch_env=env)
-    rung = (3 if req.role == 'hd-builder' else 2) if req.tier == 2 else 1
-    state(args, 'start', ['--type', req.role, '--brief', str(args.brief), '--cwd', str(cwd), '--out', str(out),
-                          '--model', job['model'], '--model-arg', job['model_arg'], '--pm-role', str(int(req.pm_role)), '--rung', str(rung),
-                          '--lane-started-at', env.get('PROXY_LANE_STARTED_AT', ''), '--predecessor', env.get('PROXY_PREDECESSOR', ''),
-                          '--predecessor-out', env.get('PROXY_PREDECESSOR_OUT', ''), '--inherited-head', env.get('PROXY_INHERITED_HEAD', ''),
-                          '--escalations', env.get('PROXY_ESCALATIONS', ''), '--pm-session', job['pm_session']])
+    try:
+        job = stage_job(args, req, model, cwd, out, receipt, launch_env=env)
+        rung = (3 if req.role == 'hd-builder' else 2) if req.tier == 2 else 1
+        state(args, 'start', ['--type', req.role, '--brief', str(args.brief), '--cwd', str(cwd), '--out', str(out),
+                              '--model', job['model'], '--model-arg', job['model_arg'], '--pm-role', str(int(req.pm_role)), '--rung', str(rung),
+                              '--lane-started-at', env.get('PROXY_LANE_STARTED_AT', ''), '--predecessor', env.get('PROXY_PREDECESSOR', ''),
+                              '--predecessor-out', env.get('PROXY_PREDECESSOR_OUT', ''), '--inherited-head', env.get('PROXY_INHERITED_HEAD', ''),
+                              '--escalations', env.get('PROXY_ESCALATIONS', ''), '--pm-session', job['pm_session']])
+    except Exception:
+        release_unstarted_review(args, receipt)  # no worker pane exists yet, so no segment can have started
+        raise
     if pool_of(model) == 'spark':
         note(f'metering model={model} pool=spark cost_usd=0.00')
     command = shlex.join([*PY, str(SCRIPTS / 'proxy_worker.py'), str(Path(job['dir']) / 'job.json')])
@@ -1257,6 +1278,8 @@ def start(args, req, argv, handoff):
                 note('WARN reason=worker_reconcile_incomplete')
         if not reconcile_reservation(reservation, args.token, released, None if released else job_dir):
             note('WARN reason=worker_reconcile_incomplete')
+        if released:
+            release_unstarted_review(args, receipt, job_dir)  # worker proven dead; kept if a segment ever started
         if evidence:
             # A worker that is running is a started lane, not a failed launch; a false failure invites a duplicate relaunch.
             report_started(args, job_dir, evidence, outcome, type=req.role, model=identity(model), out=out, log=job['log'])
@@ -1268,6 +1291,8 @@ def start(args, req, argv, handoff):
              'occupied until the receipt lands or the run is abandoned; do not relaunch)')
         return UNKNOWN_CUSTODY_RC
     rc = terminal['rc']
+    if rc == 75 and terminal.get('reason') == 'capacity-stop':
+        release_unstarted_review(args, receipt, job_dir)  # refused before the first segment: not a used review round
     if rc == 0 and terminal.get('marker') in {'DONE', 'HANDOFF'}:
         cleanup(cwd, args.name)
     print(f'PROXY_AGENT_DONE rc={rc} type={req.role} model={identity(model)} window={sizing(model)[0]} out={out} log={job["log"]}', flush=True)

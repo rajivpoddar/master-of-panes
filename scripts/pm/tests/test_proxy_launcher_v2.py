@@ -667,6 +667,72 @@ sys.exit({helper_rc})
     assert (tmp_path / 'actions').read_text().splitlines() == (['check'] if helper_rc else ['check', 'reserve'])
 
 
+TOKEN = 'ab' * 16
+
+
+def release_fixture(tmp_path, monkeypatch, *, receipt, started=False, stage_fails=False):
+    """start() with a real review-cap helper stub: records each action and its extra args; returns (start, jobdir, actions)."""
+    brief = tmp_path / 'brief.md'
+    brief.write_text('PR: #101\n')
+    req = Request('hd-proof-qa', 'terra', 1, brief.read_text(), {'PROXY_AGENT_RUN_STATE_DIR': str(tmp_path)})
+    args = parse(['hd-proof-qa', str(brief), '--out', str(tmp_path / 'result.md')], {'PROXY_AGENT_NAME': 'review-lane'})
+    helper = tmp_path / 'proxy-review-cap.py'
+    helper.write_text(f'''import pathlib, sys
+action, role, brief, *extra = sys.argv[1:]
+with pathlib.Path(brief).with_name('actions').open('a') as f: f.write(" ".join([action, *extra]) + "\\n")
+if action == 'reserve': print({TOKEN!r})
+''')
+    monkeypatch.setattr(launcher, 'helper', lambda _: str(helper))
+    monkeypatch.setattr(launcher, 'host_gate', lambda _: None)
+    monkeypatch.setattr(launcher, 'choose', lambda *_: pick('hd-proof-qa', 'terra', meter=Meter(codex=(True, 'ok'))))
+    monkeypatch.setattr(launcher, 'cwd_for', lambda *_: tmp_path)
+    monkeypatch.setattr(launcher, 'agent_doc', lambda *_: brief)
+    monkeypatch.setattr(launcher, 'cleanup', lambda *_: None)
+    jobdir = tmp_path / 'worker-envelope'
+    jobdir.mkdir()
+    monkeypatch.setattr(launcher.tempfile, 'mkdtemp', lambda **_: str(jobdir))
+
+    def fake_state(_args, action, *_a, **_kw):
+        if stage_fails and action == 'start':
+            raise subprocess.CalledProcessError(1, 'run-state start')
+        return SimpleNamespace(returncode=0, stdout='')
+
+    monkeypatch.setattr(launcher, 'state', fake_state)
+    monkeypatch.setattr(launcher, 'capture', lambda command, **_kw: SimpleNamespace(stdout='%7' if command[1] == 'new-window' else ''))
+    original_run = subprocess.run
+    monkeypatch.setattr(launcher.subprocess, 'run', lambda command, **kw: None if command[0] == 'tmux' else original_run(command, **kw))
+    if started:
+        (jobdir / 'runtime-handoff').touch()  # the worker forks its first segment only after touching this
+    (jobdir / 'receipt.json').write_text(json.dumps(receipt))
+    return lambda: launcher.start(args, req, [], []), jobdir, lambda: (tmp_path / 'actions').read_text().splitlines()
+
+
+def test_capacity_refusal_before_any_segment_releases_the_exact_review_reservation(tmp_path, monkeypatch):
+    run, _jobdir, actions = release_fixture(tmp_path, monkeypatch, receipt={'rc': 75, 'marker': '', 'reason': 'capacity-stop'})
+    assert run() == 75
+    assert actions() == ['check', 'reserve', f'release {TOKEN}']
+
+
+def test_capacity_stop_after_a_segment_started_keeps_the_review_reservation(tmp_path, monkeypatch):
+    run, _jobdir, actions = release_fixture(tmp_path, monkeypatch, receipt={'rc': 75, 'marker': '', 'reason': 'capacity-stop'}, started=True)
+    assert run() == 75
+    assert actions() == ['check', 'reserve']
+
+
+@pytest.mark.parametrize('receipt', [{'rc': 0, 'marker': 'DONE', 'reason': ''}, {'rc': 143, 'marker': '', 'reason': 'wall'}])
+def test_non_capacity_terminals_never_release_the_review_reservation(tmp_path, monkeypatch, receipt):
+    run, _jobdir, actions = release_fixture(tmp_path, monkeypatch, receipt=receipt)
+    run()
+    assert actions() == ['check', 'reserve']
+
+
+def test_failure_staging_the_worker_releases_the_review_reservation(tmp_path, monkeypatch):
+    run, _jobdir, actions = release_fixture(tmp_path, monkeypatch, receipt={'rc': 0}, stage_fails=True)
+    with pytest.raises(subprocess.CalledProcessError):
+        run()
+    assert actions() == ['check', 'reserve', f'release {TOKEN}']
+
+
 INTENTS = json.loads(Path(__file__).with_name('proxy-v2-recorded-intents.json').read_text())
 
 
