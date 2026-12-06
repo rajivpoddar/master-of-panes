@@ -26,8 +26,8 @@
 # Stale-ref WAIVER (PM brief 2026-11-25; deadlock: GitHub does not recompute a lagging refs/pull/N/merge, this guard refused it, and --merge-only skips a PR with no
 # conflict and no overlap, so nothing ever rebuilt the ref; rule 62, Rajiv C0ALZJHGE49 thread 1795150401.563959, ts 1795161348.814749: a later main move never
 # invalidates green). A test merge whose parents are not exactly {head, overlap-checked main} is WAIVED, not refused, ONLY when the PR is not CONFLICTING and its
-# changed files do not overlap the files main changed since the ref's main parent (plus the verified-parent and trusted-CI-input conditions of lagging_ref_verify).
-# Receipt: MERGE_REF_RULE rule=stale_merge_ref_waived:no_overlap (also appended to pm-admit-skip.log). Any overlap still REFUSEs stale_merge_ref with the overlap list.
+# changed hunks/symbols do not overlap main's (same rule-62 decision as --merge-only, not a whole-file list) plus the verified-parent and trusted-CI-input conditions of lagging_ref_verify.
+# Receipt: MERGE_REF_RULE rule=stale_merge_ref_waived:no_overlap (also appended to pm-admit-skip.log). Any overlap still REFUSEs stale_merge_ref with the hunk/symbol overlap receipt.
 # CI-input deadlock fix (PM brief 2026-11-26, ladder pel-mwx1mo05-a904f753): a lagging test merge whose main parent M lacks a changed trusted CI input is REFUSED by the
 # guard (exit 3, "trusted CI input changed"), yet --merge-only skipped the same PR on no_conflict_no_overlap and GitHub never rebuilds a lagging ref, so nothing could
 # clear it. --merge-only now runs the guard read-only (ci_input_probe: same deadline-bounded reads, no audit write) on a no-conflict/no-overlap PR and, ONLY when its
@@ -746,8 +746,8 @@ plan_main_merge() {
 #   no push (rule 62/S166). The guard runs before every admission write (label create, label cleanup, priority mirror, activation label).
 # Lagging-ref WAIVER (2026-11-25; Rajiv rule 62/S166, CTO C0ALZJHGE49 thread 1795567441.556059, ts 1795584167.126789): GitHub's test merge can sit on an older
 # main M for minutes to hours while main keeps moving (6 admissions refused on 2026-11-25). A test merge whose parents are NOT exactly {head, overlap-checked
-# main} is still ADMITTED when ALL hold, else it REFUSEs with the overlap list: (a) the PR is not CONFLICTING; (b) the PR's changed files (merge-base..head, taken
-# against BOTH the overlap-checked main and M, unioned) do not overlap the files main changed since M (M..overlap-checked main); (c) one parent is exactly the
+# main} is still ADMITTED when ALL hold, else it REFUSEs with the overlap receipt: (a) the PR is not CONFLICTING; (b) the PR's changed hunks/symbols (merge-base..head, taken
+# against BOTH the overlap-checked main and M, unioned) do not overlap main's since M (M..overlap-checked main); (c) one parent is exactly the
 # reviewed head and the other, M, is a verified ancestor of the overlap-checked main; (d) main changed none of the trusted shared CI inputs that decide WHAT
 # runs for a PR (NARROWED 2026-11-27, Rajiv ts 1795761962.862319: ONLY ci.yml and e2e.yml, the reusable workflows/actions they use, the scripts/ci entrypoints they
 # invoke, the selector/classifier rules and E2E selection config beside them, and EVERY file those workflows read out of a git revision, e.g.
@@ -759,10 +759,10 @@ plan_main_merge() {
 # is UNKNOWN and refuses (fail closed): the helper resolves the FULL operand, including a REV:PATH held in a shell variable or a step env entry, and exits 1 with no
 # stdout for anything it cannot resolve (CTO REVISE of MoP ce4f381b, ts 1795629066.866119: an unresolved variable-held read was skipped and the empty result read as eligible). The ancestry, file and input reads are local git reads under the
 # same deadline (no new GitHub read). The rule that admitted the PR is printed as MERGE_REF_RULE and, for the waiver, appended to pm-admit-skip.log; the waiver's
-# receipt is rule=stale_merge_ref_waived:no_overlap. This is deliberately a whole-file CI evidence boundary, NOT a Rule 62 integration decision.
-# A disjoint same-file edit can preserve the head but still disqualify an older test merge. The trusted-CI-input guard stays independent of hunk ownership.
+# receipt is rule=stale_merge_ref_waived:no_overlap. This is deliberately a CI evidence boundary, NOT a Rule 62 integration decision; the overlap decision is the same hunk/symbol rule-62 decision as --merge-only, not a whole-file list.
+# A shared file with disjoint hunks and no shared symbol is NOT an overlap. The trusted-CI-input guard stays independent of hunk ownership.
 stale_refuse() {
-  echo "REFUSE stale_merge_ref #$PR: $1. Admission needs the PR's test merge built on the overlap-checked main $OVERLAP_MAIN_SHA, or an older ancestor that passes the whole-file and trusted-CI-input checks. This refusal made NO change to the PR. Re-run admission once GitHub refreshes the test merge; if it keeps refusing, report it to the CTO. A shared file alone does not authorize main integration"
+  echo "REFUSE stale_merge_ref #$PR: $1. Admission needs the PR's test merge built on the overlap-checked main $OVERLAP_MAIN_SHA, or an older ancestor that passes the hunk/symbol-overlap and trusted-CI-input checks. This refusal made NO change to the PR. Re-run admission once GitHub refreshes the test merge; if it keeps refusing, report it to the CTO. Changed hunks/symbols alone authorize a main merge, never a waived stale ref"
   exit 3
 }
 # stale_read <cmd...>: ONE read bounded by the remaining deadline. Prints stdout; returns 1 (UNKNOWN) when there is no timeout binary, the
@@ -783,7 +783,7 @@ lag_refuse() {
 # lagging_ref_verify: called only when the merge commit's parents are not exactly {head, overlap-checked main}. Returns 0 (sets MERGE_REF_RULE_LINE and
 # MERGE_REF_LAGGING=1) only when conditions (a)-(d) above hold; every other outcome, including any unreadable or late git read, exits through stale_refuse.
 lagging_ref_verify() {
-  local p lagp="" nh=0 main_base lag_base d_main d_lag d_since pr_files main_files overlap n_pr=0 n_main=0 n_overlap=0 list ci_changed n_ci
+  local p lagp="" nh=0 main_base lag_base d_main d_lag d_since pr_files main_files n_pr=0 n_main=0 list ci_changed n_ci hunk_out hunk_decision
   [ "$MERGEABLE" != CONFLICTING ] || lag_refuse "the PR conflicts with main"
   set -- $STALE_PARENTS
   [ "$#" -eq 2 ] || lag_refuse "the test merge has $# parent(s), not exactly two"
@@ -804,14 +804,15 @@ lagging_ref_verify() {
   d_since=$(stale_read git -C "$MAIN_REPO" -c core.quotePath=true diff --no-renames --name-only "$lagp" "$OVERLAP_MAIN_SHA" --) || lag_refuse "the files main changed since $lagp are $STALE_UNKNOWN"
   pr_files=$(printf '%s\n%s\n' "$d_main" "$d_lag" | sed '/^$/d' | LC_ALL=C sort -u) || lag_refuse "the PR's changed files could not be listed"
   main_files=$(printf '%s\n' "$d_since" | sed '/^$/d' | LC_ALL=C sort -u) || lag_refuse "the files main changed since $lagp could not be listed"
-  overlap=$(LC_ALL=C comm -12 <(printf '%s\n' "$pr_files") <(printf '%s\n' "$main_files")) || lag_refuse "the two file lists could not be compared"
   if [ -n "$pr_files" ]; then n_pr=$(printf '%s\n' "$pr_files" | wc -l | tr -d ' '); fi
   if [ -n "$main_files" ]; then n_main=$(printf '%s\n' "$main_files" | wc -l | tr -d ' '); fi
-  if [ -n "$overlap" ]; then
-    n_overlap=$(printf '%s\n' "$overlap" | wc -l | tr -d ' ')
-    list=$(printf '%s\n' "$overlap" | sed -n '1,20p' | tr '\n' ' ' | sed 's/ $//')
-    [ "$n_overlap" -le 20 ] || list="$list ... (+$((n_overlap - 20)) more)"
-    lag_refuse "overlap: the PR changes $n_overlap file(s) that main also changed since that parent $lagp, so CI did not run against main's version of them: $list"
+  # (c) Changed-hunk/symbol overlap -- the same rule-62 decision as --merge-only (Rajiv ts 1795964694.861379).
+  # A shared file with disjoint hunks is NOT an overlap and must not refuse; anything unreadable fails closed.
+  hunk_out=$(stale_read python3 -I "$SCRIPT_DIR/pm-admit-hunk-overlap.py" --repo "$MAIN_REPO" --base "$main_base" --pr "$HEAD" --main "$OVERLAP_MAIN_SHA" --window 20) ||
+    lag_refuse "the hunk/symbol overlap decision for the head vs $OVERLAP_MAIN_SHA is $STALE_UNKNOWN (or the read failed, timed out or returned past the deadline)"
+  hunk_decision=${hunk_out%% *}
+  if [ "$hunk_decision" != "no_overlap" ]; then
+    lag_refuse "overlap: the PR's changed hunks/symbols overlap main's ($hunk_out), so CI did not run against main's version of them"
   fi
   # (d) A changed trusted CI input is refused even with zero file overlap: the PR's CI ran the selection at M, not main's. The helper prints the changed
   # input paths (empty when none) and exits 1 on any unreadable git state; a late or failed run is UNKNOWN through stale_read.

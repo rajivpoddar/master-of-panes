@@ -406,7 +406,7 @@ echo 'case: --merge-only, every other guard outcome stays the old no-write skip 
 SKIPLOG_N=$(skiplog_lines)
 UPDATE_OK=1 LAG_CI_INPUTS_FAIL=1 LAG_CI_INPUTS_CHANGED="$CI_TWO" run_mo mo_unknown_helper
 assert_mo_skipped mo_unknown_helper
-UPDATE_OK=1 MO_MAIN_FILES='lib/pr.ts\n' LAG_CI_INPUTS_CHANGED="$CI_TWO" run_mo mo_lag_overlap
+UPDATE_OK=1 MO_MAIN_FILES='lib/pr.ts\n' LAG_CI_INPUTS_CHANGED="$CI_TWO" HUNK_STUB='overlap 1 hunk lib/pr.ts:0' run_mo mo_lag_overlap
 assert_mo_skipped mo_lag_overlap
 check 'mo_lag_overlap: refused on overlap before the CI-input check, so the helper was never asked' '! grep -q "^ci-inputs " "$STUB_LOG"'
 UPDATE_OK=1 MO_ANCESTOR=no LAG_CI_INPUTS_CHANGED="$CI_TWO" run_mo mo_not_ancestor
@@ -1067,7 +1067,7 @@ unset STALE_MODE
 # GitHub's test merge can sit on an older main M (STUB_LAG_SHA) while main moves on, which refused every admission on 2026-11-25, and --merge-only skips a PR with
 # no conflict and no overlap, so nothing rebuilt the ref (the deadlock). It is WAIVED (admitted, receipt rule=stale_merge_ref_waived:no_overlap) when the
 # PR is not CONFLICTING, one parent is exactly the reviewed head, M is a verified ancestor of the overlap-checked main (STUB_MAIN_SHA), and the PR's changed
-# files (merge-base..head against BOTH main and M, unioned) do not overlap the files main changed since M. Anything else refuses, with the overlap list.
+# files (merge-base..head against BOTH main and M, unioned) do not overlap main's changed hunks/symbols since M. Anything else refuses, with the overlap receipt.
 # Git side of each case is set inline: LAG_ANCESTOR (is M an ancestor of main), LAG_PR_FILES / LAG_PR_FILES_LAGBASE (PR diff vs main-base / vs M-base),
 # LAG_MAIN_FILES (main's diff M..main), LAG_DIFF_FAIL (that diff is unreadable). STALE_MODE (via LAG_MODE) sets how the merge commit's parents look.
 run_lag() { local name="$1"; shift; STALE_MODE="${LAG_MODE:-lagging}" LAG_CASE=1 run_case "$name" "$@"; }
@@ -1089,24 +1089,24 @@ echo "case: exact main parent - the original rule is unchanged and reported as e
 run_case lag_exact --no-12b-gate --reason 'lagging ref test'
 check 'lag_exact: admitted, MERGE_REF_RULE rule=exact_main_parent, MERGE_REF_VERIFIED unchanged, no lagging audit line' '[ "$RC" = 0 ] && grep -qx "MERGE_REF_RULE rule=exact_main_parent pr=11173 head=$SHA merge=$STUB_FRESH_SHA main=$STUB_MAIN_SHA" <<<"$OUT" && grep -qx "MERGE_REF_VERIFIED pr=11173 head=$SHA main=$STUB_MAIN_SHA merge=$STUB_FRESH_SHA" <<<"$OUT" && [ "$(grep -c "rule=stale_merge_ref_waived:no_overlap" "$T/home/.claude/logs/pm-admit-skip.log")" = 1 ] && ! grep -q "merge-base --is-ancestor $STUB_LAG_SHA" "$STUB_LOG"'
 
-echo "case: lagging merge ref - the PR changes a file main changed since the older parent (overlap vs the main merge-base): REFUSED with the overlap list"
-LAG_ANCESTOR=yes LAG_PR_FILES='lib/shared.ts\nlib/pr.ts\n' LAG_PR_FILES_LAGBASE='lib/pr.ts\n' LAG_MAIN_FILES='lib/main.ts\nlib/shared.ts\n' \
+echo "case: lagging merge ref - the PR's changed hunks/symbols overlap main's (same rule-62 decision as --merge-only): REFUSED with the overlap receipt"
+LAG_ANCESTOR=yes LAG_PR_FILES='lib/shared.ts\nlib/pr.ts\n' LAG_PR_FILES_LAGBASE='lib/pr.ts\n' LAG_MAIN_FILES='lib/main.ts\nlib/shared.ts\n' HUNK_STUB='overlap 1 hunk lib/shared.ts:0' \
   run_lag lag_overlap --no-12b-gate --reason 'lagging ref test'
 assert_stale_refused lag_overlap
-check 'lag_overlap: REFUSE says the lagging-ref rule is not met, names the older parent, the count and exactly the overlapping path' 'grep -q "lagging-ref rule not met: overlap: the PR changes 1 file(s) that main also changed since that parent $STUB_LAG_SHA, so CI did not run against main.s version of them: lib/shared.ts\. Admission needs" <<<"$OUT" && grep -q "has parents \[$SHA $STUB_LAG_SHA\] but must be exactly the reviewed head and the overlap-checked main \[$SHA $STUB_MAIN_SHA\]" <<<"$OUT"'
+check 'lag_overlap: REFUSE says the lagging-ref rule is not met, names the older parent and the overlap receipt' 'grep -q "lagging-ref rule not met: overlap: the PR.s changed hunks/symbols overlap main.s (overlap 1 hunk lib/shared.ts:0), so CI did not run against main.s version of them\. Admission needs" <<<"$OUT" && grep -q "has parents \[$SHA $STUB_LAG_SHA\] but must be exactly the reviewed head and the overlap-checked main \[$SHA $STUB_MAIN_SHA\]" <<<"$OUT"'
 check 'lag_overlap: no MERGE_REF_RULE line, nothing in the lagging audit trail' '! grep -q "^MERGE_REF_RULE" <<<"$OUT" && [ "$(grep -c "rule=stale_merge_ref_waived:no_overlap" "$T/home/.claude/logs/pm-admit-skip.log")" = 1 ]'
 
 echo "case: lagging merge ref - the overlap is only visible against the older merge-base (PR branched before the older parent): REFUSED"
-LAG_ANCESTOR=yes LAG_PR_FILES='lib/pr.ts\n' LAG_PR_FILES_LAGBASE='lib/pr.ts\nlib/shared.ts\n' LAG_MAIN_FILES='lib/shared.ts\n' \
+LAG_ANCESTOR=yes LAG_PR_FILES='lib/pr.ts\n' LAG_PR_FILES_LAGBASE='lib/pr.ts\nlib/shared.ts\n' LAG_MAIN_FILES='lib/shared.ts\n' HUNK_STUB='overlap 1 hunk lib/shared.ts:0' \
   run_lag lag_overlap_lagbase --no-12b-gate --reason 'lagging ref test'
 assert_stale_refused lag_overlap_lagbase
-check 'lag_overlap_lagbase: REFUSE lists the overlapping path found through the older merge-base' 'grep -q "overlap: the PR changes 1 file(s) that main also changed since that parent $STUB_LAG_SHA.*: lib/shared.ts\. Admission needs" <<<"$OUT"'
+check 'lag_overlap_lagbase: REFUSE lists the overlapping path found through the older merge-base' 'grep -q "overlap: the PR.s changed hunks/symbols overlap main.s (overlap 1 hunk lib/shared.ts:0)" <<<"$OUT"'
 
-echo "case: lagging merge ref - a long overlap list is capped at 20 paths with the remainder counted"
-MANY=$(for i in $(seq -w 1 25); do printf 'lib/f%s.ts\\n' "$i"; done)
-LAG_ANCESTOR=yes LAG_PR_FILES="$MANY" LAG_PR_FILES_LAGBASE="$MANY" LAG_MAIN_FILES="$MANY" run_lag lag_overlap_many --no-12b-gate --reason 'lagging ref test'
+echo "case: lagging merge ref - a symbol-overlap receipt is refused and forwarded whole"
+LAG_ANCESTOR=yes LAG_PR_FILES='lib/other.ts\n' LAG_PR_FILES_LAGBASE='lib/other.ts\n' LAG_MAIN_FILES='lib/other.ts\n' HUNK_STUB='overlap 2 symbol lib/other.ts:0@sym=saveDoc,lib/other.ts:1@sym=loadFile' \
+  run_lag lag_overlap_many --no-12b-gate --reason 'lagging ref test'
 assert_stale_refused lag_overlap_many
-check 'lag_overlap_many: 25 overlapping files reported as the first 20 plus (+5 more)' 'grep -q "the PR changes 25 file(s)" <<<"$OUT" && grep -q "lib/f01.ts " <<<"$OUT" && grep -q "lib/f20.ts \.\.\. (+5 more)" <<<"$OUT" && ! grep -q "lib/f21.ts" <<<"$OUT"'
+check 'lag_overlap_many: REFUSE is the hunk-overlap receipt naming the overlap basis and the shared symbols' 'grep -q "the PR.s changed hunks/symbols overlap main.s (overlap 2 symbol lib/other.ts:0@sym=saveDoc,lib/other.ts:1@sym=loadFile)" <<<"$OUT"'
 
 echo "case: lagging merge ref - neither parent is the reviewed head, or the merge has the wrong parent count: REFUSED"
 LAG_MODE=lagging_head_mismatch LAG_ANCESTOR=yes LAG_PR_FILES='lib/pr.ts\n' LAG_MAIN_FILES='lib/main.ts\n' run_lag lag_head_mismatch --no-12b-gate --reason 'lagging ref test'
@@ -1131,7 +1131,7 @@ LAG_ANCESTOR=yes LAG_PR_FILES='lib/pr.ts\n' LAG_PR_FILES_LAGBASE='lib/pr.ts\n' L
   run_lag lag_selector --no-12b-gate --reason 'lagging ref test'
 assert_needs_merge lag_selector
 check 'lag_selector: NEEDS_MAIN_MERGE counts the 1 changed shared CI input (scripts/ci/change_scope.py)' 'grep -qx "NEEDS_MAIN_MERGE pr=11173 reason=ci_input_changed files=1" <<<"$OUT"'
-check 'lag_selector: the overlap check passed first (no overlap message), nothing admitted, no label or PR write, no lagging rule line or audit entry' '! grep -q "overlap: the PR changes" <<<"$OUT" && ! grep -q "^MERGE_REF_RULE" <<<"$OUT" && ! grep -q "^ADMITTED" <<<"$OUT" && ! grep -qE -- "--add-label|--remove-label|label create|pr edit" "$STUB_LOG"'
+check 'lag_selector: the overlap check passed first (no overlap message), nothing admitted, no label or PR write, no lagging rule line or audit entry' '! grep -q "overlap: the PR.s changed hunks/symbols" <<<"$OUT" && ! grep -q "^MERGE_REF_RULE" <<<"$OUT" && ! grep -q "^ADMITTED" <<<"$OUT" && ! grep -qE -- "--add-label|--remove-label|label create|pr edit" "$STUB_LOG"'
 check 'lag_selector: the helper was asked for the range older parent..overlap-checked main' 'grep -q "^ci-inputs -I .*--base $STUB_LAG_SHA --main $STUB_MAIN_SHA" "$STUB_LOG"'
 
 echo "case: lagging merge ref - several shared CI inputs changed: all counted, listed capped at 20 paths with the remainder counted"
@@ -1145,7 +1145,7 @@ LAG_ANCESTOR=yes LAG_PR_FILES='lib/pr.ts\n' LAG_PR_FILES_LAGBASE='lib/pr.ts\n' L
   run_lag lag_durations --no-12b-gate --reason 'lagging ref test'
 assert_needs_merge lag_durations
 check 'lag_durations: NEEDS_MAIN_MERGE counts the 1 changed shared CI input (scripts/ci/unit-shards/durations.json)' 'grep -qx "NEEDS_MAIN_MERGE pr=11173 reason=ci_input_changed files=1" <<<"$OUT"'
-check 'lag_durations: the overlap check passed first, nothing admitted, no label or PR write, no lagging rule line or audit entry' '! grep -q "overlap: the PR changes" <<<"$OUT" && ! grep -q "^MERGE_REF_RULE" <<<"$OUT" && ! grep -q "^ADMITTED" <<<"$OUT" && ! grep -qE -- "--add-label|--remove-label|label create|pr edit" "$STUB_LOG"'
+check 'lag_durations: the overlap check passed first, nothing admitted, no label or PR write, no lagging rule line or audit entry' '! grep -q "overlap: the PR.s changed hunks/symbols" <<<"$OUT" && ! grep -q "^MERGE_REF_RULE" <<<"$OUT" && ! grep -q "^ADMITTED" <<<"$OUT" && ! grep -qE -- "--add-label|--remove-label|label create|pr edit" "$STUB_LOG"'
 
 echo "case: lagging merge ref - main drifted only in unrelated files (no changed CI input): ADMITTED"
 LAG_ANCESTOR=yes LAG_PR_FILES='lib/pr.ts\n' LAG_PR_FILES_LAGBASE='lib/pr.ts\n' LAG_MAIN_FILES='convex/other.ts\napp/page.tsx\nmodal/x.py\n' LAG_CI_INPUTS_CHANGED='' run_lag lag_unrelated --no-12b-gate --reason 'lagging ref test'
@@ -1206,17 +1206,17 @@ run_case lag_exact_no_helper --no-12b-gate --reason 'lagging ref test'
 check 'lag_exact_no_helper: admitted on the exact rule and the helper never ran' '[ "$RC" = 0 ] && grep -q "rule=exact_main_parent" <<<"$OUT" && ! grep -q "^ci-inputs " "$STUB_LOG"'
 
 echo "case: lagging merge ref - an overlap still refuses first (the CI-input helper is not consulted)"
-LAG_ANCESTOR=yes LAG_PR_FILES='lib/shared.ts\n' LAG_PR_FILES_LAGBASE='lib/shared.ts\n' LAG_MAIN_FILES='lib/shared.ts\n' LAG_CI_INPUTS_CHANGED='scripts/ci/change_scope.py\n' run_lag lag_overlap_first --no-12b-gate --reason 'lagging ref test'
+LAG_ANCESTOR=yes LAG_PR_FILES='lib/shared.ts\n' LAG_PR_FILES_LAGBASE='lib/shared.ts\n' LAG_MAIN_FILES='lib/shared.ts\n' LAG_CI_INPUTS_CHANGED='scripts/ci/change_scope.py\n' HUNK_STUB='overlap 1 hunk lib/shared.ts:0' run_lag lag_overlap_first --no-12b-gate --reason 'lagging ref test'
 assert_stale_refused lag_overlap_first
-check 'lag_overlap_first: REFUSE is the overlap message and the helper never ran' 'grep -q "overlap: the PR changes 1 file(s)" <<<"$OUT" && ! grep -q "^ci-inputs " "$STUB_LOG"'
+check 'lag_overlap_first: REFUSE is the overlap message and the helper never ran' 'grep -q "overlap: the PR.s changed hunks/symbols overlap main.s (overlap 1 hunk lib/shared.ts:0)" <<<"$OUT" && ! grep -q "^ci-inputs " "$STUB_LOG"'
 
 echo "case: lagging merge ref - --dry-run previews the verdict without writing or changing its exit code"
 AUDITED_LAG=$(grep -c "rule=stale_merge_ref_waived:no_overlap" "$T/home/.claude/logs/pm-admit-skip.log")
 LAG_ANCESTOR=yes LAG_PR_FILES='lib/pr.ts\n' LAG_PR_FILES_LAGBASE='lib/pr.ts\n' LAG_MAIN_FILES='lib/main.ts\n' run_lag lag_dry --dry-run --no-12b-gate --reason 'lagging ref test'
 check 'lag_dry: DRY RUN merge_ref ELIGIBLE with the lagging rule line, nothing admitted, exit 0' '[ "$RC" = 0 ] && grep -q "^DRY RUN merge_ref: ELIGIBLE" <<<"$OUT" && grep -q "^  MERGE_REF_RULE rule=stale_merge_ref_waived:no_overlap " <<<"$OUT" && grep -q "nothing admitted" <<<"$OUT" && ! grep -q "^ADMITTED" <<<"$OUT"'
 check 'lag_dry: no audit line, no label or PR write' '[ "$(grep -c "rule=stale_merge_ref_waived:no_overlap" "$T/home/.claude/logs/pm-admit-skip.log")" = "$AUDITED_LAG" ] && ! grep -qE -- "--add-label|--remove-label|label create|pr edit|update-branch" "$STUB_LOG"'
-LAG_ANCESTOR=yes LAG_PR_FILES='lib/shared.ts\n' LAG_PR_FILES_LAGBASE='lib/shared.ts\n' LAG_MAIN_FILES='lib/shared.ts\n' run_lag lag_dry_overlap --dry-run --no-12b-gate --reason 'lagging ref test'
-check 'lag_dry_overlap: DRY RUN merge_ref would REFUSE (rc=3) with the overlap list, dry-run exit code unchanged' '[ "$RC" = 0 ] && grep -q "^DRY RUN merge_ref: would REFUSE (rc=3)" <<<"$OUT" && grep -q "^  REFUSE stale_merge_ref #11173: .*overlap: the PR changes 1 file(s).*: lib/shared.ts\. Admission needs" <<<"$OUT"'
+LAG_ANCESTOR=yes LAG_PR_FILES='lib/shared.ts\n' LAG_PR_FILES_LAGBASE='lib/shared.ts\n' LAG_MAIN_FILES='lib/shared.ts\n' HUNK_STUB='overlap 1 hunk lib/shared.ts:0' run_lag lag_dry_overlap --dry-run --no-12b-gate --reason 'lagging ref test'
+check 'lag_dry_overlap: DRY RUN merge_ref would REFUSE (rc=3) with the hunk-overlap receipt, dry-run exit code unchanged' '[ "$RC" = 0 ] && grep -q "^DRY RUN merge_ref: would REFUSE (rc=3)" <<<"$OUT" && grep -q "^  REFUSE stale_merge_ref #11173: .*overlap: the PR.s changed hunks/symbols overlap main.s (overlap 1 hunk lib/shared.ts:0)" <<<"$OUT"'
 LAG_ANCESTOR=yes LAG_PR_FILES='lib/pr.ts\n' LAG_PR_FILES_LAGBASE='lib/pr.ts\n' LAG_MAIN_FILES='scripts/ci/change_scope.py\n' LAG_CI_INPUTS_CHANGED='scripts/ci/change_scope.py\n' run_lag lag_dry_selector --dry-run --no-12b-gate --reason 'lagging ref test'
 check 'lag_dry_selector: DRY RUN merge_ref would REFUSE (rc=3) naming the changed selector, dry-run exit code unchanged' '[ "$RC" = 0 ] && grep -q "^DRY RUN merge_ref: would REFUSE (rc=3)" <<<"$OUT" && grep -q "^  REFUSE stale_merge_ref #11173: .*trusted CI input changed: .*: scripts/ci/change_scope.py\. Admission needs" <<<"$OUT"'
 LAG_ANCESTOR=yes LAG_PR_FILES='lib/pr.ts\n' LAG_PR_FILES_LAGBASE='lib/pr.ts\n' LAG_MAIN_FILES='scripts/ci/unit-shards/durations.json\n' LAG_CI_INPUTS_CHANGED='scripts/ci/unit-shards/durations.json\n' run_lag lag_dry_durations --dry-run --no-12b-gate --reason 'lagging ref test'
@@ -1279,9 +1279,9 @@ check 'lag_real_mixed: exactly 1 changed input (the entrypoint); perf.yml is not
 
 echo "case: CI-input guard (real helper) - the PR overlapping a main file still refuses first (rule 62 overlap), the helper is not consulted"
 mk_pr_inputs_repo overlap; real_main_change .github/workflows/perf.yml lib/other.ts
-PRF='lib/other.ts\n' real_lag lag_real_overlap '.github/workflows/perf.yml\nlib/other.ts\n'
+PRF='lib/other.ts\n' HUNK_STUB='overlap 1 hunk lib/other.ts:0' real_lag lag_real_overlap '.github/workflows/perf.yml\nlib/other.ts\n'
 assert_stale_refused lag_real_overlap
-check 'lag_real_overlap: REFUSE is the overlap message naming lib/other.ts, and the helper never ran' 'grep -q "overlap: the PR changes 1 file(s)" <<<"$OUT" && grep -q "lib/other.ts" <<<"$OUT" && ! grep -q "^ci-inputs " "$STUB_LOG"'
+check 'lag_real_overlap: REFUSE is the hunk-overlap receipt naming lib/other.ts, and the helper never ran' 'grep -q "overlap: the PR.s changed hunks/symbols overlap main.s (overlap 1 hunk lib/other.ts:0)" <<<"$OUT" && grep -q "lib/other.ts" <<<"$OUT" && ! grep -q "^ci-inputs " "$STUB_LOG"'
 
 echo "case: --merge-only (real helper) - a perf.yml-only main delta is skipped (rule 62), a ci.yml change merges main (the lane path is --merge-only)"
 mk_pr_inputs_repo mo_perf; real_main_change .github/workflows/perf.yml

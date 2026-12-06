@@ -531,7 +531,7 @@
       "dependency_status": "closed",
       "mode": 493,
       "ownership_class": "shared-ci-admission",
-      "sha256": "6803a5504ea90345a28ac19f1b035687d28cf0cd3fc40844b9a5aa7e4bc47766",
+      "sha256": "25a7d4cabbb838a296956a860218646621193e9a0dc9e2485ecd9147e4298afc",
       "source_path": "claude/scripts/ci/pm-admit-ci.sh"
     },
     {
@@ -576,7 +576,7 @@
       "dependency_status": "closed",
       "mode": 493,
       "ownership_class": "shared-ci-admission",
-      "sha256": "6e799a36945b000d2f474d719861c482b5c2442ac55a3164d2ecfeac35dcdd7c",
+      "sha256": "cc22dfd0b8781ba73ec07be584738ca3053e51d3b81f4f84d82acd60c7791345",
       "source_path": "claude/scripts/ci/tests/test-pm-admit-ci.sh"
     },
     {
