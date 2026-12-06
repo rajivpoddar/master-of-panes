@@ -265,6 +265,7 @@ class Lane:
         self.job, self.jobfile = job, jobfile
         self.out, self.jsonl, self.log = (Path(job[k]) for k in ('out', 'jsonl', 'log'))
         self.stopping = threading.Event()
+        self._segment_forked = False
         self.stop_reason = ''
         self.stop_settled = False
         self.children = []
@@ -468,6 +469,7 @@ class Lane:
             subprocess.Popen([*PY, helper('proxy-run-state.py'), 'running', '--name', j['name'], '--token', j['token'],
                               '--wait-s', self.env.get('PROXY_AGENT_RUNNING_WAIT_S', '180')], stdin=subprocess.DEVNULL,
                              stdout=subprocess.DEVNULL, stderr=log, env=self.env, start_new_session=True)
+        self._segment_forked = True  # the fork boundary: runtime-handoff must exist iff a segment began
         done = threading.Event() if self.harness is not None else None
         try:
             with prompt.open('rb') as inputf:
@@ -676,7 +678,8 @@ class Lane:
         # A single opt-in worker's exit must not opt in the entire Ready Pool;
         # queued candidate rows carry their own launcher version in their intent.
         env.pop('PROXY_LAUNCHER_V2', None)
-        self.jobfile.with_name('runtime-handoff').touch()  # stop custody may also outlive the worker
+        if self._segment_forked:
+            self.jobfile.with_name('runtime-handoff').touch()  # stop custody may also outlive the worker
         if self.survivors:
             # Clean custody only when no owned process remains. No stop settlement and no receipt: the launcher keeps
             # the name occupied as unknown custody and never removes the worktree under a live tool.
