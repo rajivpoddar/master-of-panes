@@ -22,6 +22,8 @@ spec.loader.exec_module(fence)
     'scp user@localhost:/tmp/a /tmp/b', 'sftp [::1]', 'true && ssh localhost',
     'ssh remote true\nssh localhost', "bash -c 'ssh localhost'",
     'ssh -Z localhost', "ssh 'localhost",
+    'ssh -o ProxyCommand=x host',
+    'ssh 127.0.0.1',
 ])
 def test_refused(command):
     assert fence.blocked(command)
@@ -36,6 +38,15 @@ def test_refused(command):
     'scp remote:/tmp/a /tmp/b', 'sftp remote',
 ])
 def test_allowed(command):
+    assert not fence.blocked(command)
+
+
+@pytest.mark.parametrize('command', [
+    '/private/tmp/x/tools/shadow-install.sh --host 78.46.17.59 --key /Users/rajiv/.ssh/id_ed25519_mac_runner --phase secrets --dry-run --secrets-map /tmp/m.txt',
+    "/Users/rajiv/.claude/scripts/message-pm.sh 'BLOCKED: SSH fence refused'",
+    'git -C /private/tmp/x/.ssh/y status',
+])
+def test_allowed_dot_ssh_path_arguments(command):
     assert not fence.blocked(command)
 
 

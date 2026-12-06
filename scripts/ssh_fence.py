@@ -73,6 +73,17 @@ def check_argv(args, tool):
     return False
 
 
+def is_nested_command(word):
+    try:
+        lexer = shlex.shlex(word, posix=True, punctuation_chars=';&|()\n')
+        lexer.whitespace_split = True
+        lexer.whitespace = lexer.whitespace.replace('\n', '')
+        lexer.commenters = ''
+        return list(lexer) != [word]
+    except ValueError:
+        return True
+
+
 def blocked(command, depth=0):
     if depth > 8:
         return bool(re.search(r'\b(?:ssh|scp|sftp)\b', command))
@@ -102,7 +113,7 @@ def blocked(command, depth=0):
         else:
             # Shell -c strings (and other nested command strings) are tokenized too.
             for word in group:
-                if re.search(r'\b(?:ssh|scp|sftp)\b', word) and blocked(word, depth + 1):
+                if re.search(r'\b(?:ssh|scp|sftp)\b', word) and is_nested_command(word) and blocked(word, depth + 1):
                     return True
     return False
 
