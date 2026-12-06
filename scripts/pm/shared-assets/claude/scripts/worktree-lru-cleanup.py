@@ -1323,20 +1323,120 @@ def self_test_self_check():
     print('self-check tests OK')
 
 
+def self_test_proxy_liveness():
+    """Manifest-less run dirs: live (tmux window or process) keeps its scope, dead is ignored, unknown fails closed."""
+    global process_refs_text, tmux_window_names, LOG
+    saved = process_refs_text, tmux_window_names, LOG
+    state = rp(tempfile.mkdtemp(prefix='wtlru-live-'))
+    LOG = os.path.join(state, 'test.log')  # the SKIP lines these cases provoke are not run history
+    prev_env = os.environ.get('PROXY_AGENT_RUN_STATE_DIR')
+    os.environ['PROXY_AGENT_RUN_STATE_DIR'] = state
+    import uuid
+    tag = uuid.uuid4().hex[:12]  # random per run: the transcript scan must not find these paths in any recorded text
+    cand, other = f'/private/tmp/wtlru-live-{tag}-cand', f'/private/tmp/wtlru-live-{tag}-other'
+    later = time.time() + 3600  # run dirs cannot be back-dated (birth time), so age the clock instead: past PROXY_RUN_MANIFEST_GRACE_S
+
+    def mk(name, cwd=None, launch=True):
+        d = Path(state) / name
+        (d / 'active').mkdir(parents=True)
+        (d / 'active' / 'token').write_text('t')
+        if launch:
+            (d / 'active' / 'launch.json').write_text(json.dumps({'name': name, 'cwd': cwd}))
+
+    def drop(name):
+        shutil.rmtree(Path(state) / name)
+
+    def probe(windows=(), ps='', ps_error=False, tmux_error=False):
+        def fake_tmux(max_age_s=30):
+            if tmux_error:
+                raise OSError('tmux unavailable')
+            return set(windows)
+        def fake_ps():
+            if ps_error:
+                raise subprocess.SubprocessError('ps failed')
+            return ps
+        globals()['tmux_window_names'], globals()['process_refs_text'] = fake_tmux, fake_ps
+        _PS_CACHE['at'] = 0.0  # recent_process_refs_text must re-read the fake
+
+    def ref(path=cand):
+        _GRACE_LOGGED.clear()
+        return live_proxy_reference(path, later)
+
+    try:
+        # dead: no pane, no process (another run's name in ps is only a prefix of ours and must not count)
+        mk('proxy-t-1', other)
+        probe(ps='claude --name proxy-t-10 --model x')
+        assert ref() is False, 'dead manifest-less run must not veto'
+        drop('proxy-t-1')
+        # live via tmux window: its launch scope decides
+        mk('proxy-t-2', other)
+        probe(windows={'px-t-2'})
+        assert ref() is False, 'live run scoped elsewhere must not veto this candidate'
+        drop('proxy-t-2')
+        mk('proxy-t-3', cand + '/sub')
+        probe(windows={'px-t-3'})
+        assert ref() is True, 'live run whose launch cwd is inside the candidate must veto'
+        drop('proxy-t-3')
+        # live via a process argv
+        mk('proxy-t-4', cand)
+        probe(ps='/bin/bash -c PROXY_AGENT_NAME=proxy-t-4 proxy-agent.sh')
+        assert ref() is True, 'process-live run scoped to the candidate must veto'
+        drop('proxy-t-4')
+        # live but no launch record: scope unknown, keep the candidate
+        mk('proxy-t-5', launch=False)
+        probe(windows={'px-t-5'})
+        assert ref() is True, 'live run without launch record must veto'
+        drop('proxy-t-5')
+        # live with a corrupt launch record: fail closed
+        mk('proxy-t-6', None)
+        probe(windows={'px-t-6'})
+        assert ref() is True, 'live run with unreadable scope must fail closed'
+        drop('proxy-t-6')
+        # unknown: tmux or ps cannot be read -> fail closed even for a run that would be dead
+        mk('proxy-t-7', other)
+        probe(tmux_error=True)
+        assert ref() is True, 'tmux failure must fail closed'
+        probe(ps_error=True)
+        assert ref() is True, 'ps failure must fail closed'
+        probe()
+        assert ref() is False, 'once readable and nothing lives, the run is dead'
+        drop('proxy-t-7')
+        # a run WITH a manifest is unchanged: cwd decides
+        mk('proxy-t-8', other)
+        (Path(state) / 'proxy-t-8' / 'manifest.json').write_text(json.dumps({'cwd': cand}))
+        probe()
+        assert ref() is True, 'manifested run scoped to the candidate must veto'
+        print('SELF-TEST proxy-liveness PASS (dead ignored, live tmux/process scoped by launch cwd, no/invalid launch record kept, tmux/ps failure fail-closed, manifest path unchanged)')
+    finally:
+        process_refs_text, tmux_window_names, LOG = saved
+        _PS_CACHE['at'] = 0.0
+        if prev_env is None:
+            os.environ.pop('PROXY_AGENT_RUN_STATE_DIR', None)
+        else:
+            os.environ['PROXY_AGENT_RUN_STATE_DIR'] = prev_env
+        shutil.rmtree(state, ignore_errors=True)
+
+
 def self_test():
-    global LOG
-    tmp = rp(tempfile.mkdtemp(prefix="wtlru-test-"))
+    global LOG, PROJECTS
+    tmp = rp(tempfile.mkdtemp(prefix="wtlru-test-", dir="/private/tmp"))  # allowed root: worktrees must be direct /private/tmp children
     LOG = os.path.join(tmp, "test.log")
+    # Fixture isolation: proxy run-state must not see this host's real runs.
+    os.environ["PROXY_AGENT_RUN_STATE_DIR"] = os.path.join(tmp, "proxy-state"); os.makedirs(os.environ["PROXY_AGENT_RUN_STATE_DIR"])
+    wt_dirs = []
     def sh(*a, cwd=None):
         subprocess.run(a, cwd=cwd, check=True, capture_output=True)
     remote = os.path.join(tmp, "remote.git"); sh("git", "init", "--bare", "-b", "main", remote)
-    repo = os.path.join(tmp, "repo"); sh("git", "clone", remote, repo)
+    # The fixture repo lives where known_repos() looks (PROJECTS/heydonna-app), so remove() recognizes it as the registered worktrees' owner.
+    PROJECTS = os.path.join(tmp, "projects"); os.makedirs(PROJECTS)
+    repo = os.path.join(PROJECTS, "heydonna-app"); sh("git", "clone", remote, repo)
     env = ["-c", "user.email=t@t", "-c", "user.name=t"]
     open(os.path.join(repo, "a"), "w").write("1")
     sh("git", "add", "a", cwd=repo); sh("git", *env, "commit", "-m", "init", cwd=repo); sh("git", "push", "origin", "main", cwd=repo)
     names = {}
     for n in ("clean", "dirty", "unpushed", "inuse", "recent"):
-        p = os.path.join(tmp, f"wt-{n}")
+        p = f"{tmp}-wt-{n}"  # sibling of tmp: a direct child of /private/tmp
+        wt_dirs.append(p)
         sh("git", "worktree", "add", "-b", f"b-{n}", p, cwd=repo)
         names[n] = rp(p)
     open(os.path.join(names["dirty"], "x"), "w").write("x")
@@ -1346,6 +1446,9 @@ def self_test():
     def age(p):
         for q in (p, os.path.join(p, ".git")):
             os.utime(q, (old, old))
+        for r_, ds, fs in os.walk(p):  # remove() re-scans the whole tree (tree_scan); checked-out files must be old too
+            for x in ds + fs:
+                os.utime(os.path.join(r_, x), (old, old), follow_symlinks=False)
         gd = open(os.path.join(p, ".git")).read().split(":", 1)[1].strip()
         for n in ("HEAD", "index"):
             if os.path.exists(os.path.join(gd, n)):
@@ -1353,7 +1456,7 @@ def self_test():
     for n in ("clean", "dirty", "unpushed", "inuse"):
         age(names[n])
     # git status ops may touch index; re-age after checks is unnecessary since we age last
-    holder = subprocess.Popen(["sleep", "60"], cwd=names["inuse"])
+    holder = subprocess.Popen(["sleep", "900"], cwd=names["inuse"])
     time.sleep(0.5)
     try:
         found, mains = discover([rp(repo)], False)
@@ -1370,8 +1473,9 @@ def self_test():
             assert os.path.exists(names[n]), n
         # ---- phase 2 sweep ----
         sw = os.path.join(tmp, "sw"); os.makedirs(sw)
+        swc = os.path.join(tmp, CLAUDE_TMP_NAME); os.makedirs(swc)  # clones are only swept as direct children of <root>/claude-501
         def mk_clone(n):
-            d = os.path.join(sw, n); sh("git", "clone", remote, d); return d
+            d = os.path.join(swc, n); sh("git", "clone", remote, d); return d
         def big(d, name="blob.bin", mb=2):
             open(os.path.join(d, name), "wb").write(b"\0" * mb * 1024 * 1024)
         cases = {}
@@ -1400,12 +1504,12 @@ def self_test():
                     try: os.utime(os.path.join(r_, x), (old3, old3), follow_symlinks=False)
                     except OSError: pass
             os.utime(d, (old3, old3))
-        holder2 = subprocess.Popen(["sleep", "60"], cwd=cases["ng-inuse"]); time.sleep(0.5)
+        holder2 = subprocess.Popen(["sleep", "900"], cwd=cases["ng-inuse"]); time.sleep(0.5)
         try:
-            dry = sweep(False, [sw + "/*"], root=tmp, free_target=2.0, min_bytes=1024 * 1024)
+            dry = sweep(False, [sw + "/*", swc + "/*"], root=tmp, free_target=2.0, min_bytes=1024 * 1024)
             assert sorted(dry) == sorted([cases["clone-clean"], cases["ng-big"], cases["ng-nested-clean"], cases["ng-small"]]), dry
             assert all(os.path.exists(c) for c in cases.values()), "dry-run must not delete"
-            done = sweep(True, [sw + "/*"], root=tmp, free_target=2.0, min_bytes=1024 * 1024)
+            done = sweep(True, [sw + "/*", swc + "/*"], root=tmp, free_target=2.0, min_bytes=1024 * 1024)
             assert sorted(done) == sorted(dry), done
             for n, d in cases.items():
                 assert os.path.exists(d) == (d not in done), f"{n}: exists={os.path.exists(d)}"
@@ -1416,6 +1520,7 @@ def self_test():
     finally:
         holder.kill()
         shutil.rmtree(tmp, ignore_errors=True)
+        for p in wt_dirs: shutil.rmtree(p, ignore_errors=True)
 
 
 # Rajiv C0ALZJHGE49 ts 1793009490.807589: generated remote artifacts never go to Trash.
@@ -2697,6 +2802,60 @@ def proxy_run_dir_age_s(run_dir, now):
     return min(ages), max(ages)
 
 
+_TMUX_CACHE = {'at': 0.0, 'names': set()}
+
+
+def tmux_window_names(max_age_s=30):
+    """Names of every tmux window (cached briefly: one tmux call per scan, not per candidate). No tmux server is a normal state (empty
+    set); a missing/failed/timed-out tmux is not, and raises OSError so the caller fails closed."""
+    now = time.time()
+    if now - _TMUX_CACHE['at'] <= max_age_s:
+        return _TMUX_CACHE['names']
+    try:
+        r = subprocess.run(['tmux', 'list-windows', '-a', '-F', '#{window_name}'],
+                           capture_output=True, text=True, errors='replace', timeout=30)
+    except subprocess.TimeoutExpired as exc:
+        raise OSError('tmux list-windows timed out') from exc
+    if r.returncode != 0:
+        if 'no server running' not in r.stderr.lower() and 'no sessions' not in r.stderr.lower():
+            raise OSError(f'tmux list-windows rc={r.returncode}')
+        names = set()
+    else:
+        names = set(r.stdout.splitlines())
+    _TMUX_CACHE['names'], _TMUX_CACHE['at'] = names, now
+    return names
+
+
+def manifestless_run_liveness(name):
+    """'live' when a tmux window (launcher names it px-<name without proxy->) or a process argv names the run, else 'dead'. 2026-12-06
+    (PM): a queued launch has active/launch.json but no manifest.json, and one such dir (proxy-pm-15407abi3, queued two days earlier,
+    never started) failed live_proxy_reference closed for all 3630 candidates. Cannot tell (tmux or ps failed) raises OSError: fail closed."""
+    window = 'px-' + (name[len('proxy-'):] if name.startswith('proxy-') else name)
+    if window in tmux_window_names():
+        return 'live'
+    try:
+        ps_text = recent_process_refs_text()
+    except subprocess.SubprocessError as exc:
+        raise OSError('ps failed') from exc
+    if re.search(r'(?<![\w.-])' + re.escape(name) + r'(?![\w.-])', ps_text):
+        return 'live'
+    return 'dead'
+
+
+def launch_scope_cwd(run_dir):
+    """cwd named by a live manifest-less run's active/launch.json, or None when there is no launch record. An unreadable or invalid
+    record raises ValueError (fail closed)."""
+    try:
+        raw = (run_dir / 'active' / 'launch.json').read_text(encoding='utf-8')
+    except FileNotFoundError:
+        return None
+    spec = json.loads(raw)
+    if (not isinstance(spec, dict) or spec.get('name') != run_dir.name
+            or not isinstance(spec.get('cwd'), str) or not os.path.isabs(spec['cwd'])):
+        raise ValueError('launch scope unavailable')
+    return spec['cwd']
+
+
 def live_proxy_reference(path, now=None):
     """Fail closed when recent proxy transcripts or active run-state name this worktree. One exception (PM 2026-11-20): an active run
     dir with NO manifest.json yet is ignored while it is under PROXY_RUN_MANIFEST_GRACE_S old, and only after the transcript scan
@@ -2734,7 +2893,16 @@ def live_proxy_reference(path, now=None):
                         _GRACE_LOGGED.add(str(run_dir))
                         log(f'PROXY-RUN-STATE ignoring stale launch lock {run_dir.name} age={youngest/3600:.1f}h (no manifest, active/ holds only its token, no live process names it)', echo=False)
                     continue
-                raise
+                if manifestless_run_liveness(run_dir.name) == 'dead':
+                    if str(run_dir) not in _GRACE_LOGGED:
+                        _GRACE_LOGGED.add(str(run_dir))
+                        log(f'PROXY-RUN-STATE ignoring dead manifest-less run dir {run_dir.name} (no tmux window, no process names it)', echo=False)
+                    continue
+                # Live but not yet manifested: its launch record is the only scope. No readable record = scope unknown = keep the candidate.
+                cwd = launch_scope_cwd(run_dir)
+                if cwd is None or cwd == path or cwd.startswith(path + os.sep):
+                    return True
+                continue
             data = json.loads(raw)
             if not isinstance(data, dict):
                 raise ValueError('manifest is not an object')
@@ -4147,7 +4315,7 @@ def main():
     if a.apply and a.dry_run:
         ap.error("--apply and --dry-run are mutually exclusive")
     if a.self_test:
-        self_test_self_check(); self_test(); return
+        self_test_self_check(); self_test_proxy_liveness(); self_test(); return
     if a.self_check:
         self_check(dry_run=a.no_post); return
     import fcntl
