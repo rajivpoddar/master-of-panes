@@ -1278,9 +1278,8 @@ def start(args, req, argv, handoff):
                 note('WARN reason=worker_reconcile_incomplete')
         if not reconcile_reservation(reservation, args.token, released, None if released else job_dir):
             note('WARN reason=worker_reconcile_incomplete')
-        # A runtime-handoff-free lane is proven never to have started a segment: release its reservation.
-        if not evidence:
-            release_unstarted_review(args, receipt, job_dir)
+        if released:
+            release_unstarted_review(args, receipt, job_dir)  # worker proven dead; kept if a segment ever started
         if evidence:
             # A worker that is running is a started lane, not a failed launch; a false failure invites a duplicate relaunch.
             report_started(args, job_dir, evidence, outcome, type=req.role, model=identity(model), out=out, log=job['log'])

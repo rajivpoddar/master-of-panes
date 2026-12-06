@@ -273,3 +273,53 @@ def test_dead_or_unknown_lane_name_is_not_refused(h, monkeypatch):
     assert launcher.lane_running('proxy-lane-a', h.env) == ''
     _custody(h.tmp, pid=2 ** 22 + 12345)
     assert launcher.lane_running('proxy-lane-a', h.env) == ''
+
+
+def _review_calls(h, monkeypatch):
+    """Records review-cap calls; `reserve` hands back a token so start() holds a real reservation to keep or release."""
+    calls = []
+
+    def review(_args, action, *extra):
+        if action != 'check':  # the pre-launch cap check is not a reservation event
+            calls.append((action, *extra))
+        return 'rcpt' if action == 'reserve' else ''
+    monkeypatch.setattr(launcher, 'review', review)
+    return calls
+
+
+def test_unknown_custody_keeps_the_review_reservation(h, monkeypatch, capsys):
+    """No receipt and no proof the worker is dead (custody retained, rc 76): the review round must stay counted."""
+    calls = _review_calls(h, monkeypatch)
+    h.panes = None  # tmux blind, worker.lock unheld, no receipt
+    assert launcher.start(h.args, h.req, [], []) == launcher.UNKNOWN_CUSTODY_RC == 76
+    assert 'custody=retained' in capsys.readouterr().err
+    assert calls == [('reserve',)] and 'abandon' not in h.states
+
+
+def test_live_worker_keeps_the_review_reservation(h, worker, monkeypatch):
+    calls = _review_calls(h, monkeypatch)
+    h.panes = None
+    assert launcher.start(h.args, h.req, [], []) == 0  # STARTED on lock evidence: a started lane keeps its round
+    assert calls == [('reserve',)]
+
+
+def test_proven_dead_worker_releases_the_review_reservation(h, monkeypatch):
+    calls = _review_calls(h, monkeypatch)
+    h.panes = []  # pane gone, no lock, no receipt, abandon succeeds: definitive pre-receipt exit
+    assert launcher.start(h.args, h.req, [], []) == 2
+    assert calls == [('reserve',), ('release', 'rcpt')] and 'abandon' in h.states
+
+
+def test_capacity_stop_receipt_releases_the_review_reservation(h, monkeypatch):
+    calls = _review_calls(h, monkeypatch)
+    monkeypatch.setattr(launcher, 'await_worker', lambda *_a: ({'rc': 75, 'reason': 'capacity-stop'}, ''))
+    assert launcher.start(h.args, h.req, [], []) == 75  # refused before the first segment: no runtime-handoff
+    assert calls == [('reserve',), ('release', 'rcpt')]
+
+
+def test_capacity_stop_after_a_forked_segment_keeps_the_review_reservation(h, monkeypatch):
+    calls = _review_calls(h, monkeypatch)
+    (h.jobdir / 'runtime-handoff').write_text('')
+    monkeypatch.setattr(launcher, 'await_worker', lambda *_a: ({'rc': 75, 'reason': 'capacity-stop'}, ''))
+    assert launcher.start(h.args, h.req, [], []) == 75
+    assert calls == [('reserve',)]

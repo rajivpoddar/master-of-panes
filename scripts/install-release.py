@@ -65,6 +65,52 @@ def file_record(path: Path, relative: str) -> dict[str, Any]:
     return {"path": relative, "kind": "file", "mode": mode, "sha256": sha256(path)}
 
 
+WRITE_BITS = 0o222
+
+
+def _release_mode(mode: int) -> int:
+    """A staged release is locked read-only, so release-side mode checks ignore the write bits."""
+    return mode & ~WRITE_BITS
+
+
+def _same_release_record(observed: dict[str, Any], expected: dict[str, Any]) -> bool:
+    def normalized(record: dict[str, Any]) -> dict[str, Any]:
+        return {**record, "mode": _release_mode(record["mode"])} if isinstance(record.get("mode"), int) else record
+    return normalized(observed) == normalized(expected)
+
+
+def _chmod_tree(root: Path, *, clear: int = 0, add: int = 0) -> None:
+    """Clear or add permission bits on every non-symlink entry under root (children before their directory)."""
+    def change(path: str) -> None:
+        mode = stat.S_IMODE(os.lstat(path).st_mode)
+        os.chmod(path, (mode & ~clear) | add)
+    if add:  # a directory must be writable/searchable before its children can be reached or removed
+        if not os.path.islink(root):
+            change(str(root))
+        for directory, subdirectories, files in os.walk(root, followlinks=False):
+            for name in [*subdirectories, *files]:
+                full = os.path.join(directory, name)
+                if not os.path.islink(full):
+                    change(full)
+        return
+    for directory, subdirectories, files in os.walk(root, topdown=False, followlinks=False):
+        for name in files:
+            full = os.path.join(directory, name)
+            if not os.path.islink(full):
+                change(full)
+        change(directory)
+
+
+def lock_release(release_dir: Path) -> None:
+    """Make a staged release read-only (chmod -R a-w) so no lane can mutate a live release in place."""
+    _chmod_tree(release_dir, clear=WRITE_BITS)
+
+
+def unlock_release(release_dir: Path) -> None:
+    """Restore owner write so a locked release can be deleted (prune-releases)."""
+    _chmod_tree(release_dir, add=0o200)
+
+
 def _safe_relative(value: str) -> Path:
     candidate = Path(value)
     if candidate.is_absolute() or ".." in candidate.parts or any(part in PROTECTED_NAMES for part in candidate.parts):
@@ -137,11 +183,11 @@ def _verify_required_runtime_files(root: Path, records: Iterable[dict[str, Any]]
         if not path.is_file() or path.is_symlink():
             raise InstallerError(f"required runtime file is missing or unsafe: {path}")
         observed = file_record(path, relative)
-        if observed["mode"] != expected_mode:
+        if _release_mode(observed["mode"]) != _release_mode(expected_mode):
             raise InstallerError(
                 f"required runtime file mode mismatch: {path} expected={oct(expected_mode)} actual={oct(observed['mode'])}"
             )
-        if records is not None and indexed.get(relative) != observed:
+        if records is not None and not _same_release_record(observed, indexed.get(relative) or {}):
             raise InstallerError(f"required runtime file is absent from release manifest: {path}")
 
 
@@ -291,6 +337,7 @@ def stage_release(
         _write_json(temporary / MANIFEST, manifest)
         os.replace(temporary, release_dir)
         temporary = Path()
+        lock_release(release_dir)
         return {"status": "STAGED", "release_dir": str(release_dir), "manifest": manifest}
     finally:
         if temporary != Path() and temporary.exists():
@@ -322,7 +369,7 @@ def verify_staged(*, repo: Path, release_dir: Path, candidate: str) -> dict[str,
         if not (path.exists() or path.is_symlink()):
             raise InstallerError(f"staged file missing: {path}")
         observed = file_record(path, record["path"])
-        if observed != record:
+        if not _same_release_record(observed, record):
             raise InstallerError(f"staged digest/mode/link mismatch: {path}")
     return manifest
 
@@ -445,7 +492,7 @@ def _load_shared_manifest(release_dir: Path) -> dict[str, Any]:
             raise InstallerError(f"invalid shared asset mode: {target}")
         if len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest):
             raise InstallerError(f"invalid shared asset digest: {target}")
-        if sha256(source_path) != digest or stat.S_IMODE(source_path.stat().st_mode) != mode:
+        if sha256(source_path) != digest or _release_mode(stat.S_IMODE(source_path.stat().st_mode)) != _release_mode(mode):
             raise InstallerError(f"shared asset source digest/mode mismatch: {source}")
         if entry.get("dependency_status") != "closed" or entry.get("dependencies") != []:
             raise InstallerError(f"shared asset dependency closure is unresolved: {source}")
@@ -484,7 +531,7 @@ def _load_shared_manifest(release_dir: Path) -> dict[str, Any]:
             raise InstallerError(f"invalid rollback compatibility preimage modes: {target}")
         if len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest):
             raise InstallerError(f"invalid rollback compatibility digest: {target}")
-        if sha256(source_path) != digest or stat.S_IMODE(source_path.stat().st_mode) != mode:
+        if sha256(source_path) != digest or _release_mode(stat.S_IMODE(source_path.stat().st_mode)) != _release_mode(mode):
             raise InstallerError(f"rollback compatibility source digest/mode mismatch: {source}")
     inventory = manifest.get("inventory")
     if not isinstance(inventory, dict) or inventory.get("selected_count") != len(entries):
@@ -2293,6 +2340,10 @@ def prune_inactive_releases(
         if same or child.parent.resolve() != root.resolve() or child.name != name:
             keep(child, "active-reresolve" if same else "path-changed")
             continue
+        try:
+            unlock_release(child)  # staged releases are read-only; rm cannot remove entries of a non-writable directory
+        except OSError:
+            pass  # rm below reports the failure
         proc = subprocess.run(["/bin/rm", "-rf", "--", str(child)], capture_output=True, text=True, timeout=900)
         if child.exists() or proc.returncode != 0:
             keep(child, "rm-failed")
