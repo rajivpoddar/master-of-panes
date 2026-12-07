@@ -61,6 +61,11 @@ if [[ -n "${PROXY_AGENT_STOP_LOG:-}" && -s "${PROXY_AGENT_STOP_LOG}.disk_low" ]]
   stop_why="$(cut -d' ' -f2,3 "${PROXY_AGENT_STOP_LOG}.disk_low" 2>/dev/null) action=stopped_wip_preserved"
   [[ -n "$reason" ]] || reason=disk_low
 fi
+# GitHub rate-limit stop (7 Dec 2026: the shared token hit 0 and lanes ended as a generic BLOCKED that PM read as a stall/ban).
+# Look only at the tail of the lane's final output; tag it so PM waits for the reset instead of escalating or changing model.
+if [[ -z "$reason" && -f "$out" ]] && tail -c 65536 "$out" 2>/dev/null | grep -qiF 'API rate limit exceeded'; then
+  reason=github_rate_limited
+fi
 details="$(python3 -I "$HOME/.claude/scripts/proxy-observe.py" --stop-info "${PROXY_AGENT_STOP_JSONL:-}" 2>/dev/null)" || details='elapsed_seconds=UNKNOWN last_pushed_head=UNKNOWN'
 fi
 message="PROXY_STOP name=$name rc=$rc out=$out ${details:+$details }$display${frag:+ $frag}"
@@ -77,9 +82,10 @@ fi
 # Automatic rung escalation (Rajiv D0AMF0XE6TS ts 1794641763.847759). Fail open: a helper failure leaves the stop message unchanged.
 # Runs before `finish`, so the writer fence sees this run as still live and excludes its own name. A disk_low stop is excluded:
 # relaunching a lane on a higher rung while / is still below the threshold would immediately refill the disk.
+# A github_rate_limited stop is excluded too: a higher rung hits the same exhausted token.
 # A raced capacity stop instead waits for its existing capacity-resume queue entry.
 esc=''
-if [[ "$reason" != quota && "$reason" != disk_low && "$reason" != capacity-stop && -f "$HOME/.claude/scripts/proxy-escalate.py" ]]; then
+if [[ "$reason" != quota && "$reason" != disk_low && "$reason" != capacity-stop && "$reason" != github_rate_limited && -f "$HOME/.claude/scripts/proxy-escalate.py" ]]; then
   esc="$(python3 -I "$HOME/.claude/scripts/proxy-escalate.py" --name "${PROXY_AGENT_RUN_NAME:-$name}" --rc "$rc" --out "$out" \
     --jsonl "${PROXY_AGENT_STOP_JSONL:-}" --model "${PROXY_AGENT_STOP_MODEL:-}" --details "$details" --result "$result" 2>/dev/null)" || esc=''
 fi

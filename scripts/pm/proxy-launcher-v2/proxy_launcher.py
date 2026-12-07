@@ -141,6 +141,23 @@ def host_memory(env):
     return True, f'memory free={pct} swap_used={used}'
 
 
+def github_rate(env):
+    """GitHub core-quota preflight (7 Dec 2026: the shared 5000/h token hit 0 and every gh lane stalled as a generic BLOCKED).
+    `gh api rate_limit` is free (not counted). Below PROXY_AGENT_GH_MIN_REMAINING (default 300; 0 disables) the launch is refused rc 75
+    like MEMORY_PRESSURE, so it queues instead of starting a lane that cannot call gh. Fail open: any probe problem allows the launch."""
+    floor = number(env, 'PROXY_AGENT_GH_MIN_REMAINING', 300)
+    if floor <= 0:
+        return True, ''
+    try:
+        remaining, reset = capture(['gh', 'api', 'rate_limit', '--jq', r'.resources.core | "\(.remaining) \(.reset)"'], env=env, timeout=10).stdout.split()
+        remaining, reset = int(remaining), int(reset)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return True, ''
+    if remaining < floor:
+        return False, f'GITHUB_RATE_LIMITED remaining={remaining} reset={reset}'
+    return True, ''
+
+
 def host_gate(env):
     try:
         kib = shutil.disk_usage('/').free // 1024
@@ -151,6 +168,9 @@ def host_gate(env):
         if kib < limit:
             raise Refusal(75, f'disk_low free_kib={kib} min_kib={limit:g}')
     ok, detail = host_memory(env)
+    if not ok:
+        raise Refusal(75, detail)
+    ok, detail = github_rate(env)
     if not ok:
         raise Refusal(75, detail)
 
