@@ -10,6 +10,7 @@
 import { createHash } from "node:crypto";
 import * as fs from "node:fs/promises";
 import { execShell, sleep } from "./asyncCommand.js";
+import { isClaudePaneCommand } from "./claudePane.js";
 import type { LogManager } from "./logs.js";
 import type { MoPDatabase } from "./db.js";
 import type { JsonlActivitySignal } from "./jsonlActivity.js";
@@ -1422,18 +1423,14 @@ export class TmuxRelay {
   /** Share executable proof with the pinned clear writer, not just inbound delivery. */
   private async isPMCommandReady(command: string, paneTarget: string): Promise<boolean> {
     try {
-      if (command === (this.pmRuntime === "omp" ? "omp" : "claude")) return true;
-      // Native Claude can expose its version as the tmux foreground title.
-      // A version alone is not identity: verify the pane process executable.
-      if (this.pmRuntime !== "claude" || !/^\d+\.\d+\.\d+(?:[-+][\w.-]+)?$/.test(command)) return false;
-      const pane = await this.runShell(
-        `tmux display-message -t ${paneTarget} -p '#{pane_pid}'`,
-        { timeout: 5_000 },
-      );
-      const pid = pane.stdout.trim();
-      if (!/^\d+$/.test(pid)) return false;
-      const process = await this.runShell(`ps -p ${pid} -o comm=`, { timeout: 5_000 });
-      return process.stdout.trim().split("/").pop() === "claude";
+      if (this.pmRuntime === "omp") return command === "omp";
+      return await isClaudePaneCommand(command, async () => {
+        const pane = await this.runShell(
+          `tmux display-message -t ${paneTarget} -p '#{pane_pid}'`,
+          { timeout: 5_000 },
+        );
+        return pane.stdout.trim();
+      }, this.runShell);
     } catch {
       return false;
     }

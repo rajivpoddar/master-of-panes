@@ -83,6 +83,7 @@ import {
 import { ProcessHealthChecker, RESTART_COMMANDS, SHELL_COMMANDS, SLOT_AGENT_COMMANDS, pmLaunchPlan, PM_LAUNCHER_CONFIG_KEY, PM_MODEL_CONFIG_KEY,
   pmFreshLaunchCommand, pmConfiguredModel, pmConfiguredLauncher } from "./health.js";
 import { execShell, execShellOk, sleep } from "./asyncCommand.js";
+import { isClaudePaneCommand } from "./claudePane.js";
 import {
   clearOwnedRefusedPasteComposer,
   composerText,
@@ -409,7 +410,7 @@ const readPmNoticePin = async (): Promise<{ ok: true; pin: YskPin } | { ok: fals
       { timeout: 3_000 },
     );
     const [id, pid, cmd, mode] = shown.stdout.trim().split("|");
-    if (cmd !== "claude") return { ok: false, reason: "pane_not_claude" };
+    if (!(await isClaudePaneCommand(cmd ?? "", async () => pid ?? "", execShell))) return { ok: false, reason: "pane_not_claude" };
     if (paneInputModeRefusalReason(mode)) return { ok: false, reason: "pane_mode_refused" };
     if (!/^%\d+$/.test(id ?? "")) return { ok: false, reason: "pane_id_unreadable" };
     if (!/^\d+$/.test(pid ?? "")) return { ok: false, reason: "process_unreadable" };

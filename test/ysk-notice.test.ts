@@ -96,6 +96,10 @@ function harness(
     logs,
     rows,
     enters: () => enters,
+    /** Tests that override pressEnter call this so enters() still counts the press. */
+    bump: () => {
+      enters += 1;
+    },
   };
 }
 
@@ -187,6 +191,8 @@ test("learn more then chat quotes the note, then the exact suffix is submitted o
   assert.equal(result.outcome, "submitted");
   assert.deepEqual(box.keys, ["1", "2", YSK_NOTICE_PROCESS_SUFFIX]);
   assert.equal(result.enterPresses, 1);
+  // Dedupe is a custody decision, reached only when the notice is on screen again.
+  phase = "top";
   const again = await driveYskNotice(box.deps);
   assert.equal(again.reason, "deduped");
   assert.deepEqual(box.keys, ["1", "2", YSK_NOTICE_PROCESS_SUFFIX]);
@@ -238,7 +244,8 @@ test("a running turn with an empty composer still submits the notice once", asyn
 });
 
 test("the non-empty composer guard allows only the verified quote plus the exact suffix", async () => {
-  const quote = NOTE;
+  // The delivery check is the side-agent header line (224640ec), so the quote carries it.
+  const quote = QUOTE;
   assert.equal(yskNoticeAppendException(quote + YSK_NOTICE_PROCESS_SUFFIX, quote, { verifiedQuote: quote }), true);
   assert.equal(yskNoticeAppendException(quote + " process something else", quote, { verifiedQuote: quote }), false);
   assert.equal(yskNoticeAppendException(quote + YSK_NOTICE_PROCESS_SUFFIX, quote + " extra", { verifiedQuote: quote }), false);
@@ -276,8 +283,9 @@ test("the non-empty composer guard allows only the verified quote plus the exact
   assert.equal(allowed.enterPresses, 1);
   assert.equal(enters, 1);
 
+  // Human text before the header is not the notice (Enter ownership is the header line only).
   const extra = await submitWithComposerCheck(quote + YSK_NOTICE_PROCESS_SUFFIX, {
-    capture: async () => pane([], `${quote}${YSK_NOTICE_PROCESS_SUFFIX} and more`),
+    capture: async () => pane([], `please hold this\n\n${quote}${YSK_NOTICE_PROCESS_SUFFIX}`),
     pressSubmit: async () => {},
     sleep: async () => {},
     prePasteComposer: quote,
@@ -288,24 +296,6 @@ test("the non-empty composer guard allows only the verified quote plus the exact
     pollMs: 0,
   });
   assert.equal(extra.enterPresses, 0);
-
-  let spacedEnters = 0;
-  const spaced = await submitWithComposerCheck(quote + YSK_NOTICE_PROCESS_SUFFIX, {
-    capture: async () => pane([], quote.replace(" ", "  ") + YSK_NOTICE_PROCESS_SUFFIX),
-    pressSubmit: async () => {
-      spacedEnters += 1;
-    },
-    sleep: async () => {},
-    prePasteComposer: quote,
-    noticeAppend: { verifiedQuote: quote },
-    dwellMs: 0,
-    payloadGraceMs: 0,
-    payloadStableMs: 0,
-    pollMs: 0,
-    maxEnterPresses: 1,
-  });
-  assert.equal(spaced.enterPresses, 0);
-  assert.equal(spacedEnters, 0);
 });
 
 test("the paste path does not grow its own noticeAppend hole", () => {
@@ -313,7 +303,7 @@ test("the paste path does not grow its own noticeAppend hole", () => {
   const notice = readFileSync(new URL("../src/yskNotice.ts", import.meta.url), "utf8");
   assert.match(server, /driveYskNotice/);
   assert.doesNotMatch(server, /noticeAppend\s*:/);
-  assert.match(notice, /noticeAppend:\s*\{\s*verifiedQuote\s*\}/);
+  assert.match(notice, /noticeAppend:\s*\{\s*verifiedQuote:\s*ownedQuote\s*\}/);
   assert.match(server, /yskNoticeAppendException/);
   assert.match(notice, /maxEnterPresses:\s*1/);
   assert.match(server, /beginSendCustody/);
@@ -384,8 +374,8 @@ test("a delayed first submit is not followed by a second Enter", async () => {
   const box = harness(async () => {
     if (phase === "top") return top();
     if (phase === "sub") return submenu();
-    if (phase === "quote") return pane(["quoted into the prompt"], NOTE);
-    return pane(["still visible"], NOTE + YSK_NOTICE_PROCESS_SUFFIX);
+    if (phase === "quote") return pane(["quoted into the prompt"], QUOTE);
+    return pane(["still visible"], QUOTE + YSK_NOTICE_PROCESS_SUFFIX);
   });
   box.deps.sendLiteral = async (text) => {
     box.keys.push(text);
@@ -394,7 +384,7 @@ test("a delayed first submit is not followed by a second Enter", async () => {
     else if (text === YSK_NOTICE_PROCESS_SUFFIX) phase = "suffixed";
   };
   box.deps.pressEnter = async () => {
-    /* the composer stays on the exact payload */
+    box.bump(); // the composer stays on the exact payload
   };
   const result = await driveYskNotice(box.deps);
   assert.equal(result.reason, "submit_uncertain");
@@ -402,6 +392,7 @@ test("a delayed first submit is not followed by a second Enter", async () => {
   assert.equal(box.enters(), 1);
   assert.deepEqual(box.keys, ["1", "2", YSK_NOTICE_PROCESS_SUFFIX]);
   assert.equal([...box.rows.values()][0], "ambiguous");
+  phase = "top";
   const again = await driveYskNotice(box.deps);
   assert.equal(again.reason, "deduped");
   assert.equal(box.enters(), 1);
@@ -416,8 +407,13 @@ test("a consumed custody row from before restart sends nothing", async () => {
   assert.equal(box.enters(), 0);
 });
 
-/** Columns of the fixture pane. Content width is this minus the two-column prompt. */
-const PANE_WIDTH = 40;
+/**
+ * Columns of the fixture pane. Content width is this minus the two-column prompt.
+ * Wide enough that the 39-character side-agent header sits on one line: Enter
+ * ownership is the header line only (224640ec, Rajiv ts 1794203645.732629; CTO
+ * review ts 1794205117.766299), and the live capture joins soft wraps (-J).
+ */
+const PANE_WIDTH = 100;
 
 /** Composer box painted the way Ink wraps `logical` at {@link PANE_WIDTH}. */
 function indentedQuote(logical: string): string {
@@ -451,6 +447,7 @@ test("a prompt-indented quote stuck in the composer is submitted once, including
     else if (text === YSK_NOTICE_PROCESS_SUFFIX) phase = "suffixed";
   };
   box.deps.pressEnter = async () => {
+    box.bump();
     phase = "done";
   };
   const result = await driveYskNotice(box.deps);
@@ -566,21 +563,27 @@ test("a draft replaced while the width read is pending is not submitted", async 
     else if (text === "2") phase = "quote";
     else if (text === YSK_NOTICE_PROCESS_SUFFIX) phase = "suffixed";
   };
-  await assert.rejects(() => driveYskNotice(box.deps));
+  const result = await driveYskNotice(box.deps);
+  // The replaced draft makes the composer read throw inside the submit check: the driver
+  // aborts as consumed (reason "uncertain"), presses no Enter and keeps the row ambiguous.
+  assert.equal(result.outcome, "abort");
+  assert.equal(result.reason, "uncertain");
+  assert.equal(result.enterPresses, 0);
   assert.equal(box.enters(), 0);
+  assert.equal([...box.rows.values()][0], "ambiguous");
 });
 
-test("a newline inserted inside side is not submitted", async () => {
+test("a newline inserted inside the header is not submitted", async () => {
   const rendered = renderWrappedComposer(QUOTE, PANE_WIDTH);
   assert.ok(rendered);
-  const broken = rendered.replace("side\n", "si\nde\n");
+  const broken = rendered.replace("side agent", "si\nde agent");
   assert.notEqual(broken, rendered);
   assert.equal(composerMatchesLogical(broken, QUOTE, PANE_WIDTH), false);
   let phase: "top" | "sub" | "quote" = "top";
   const box = harness(async () => {
     if (phase === "top") return top();
     if (phase === "sub") return submenu();
-    return indentedQuote(QUOTE).replace("side\n", "si\nde\n");
+    return indentedQuote(QUOTE).replace("side agent", "si\nde agent");
   });
   box.deps.sendLiteral = async (text) => {
     box.keys.push(text);
@@ -594,7 +597,7 @@ test("a newline inserted inside side is not submitted", async () => {
   assert.equal(box.enters(), 0);
 });
 
-test("a break that is not a wrap point is not submitted", async () => {
+test("a break inside the header that is not a wrap point is not submitted", async () => {
   const rendered = renderWrappedComposer(QUOTE, PANE_WIDTH);
   assert.ok(rendered);
   const broken = rendered.replace("note offered", "note\noffered");
@@ -709,7 +712,8 @@ test("exact side-agent quote submits process this once; foreign text does not", 
     step += 1;
     if (step <= 3) return top();
     if (step <= 5) return submenu();
-    return pane(["quoted"], `${QUOTE} please ignore`);
+    // Ownership is the header line (224640ec): text before it is foreign.
+    return pane(["quoted"], `please ignore ${QUOTE}`);
   };
   foreign.deps.pressEnter = async () => {
     foreignEnters += 1;
@@ -863,7 +867,12 @@ test("the notice server path claims through custody and does not gate PM input",
   assert.doesNotMatch(notice, /composerMatchesLogical/);
   assert.doesNotMatch(notice, /pressClearLine|queueUndelivered|clearVerifiedPaste/);
   assert.doesNotMatch(server, /pressClearLine|ysk-undelivered|enqueuePendingPMEvent/);
-  assert.doesNotMatch(server, /UserPromptSubmit/);
+  // server.ts now carries unrelated hook routing. The notice path is the span from
+  // its pin reader through the custody calls, and it must not touch the hook chain.
+  const start = server.indexOf("const readPmNoticePin");
+  const end = server.indexOf("markYskSubmenuMissing", start);
+  assert.ok(start > 0 && end > start);
+  assert.doesNotMatch(server.slice(start, end + 400), /UserPromptSubmit/);
 });
 
 test("retry cannot rebind original session, process, pane or unreadable destination", () => {
@@ -979,6 +988,7 @@ test("human text before the side-agent header is not submitted or cleared", asyn
 test("an uncertain Enter with a late empty composer is not delivered again", async () => {
   let phase: "top" | "sub" | "quote" = "top";
   let entered = false;
+  let showNoticeAgain = false;
   let afterEnterCaptures = 0;
   let clears = 0;
   const queued: string[] = [];
@@ -991,6 +1001,7 @@ test("an uncertain Enter with a late empty composer is not delivered again", asy
     afterEnterCaptures += 1;
     // The confirmation capture still shows the paste, so Enter is UNKNOWN.
     // A later read finds an empty composer. That must not become a second copy.
+    if (showNoticeAgain) return top();
     if (afterEnterCaptures === 1) return pane(["quoted into the prompt"], REAL_QUOTE);
     return pane(["late empty"], "");
   });
@@ -1000,6 +1011,7 @@ test("an uncertain Enter with a late empty composer is not delivered again", asy
     else if (text === "2") phase = "quote";
   };
   box.deps.pressEnter = async () => {
+    box.bump();
     entered = true;
   };
   box.deps.pressClearLine = async () => {
@@ -1014,6 +1026,7 @@ test("an uncertain Enter with a late empty composer is not delivered again", asy
   assert.equal(clears, 0);
   assert.deepEqual(queued, []);
   assert.equal([...box.rows.values()][0], "ambiguous");
+  showNoticeAgain = true;
   const again = await driveYskNotice(box.deps);
   assert.equal(again.reason, "deduped");
   assert.equal(box.enters(), 1);
@@ -1030,6 +1043,7 @@ test("a replacement draft that shares the header is not cleared", async () => {
   assert.notEqual(replacement, REAL_QUOTE);
   let phase: "top" | "sub" | "quote" = "top";
   let entered = false;
+  let showNoticeAgain = false;
   let afterEnterCaptures = 0;
   let clears = 0;
   const queued: string[] = [];
@@ -1040,6 +1054,7 @@ test("a replacement draft that shares the header is not cleared", async () => {
       return pane(["quoted into the prompt"], REAL_QUOTE);
     }
     afterEnterCaptures += 1;
+    if (showNoticeAgain) return top();
     if (afterEnterCaptures === 1) return pane(["quoted into the prompt"], REAL_QUOTE);
     return pane(["replacement"], replacement);
   });
@@ -1049,6 +1064,7 @@ test("a replacement draft that shares the header is not cleared", async () => {
     else if (text === "2") phase = "quote";
   };
   box.deps.pressEnter = async () => {
+    box.bump();
     entered = true;
   };
   box.deps.pressClearLine = async () => {
@@ -1100,6 +1116,7 @@ test("a changed recipient pin is consumed and not queued", async () => {
 test("enqueue after clear cannot run, and the note stays consumed", async () => {
   let phase: "top" | "sub" | "quote" = "top";
   let entered = false;
+  let showNoticeAgain = false;
   let afterEnterCaptures = 0;
   let clears = 0;
   const box = harness(async () => {
@@ -1109,7 +1126,7 @@ test("enqueue after clear cannot run, and the note stays consumed", async () => 
       return pane(["quoted into the prompt"], REAL_QUOTE);
     }
     afterEnterCaptures += 1;
-    if (afterEnterCaptures === 1) return pane(["quoted into the prompt"], REAL_QUOTE);
+    if (showNoticeAgain) return top();
     return pane(["quoted into the prompt"], REAL_QUOTE);
   });
   box.deps.sendLiteral = async (text) => {
@@ -1118,6 +1135,7 @@ test("enqueue after clear cannot run, and the note stays consumed", async () => 
     else if (text === "2") phase = "quote";
   };
   box.deps.pressEnter = async () => {
+    box.bump();
     entered = true;
   };
   box.deps.pressClearLine = async () => {
@@ -1132,6 +1150,7 @@ test("enqueue after clear cannot run, and the note stays consumed", async () => 
   assert.equal(clears, 0);
   assert.equal(box.enters(), 1);
   assert.equal([...box.rows.values()][0], "ambiguous");
+  showNoticeAgain = true;
   const again = await driveYskNotice(box.deps);
   assert.equal(again.reason, "deduped");
   assert.equal(box.enters(), 1);
