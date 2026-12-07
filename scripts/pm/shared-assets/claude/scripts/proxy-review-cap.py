@@ -49,6 +49,8 @@ import subprocess
 import sys
 import time
 import uuid
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
 
 STAGES = {"pm-admission-reviewer": "12b", "hd-proof-qa": "qa"}
 STAGE_CAPS = {"12b": 2, "qa": 2}  # Rajiv ts 1796232818.684269: "change all to 2 rounds"
@@ -397,12 +399,121 @@ def round_counts(stage, receipts, reservations, now=None):
     return occupied, len(tokens), len(reserved)
 
 
-def check(conn, stage, pr, reserve, debug=False, environ=None):
+GRANT_LINE = re.compile(r"^CTO_GRANT: pr=([1-9][0-9]*) head=([0-9a-f]{40}) ts=([0-9]{10}\.[0-9]{6})$")
+GRANT_CHANNEL = "C0ALZJHGE49"
+GRANT_AUTHOR = "U0BNFGX2UAX"
+
+
+def parse_grant(brief, pr):
+    lines = [line for line in brief.splitlines() if line.lstrip().startswith("CTO_GRANT:")]
+    if not lines:
+        return None
+    match = GRANT_LINE.fullmatch(lines[0]) if len(lines) == 1 else None
+    if not match or int(match[1]) != pr:
+        raise ValueError("grant_malformed_or_wrong_pr")
+    return match[2], match[3]
+
+
+def slack_grant_message(pr, ts):
+    # Use the same user token as the PM's slack-read.py search helper. Search is
+    # needed because the supplied timestamp may be a reply, not a thread root.
+    env_path = Path.home() / "Downloads/projects/heydonna-app/.env.local"
+    token = None
+    for line in env_path.read_text(encoding="utf-8").splitlines():
+        if line.startswith("SLACK_USER_TOKEN="):
+            token = line.split("=", 1)[1].strip().strip('"').strip("'")
+            break
+    if not token:
+        raise ValueError("slack_token_unavailable")
+    for page in range(1, 21):
+        query = urlencode({"query": f'in:heydonna-dev "#{pr}"', "count": 100, "page": page})
+        request = Request("https://slack.com/api/search.messages?" + query,
+                          headers={"Authorization": "Bearer " + token})
+        with urlopen(request, timeout=30) as response:
+            result = json.load(response)
+        if not isinstance(result, dict) or result.get("ok") is not True:
+            raise ValueError("slack_unavailable")
+        messages = result.get("messages")
+        if not isinstance(messages, dict) or not isinstance(messages.get("matches"), list):
+            raise ValueError("slack_malformed")
+        for message in messages["matches"]:
+            if isinstance(message, dict) and message.get("ts") == ts:
+                return message
+        paging = messages.get("paging")
+        if not isinstance(paging, dict) or type(paging.get("pages")) is not int:
+            raise ValueError("slack_malformed_paging")
+        if page >= paging["pages"]:
+            break
+    raise ValueError("slack_message_not_found")
+
+
+def verify_grant(pr, stage, grant):
+    head, ts = grant
+    if live_head(pr) != head:
+        raise ValueError("head_mismatch")
+    message = slack_grant_message(pr, ts)
+    channel = message.get("channel")
+    text = message.get("text")
+    if not isinstance(channel, dict) or channel.get("id") != GRANT_CHANNEL:
+        raise ValueError("wrong_channel")
+    if message.get("user") != GRANT_AUTHOR:
+        raise ValueError("wrong_author")
+    if not isinstance(text, str) or not re.search(rf"(?<![0-9])#{pr}(?![0-9])", text):
+        raise ValueError("wrong_pr")
+    prefixes = re.findall(r"(?<![0-9a-fA-F])[0-9a-fA-F]{7,40}(?![0-9a-fA-F])", text)
+    if not any(head.startswith(prefix.lower()) for prefix in prefixes):
+        raise ValueError("head_missing")
+    named = set(re.findall(r"\b(?:12b|qa)\b", text, re.I))
+    named = {name.lower() for name in named}
+    if (named and named != {stage}) or (not named and stage != "12b"):
+        raise ValueError("stage_mismatch")
+    if re.search(r"\b(?:hold|block(?:ed)?|revise|reject(?:ed)?|den(?:y|ied)|not|no|without)\b|\bdon['’]t\b", text, re.I):
+        raise ValueError("not_a_grant")
+    clauses = re.split(r"[.!?;\n]+", text)
+    if not any(
+        re.search(r"\b(?:GO|grant(?:s|ed)?|approve(?:d)?)\b", clause, re.I)
+        and re.search(rf"(?<![0-9])#{pr}(?![0-9])", clause)
+        and any(head.startswith(prefix.lower()) for prefix in re.findall(
+            r"(?<![0-9a-fA-F])[0-9a-fA-F]{7,40}(?![0-9a-fA-F])", clause))
+        and not re.search(r"\b(?:hold|block(?:ed)?|revise|reject(?:ed)?|den(?:y|ied)|not|no|without)\b|\bdon['’]t\b", clause, re.I)
+        for clause in clauses
+    ):
+        raise ValueError("not_a_grant")
+
+
+def grant_consumed(conn, pr, ts):
+    if conn is None:
+        return False
+    for stage, receipt_json, reservation_json in conn.execute(
+            "SELECT stage, receipts, reservations FROM rounds WHERE pr=?", (pr,)):
+        receipts, reservations = json.loads(receipt_json), json.loads(reservation_json)
+        released = split_reservations(stage, receipts, reservations)[1]
+        for entry in reservations:
+            if (isinstance(entry, dict) and entry.get("cto_ts") == ts
+                    and reservation_token(entry) not in released):
+                return True
+    return False
+
+
+def check(conn, stage, pr, reserve, debug=False, environ=None, grant=None):
     now = time.time()
     key = (pr, stage)
     label = f"stage={stage} pr={pr}"
     saved = conn.execute("SELECT receipts, reservations FROM rounds WHERE pr=? AND stage=?", key).fetchone() if conn else None
     receipts, reservations = (json.loads(saved[0]), json.loads(saved[1])) if saved else ({}, [])
+    if grant:
+        try:
+            verify_grant(pr, stage, grant)
+            if grant_consumed(conn, pr, grant[1]):
+                return 76, f"CTO_GRANT_REFUSED {label} reason=already_consumed", ""
+        except ValueError as exc:
+            allowed = {"head_mismatch", "head_missing", "stage_mismatch", "wrong_channel", "wrong_author", "wrong_pr", "not_a_grant",
+                       "slack_unavailable", "slack_token_unavailable", "slack_message_not_found",
+                       "slack_malformed", "slack_malformed_paging"}
+            reason = str(exc) if str(exc) in allowed else "verification_failed"
+            return 76, f"CTO_GRANT_REFUSED {label} reason={reason}", ""
+        except (OSError, subprocess.SubprocessError, TypeError, KeyError):
+            return 76, f"CTO_GRANT_REFUSED {label} reason=verification_unavailable", ""
     try:
         # The transaction spans lookup, decision and reservation: another launcher
         # cannot reuse this snapshot while we're claiming a slot.
@@ -421,6 +532,13 @@ def check(conn, stage, pr, reserve, debug=False, environ=None):
     if occupied >= cap and stage == "qa" and debug:
         # MODE: DEBUG never posts a verdict, so it takes no reservation and gets no receipt token.
         rc, note = 0, f"REVIEW_CAP_DEBUG_ALLOWED {label} revise_rounds={occupied}"
+    elif occupied >= cap and grant:
+        rc, note = 0, f"CTO_GRANT_OK {summary} round={occupied + 1}"
+        if reserve:
+            token = uuid.uuid4().hex
+            entry = new_reservation(token, os.environ if environ is None else environ, now)
+            entry["cto_ts"] = grant[1]
+            reservations.append(entry)
     elif occupied >= cap:
         rc, note = 76, f"REVIEW_CAP_{cap} {summary}"
     else:
@@ -605,6 +723,7 @@ def main(mode, agent_type, brief_path, *flags):
             conn = sqlite3.connect(database, timeout=20)
             release_reservation(conn, stage, pr, flags[0])
             return 0
+        grant = parse_grant(brief, pr)
         reserve = mode == "reserve"
         if reserve:
             os.umask(0o077)
@@ -614,7 +733,7 @@ def main(mode, agent_type, brief_path, *flags):
             conn.execute("BEGIN IMMEDIATE")
         elif database.exists():
             conn = sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)
-        rc, note, token = check(conn, stage, pr, reserve, is_debug_brief(brief))
+        rc, note, token = check(conn, stage, pr, reserve, is_debug_brief(brief), grant=grant)
         print(f"proxy-agent: {note}", file=sys.stderr)
         if token and inprocess_reserve(os.environ):
             print(f"proxy-agent: IN_PROCESS_RECEIPT stage={stage} pr={pr} end the posted verdict with this exact line so it pairs "

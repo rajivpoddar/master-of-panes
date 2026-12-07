@@ -115,7 +115,7 @@ class ReserveGuardTests(unittest.TestCase):
         self.assertRegex(launcher, re.compile(
             r'PROXY_REVIEW_CAP_CALLER=proxy-agent PROXY_REVIEW_CAP_PID="\$\$" PROXY_REVIEW_CAP_OUT="\$\{OUT:-\}" '
             r'PROXY_REVIEW_CAP_COMPLETION="\$\{JOB_DIR:\+\$JOB_DIR/rc\}" '
-            r'python3 -I "\$REVIEW_CAP_HELPER" "\$1" "\$TYPE" "\$ROLE_BRIEF"'))
+            r'python3 -I "\$REVIEW_CAP_HELPER" "\$1" "\$TYPE" "\$\{REVIEW_CAP_BRIEF:-\$ROLE_BRIEF\}"'))
 
 
 if __name__ == "__main__":
