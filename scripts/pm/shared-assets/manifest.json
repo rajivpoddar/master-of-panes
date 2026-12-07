@@ -1215,7 +1215,7 @@
       "dependency_status": "closed",
       "mode": 493,
       "ownership_class": "shared-claude-proxy-launcher",
-      "sha256": "f2f4d0ebaaecfe96cc9cf08c86aaa1ceb4b66cfd055d4953536753a8c1a45bf0",
+      "sha256": "f6bf93fbf5c9875b90613a28a7876154ffba7b510bdfc8e318c3a5eddc1e5792",
       "source_path": "claude/scripts/proxy-agent-stop.sh"
     },
     {
@@ -1588,6 +1588,15 @@
       "ownership_class": "shared-claude-proxy-launcher",
       "sha256": "4e000334db0a59d60448c736086cb9630648f45a865e4d19c123a0072ac801a5",
       "source_path": "claude/scripts/tests/test_proxy_fence.py"
+    },
+    {
+      "canonical_target": "/Users/rajiv/.claude/scripts/tests/test_proxy_github_rate_limited_stop.py",
+      "dependencies": [],
+      "dependency_status": "closed",
+      "mode": 420,
+      "ownership_class": "shared-claude-proxy-launcher",
+      "sha256": "385b8f03f1d6d6ebf82828acac7ee46171a4ec78d139eecddca321a8bf38dc2c",
+      "source_path": "claude/scripts/tests/test_proxy_github_rate_limited_stop.py"
     },
     {
       "canonical_target": "/Users/rajiv/.claude/scripts/tests/test_proxy_handoff.py",
@@ -2673,7 +2682,7 @@
         "path": "~/.codex/skills/codex-stdio-send-message/.git"
       }
     ],
-    "selected_count": 293,
+    "selected_count": 294,
     "source_roots": [
       "~/.claude/dev-slot-rules/22-slot-6-retired.md",
       "~/.claude/dev-slot-rules/22-slot-revati.md",
