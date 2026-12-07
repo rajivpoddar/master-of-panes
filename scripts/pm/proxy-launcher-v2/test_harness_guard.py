@@ -1031,3 +1031,110 @@ def test_guard_with_a_real_ledger_excludes_a_lanes_queue_wait(tmp_path):
     g = hg.make_guard(lane, 'hd-proof-qa', {}, started=0.0, lane_age=7300.0, queue_wait_fn=fn)
     assert not g.wall_expired(0.0)  # 7300 s old, 3000 s of it queue wait: 4300 s of work against a 7200 s cap
     assert g.credited_s >= 2990
+
+
+# ---- wrap-up steer + box-execution credit (Rajiv ts 1796613311.763009) ----
+
+def _quiet_guard(**kwargs):
+    return hg.make_guard('admit-15194', 'claude',
+                         {'PROXY_SILENT_TIMEOUT_S': '1000000'}, started=0.0, **kwargs)
+
+
+def _box_turn(guard, turn, tid, command, start=None):
+    guard.feed({'type': 'assistant', 'message': {'id': f'm{turn}', 'content': [
+        {'type': 'tool_use', 'id': tid, 'name': 'Bash',
+         'input': {'command': command}}]}}, 0.0 if start is None else start)
+
+
+def test_wrapup_steer_fires_once_at_600_s_remaining():
+    calls = []
+    g = _quiet_guard(wrapup_steer_fn=lambda text: calls.append(text))
+    g.poll(2999.9)                      # remaining 600.1: no steer
+    assert calls == []
+    g.poll(3000.0)                      # remaining exactly 600: steer
+    assert len(calls) == 1 and calls[0] == hg.WRAP_UP_TEXT
+    g.poll(3000.1)                      # once only
+    assert len(calls) == 1
+
+
+def test_wrapup_retries_until_stream_available():
+    calls = []
+    def send(text):
+        calls.append(text)
+        return len(calls) > 1
+    g = _quiet_guard(wrapup_steer_fn=send)
+    g.poll(3000)
+    g.poll(3001)
+    g.poll(3002)
+    assert calls == [hg.WRAP_UP_TEXT, hg.WRAP_UP_TEXT]
+
+
+def test_wrapup_steer_skips_short_lanes_and_zero_wall():
+    calls = []
+    g = hg.make_guard('admit-15194', 'claude',
+                      {'PROXY_GUARD_WALL_MIN': '10', 'PROXY_SILENT_TIMEOUT_S': '1000000'},
+                      started=0.0, wrapup_steer_fn=lambda text: calls.append(text))
+    assert g.wall_s == 600
+    g.poll(599)                         # wall_s < 20 min: no steer
+    assert calls == []
+    plain = _quiet_guard(wrapup_steer_fn=lambda text: calls.append(text))
+    plain.wall_s = 0.0
+    plain.poll(1)
+    assert calls == []
+
+
+def test_box_execution_credit_accrues_and_is_capped_at_60_min():
+    g = _quiet_guard()
+    _box_turn(g, 1, 't1', 'remote-box-run.sh run x', 0.0)
+    assert g.poll(100.0) == ''          # in flight; interval accrues
+    g.feed({'type': 'user', 'message': {'content': [
+        {'type': 'tool_result', 'tool_use_id': 't1', 'content': 'ok'}]}}, 100.0)
+    g._refresh_credit(100.0, True)
+    assert g.credited_s == 100.0
+    _box_turn(g, 2, 't2', 'remote-box-run.sh run y', 100.0)
+    g.feed({'type': 'user', 'message': {'content': [
+        {'type': 'tool_result', 'tool_use_id': 't2', 'content': 'ok'}]}}, 7200.0)
+    g._refresh_credit(7200.0, True)
+    assert g.credited_s == 3600.0       # 100 + 7100, capped at +60 min
+
+
+def test_box_execution_credit_dedupes_overlapping_intervals():
+    g = _quiet_guard()
+    _box_turn(g, 1, 't1', 'remote-box-run.sh run z', 0.0)
+    _box_turn(g, 2, 't2', 'remote-box-run.sh run z', 50.0)
+    g.feed({'type': 'user', 'message': {'content': [
+        {'type': 'tool_result', 'tool_use_id': 't1', 'content': 'ok'}]}}, 100.0)
+    g.feed({'type': 'user', 'message': {'content': [
+        {'type': 'tool_result', 'tool_use_id': 't2', 'content': 'ok'}]}}, 150.0)
+    g._refresh_credit(150.0, True)
+    assert g.credited_s == 150.0          # merged [0,150], not 100+100
+
+
+def test_wrapup_steer_uses_effective_wall_after_box_credit():
+    calls = []
+    g = _quiet_guard(wrapup_steer_fn=lambda text: calls.append(text))
+    _box_turn(g, 1, 't1', 'remote-box-run.sh run x', 0.0)
+    g.feed({'type': 'user', 'message': {'content': [
+        {'type': 'tool_result', 'tool_use_id': 't1', 'content': 'ok'}]}}, 1000.0)
+    g._refresh_credit(3000.0, True)
+    # effective remaining = 3600 - (3000 - 1000) = 1600: no steer
+    g.poll(3000.0)
+    assert calls == []
+    g.poll(4000.0)                       # remaining 600: fires once
+    assert len(calls) == 1
+
+
+def test_box_credit_excludes_overlapping_queue_and_wait_terminal(monkeypatch):
+    monkeypatch.setattr(hg.time, 'time', lambda: 1000.0)
+    monkeypatch.setattr(hg.time, 'monotonic', lambda: 1000.0)
+    def credit(now, full):
+        return 60.0
+    credit.intervals = lambda: [(20.0, 80.0)]
+    g = _quiet_guard(queue_wait_fn=credit)
+    _box_turn(g, 1, 't1', 'python3 /tmp/wait-terminal.py run receipt --deadline 100', 0.0)
+    g._refresh_credit(100.0, True)
+    assert g.credited_s == 100.0
+    g.feed({'type': 'user', 'message': {'content': [
+        {'type': 'tool_result', 'tool_use_id': 't1', 'content': 'ok'}]}}, 100.0)
+    g._refresh_credit(200.0, True)
+    assert g.credited_s == 100.0

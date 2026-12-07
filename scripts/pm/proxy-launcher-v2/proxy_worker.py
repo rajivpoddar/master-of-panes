@@ -301,6 +301,8 @@ class Lane:
             if self.stream_input is not None:
                 self.stream_input.write(data)
                 self.stream_input.flush()
+                return True
+            return False
 
     def close_stream_input(self, event):
         if event.get('type') == 'result':
@@ -473,7 +475,8 @@ class Lane:
         done = threading.Event() if self.harness is not None else None
         try:
             with prompt.open('rb') as inputf:
-                stream = bool(self.harness and self.harness.nudge and not str(self.job['model']).startswith('pi/'))
+                stream = bool(self.harness and (self.harness.nudge or self.harness.wrapup_steer_fn)
+                              and not str(self.job['model']).startswith('pi/'))
                 args = [*argv, '--input-format', 'stream-json'] if stream else argv
                 first = subprocess.Popen(args, stdin=subprocess.PIPE if stream else inputf, stdout=subprocess.PIPE,
                                          stderr=log, env=self.env, start_new_session=True)
@@ -558,7 +561,9 @@ class Lane:
             self.harness = harness_guard.make_guard(j['name'], j['type'], self.env, lane_age=lane_age,
                                                     head_fn=self.lane_head, model=j['model'], diff_fn=self.lane_tracked_diff,
                                                     nudge_fn=self.steer, warn_fn=self.send_stream_input, block_fn=self.set_read_block,
-                                                    queue_wait_fn=harness_guard.rtb_queue_wait_fn(j['name'], lane_age, self.env))
+                                                    queue_wait_fn=harness_guard.rtb_queue_wait_fn(j['name'], lane_age, self.env),
+                                                    wrapup_steer_fn=(lambda text: harness_guard.steer_pi(j['name'], self.env, text))
+                                                    if str(j['model']).startswith('pi/') else self.send_stream_input)
             for idx in range(min(limit + 1, 6) if j['type'] == 'hd-builder' else limit + 1):
                 segment_dir = Path(j['dir'])
                 out, events = (self.out, self.jsonl) if not idx else (segment_dir / f'result-{idx}.md', segment_dir / f'events-{idx}.jsonl')

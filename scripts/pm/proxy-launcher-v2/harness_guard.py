@@ -166,6 +166,13 @@ def lane_age_s(name, env, now_epoch=None):
 RTB_QUEUE_POOLS = ('pool-cx33', 'pool')
 RTB_EVENT_TAIL_BYTES = 4 << 20
 WALL_CREDIT_REFRESH_S = 15
+# Wrap-up steer + box-execution credit (Rajiv ts 1796613311.763009).
+WRAP_UP_LEAD_S = 600
+WRAP_UP_MIN_WALL_S = 20 * 60
+MAX_BOX_EXEC_CREDIT_S = 3600
+WRAP_UP_TEXT = ('10 minutes left before wall-clock stop. Do NOT start a new remote box run. '
+                'Push your current WIP, record any running box/job ID, and emit your structured '
+                'RESULT_BEGIN ... RESULT_END + HANDOFF: now.')
 
 
 def rtb_queue_wait_fn(lane, lane_age, env=None, root=None):
@@ -179,10 +186,13 @@ def rtb_queue_wait_fn(lane, lane_age, env=None, root=None):
     base = Path(root or env.get('RTB_STATE') or Path.home() / '.cache/rtb-state')
     since = time.time() - max(0.0, float(lane_age))
     waits = {}
+    intervals = {}
 
-    def note(key, seconds):
+    def note(key, start, end):
+        seconds = max(0.0, end - start)
         if seconds > waits.get(key, 0.0):
             waits[key] = seconds
+            intervals[key] = (start, end)
 
     def credit(_now=None, full=False):
         now = time.time()
@@ -197,7 +207,7 @@ def rtb_queue_wait_fn(lane, lane_age, env=None, root=None):
                     if ticket.get('owner') != lane:
                         continue
                     at = float(ticket['at'])
-                    note(str(ticket.get('req') or f'{pool}:{path.stem}'), min(now, float(ticket.get('seen') or at)) - max(at, since))
+                    note(str(ticket.get('req') or f'{pool}:{path.stem}'), max(at, since), min(now, float(ticket.get('seen') or at)))
                 except (OSError, ValueError, KeyError, TypeError, AttributeError):
                     continue
             if not full:
@@ -214,11 +224,13 @@ def rtb_queue_wait_fn(lane, lane_age, env=None, root=None):
                 try:
                     event = json.loads(raw)
                     if event.get('ev') == 'grant' and event.get('owner') == lane and float(event['t']) >= since:
-                        note(str(event.get('req') or f"{pool}:{event['t']}"), min(float(event['wait_s']), float(event['t']) - since))
+                        end = float(event['t'])
+                        note(str(event.get('req') or f"{pool}:{event['t']}"), max(since, end - float(event['wait_s'])), end)
                 except (ValueError, KeyError, TypeError, AttributeError):
                     continue
         return sum(max(0.0, seconds) for seconds in waits.values())
 
+    credit.intervals = lambda: list(intervals.values())
     return credit
 
 
@@ -255,7 +267,7 @@ def nudge_model(model, env):
 
 
 def make_guard(name, lane_type, env, started=None, lane_age=0.0, head_fn=None, model=None, diff_fn=None, nudge_fn=None,
-               warn_fn=None, block_fn=None, queue_wait_fn=None):
+               warn_fn=None, block_fn=None, queue_wait_fn=None, wrapup_steer_fn=None):
     """The Guard for this lane, or None when the lane is unguarded.
 
     hd-builder lanes also get `warn_fn(text)` (the turn-18 steer, only where the turn-12 nudge exists) and
@@ -264,7 +276,8 @@ def make_guard(name, lane_type, env, started=None, lane_age=0.0, head_fn=None, m
     `started` is the guard clock now (time.monotonic by default); `lane_age` is how
     long the lane already ran, so the wall deadline is lane_started + wall.
     `head_fn` returns the lane worktree HEAD sha, or '' when unknown.
-    `queue_wait_fn(now, full)` returns seconds spent waiting in the RTB queue; it is not counted toward the wall cap (see rtb_queue_wait_fn)."""
+    `queue_wait_fn(now, full)` returns seconds spent waiting in the RTB queue; it is not counted toward the wall cap (see rtb_queue_wait_fn).
+    `wrapup_steer_fn(text)` injects one stream-json steer at 10 min of remaining effective wall time (lanes with wall_s >= 20 min)."""
     scope = lane_scope(name, lane_type)
     if scope is None:
         return None
@@ -281,10 +294,10 @@ def make_guard(name, lane_type, env, started=None, lane_age=0.0, head_fn=None, m
                      nudge=((lambda reads: nudge_pi(name, env, reads)) if str(model or '').startswith('pi/') else nudge_fn)
                      if nudging else None,
                      strict=strict, warn=warn_fn if strict and nudging else None, block_fn=block_fn if strict else None,
-                     patient_always=patient_always)
+                     patient_always=patient_always, wrapup_steer_fn=wrapup_steer_fn)
     return Guard(silent_s=silent_s, zero_turns=0, started=started, scope=scope, patient_s=patient_s,
                  wall_s=wall_limit(env, lane_type), wall_origin=started - max(0.0, float(lane_age)), wall_credit_fn=queue_wait_fn,
-                 patient_always=patient_always)
+                 patient_always=patient_always, wrapup_steer_fn=wrapup_steer_fn)
 
 
 def git_commit(command):
@@ -453,6 +466,12 @@ def with_result_footer(body, name, lane_type):
 
 
 def nudge_pi(name, env, reads):
+    text = (f'You have read {reads} files. Make the first edit now with an old_string copied verbatim '
+            'from your latest Read (or a python/sed patch), or state the blocker and stop.')
+    steer_pi(name, env, text)
+
+
+def steer_pi(name, env, text):
     """Append the pm-steer inbox format; the pi shim handles delivery."""
     slug = re.sub(r'[^A-Za-z0-9._-]', '_', name or 'pi-lane')
     if slug.startswith('.'):
@@ -460,8 +479,6 @@ def nudge_pi(name, env, reads):
     root = Path(env.get('PROXY_PI_STATE_DIR') or Path.home() / '.claude/state/pi-lane')
     inbox = root / 'inbox'
     inbox.mkdir(mode=0o700, parents=True, exist_ok=True)
-    text = (f'You have read {reads} files. Make the first edit now with an old_string copied verbatim '
-            'from your latest Read (or a python/sed patch), or state the blocker and stop.')
     record = {'ts': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'from': 'harness', 'text': text}
     line = (json.dumps(record, ensure_ascii=False, separators=(',', ':')) + '\n').encode('utf-8')
     fd = os.open(inbox / (slug + '.jsonl'), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
@@ -474,7 +491,7 @@ def nudge_pi(name, env, reads):
 class Guard:
     def __init__(self, silent_s, zero_turns, started=None, wall_s=None, wall_origin=None, head_fn=None, scope='builder',
                  diff_fn=None, nudge=None, patient_s=None, strict=False, warn=None, block_fn=None, patient_always=False,
-                 wall_credit_fn=None):
+                 wall_credit_fn=None, wrapup_steer_fn=None):
         self.silent_s = float(silent_s)
         # No-tool-call tolerance once edited or backgrounded; None keeps the old behaviour.
         self.patient_s = max(self.silent_s, float(patient_s)) if patient_s else self.silent_s
@@ -499,6 +516,12 @@ class Guard:
         self.wall_credit_fn = wall_credit_fn
         self.credited_s = 0.0
         self._credit_at = None
+        # Wrap-up steer: fires once, at WRAP_UP_LEAD_S of remaining effective wall time.
+        self.wrapup_steer_fn = wrapup_steer_fn
+        self._wrapup_fired = False
+        # Box-execution credit: intervals of remote-box runs, deduped/merged below.
+        self._box_starts = {}
+        self._box_intervals = []
         # A commit counts as progress only when the lane worktree HEAD moved. The
         # command text and its output are never evidence.
         self.head_fn = head_fn
@@ -602,16 +625,44 @@ class Guard:
         self.last_head = head
         return True
 
+    def _box_execution_s(self, now, queue_intervals):
+        """Credit box-call intervals less queue intervals, merging overlaps first."""
+        intervals = [(start, end) for start, end in self._box_intervals]
+        intervals.extend((start, now) for start in self._box_starts.values())
+        merged = []
+        for start, end in sorted(intervals):
+            if merged and start <= merged[-1][1]:
+                merged[-1][1] = max(merged[-1][1], end)
+            else:
+                merged.append([start, end])
+        queue = []
+        for start, end in sorted(queue_intervals):
+            if queue and start <= queue[-1][1]:
+                queue[-1][1] = max(queue[-1][1], end)
+            else:
+                queue.append([start, end])
+        total = sum(max(0.0, end - start) for start, end in merged)
+        overlap = sum(max(0.0, min(end, qe) - max(start, qs))
+                      for start, end in merged for qs, qe in queue)
+        return min(max(0.0, total - overlap), MAX_BOX_EXEC_CREDIT_S)
+
     def _refresh_credit(self, now, full):
-        """Queue wait to leave out of the wall clock, capped at one wall cap (hard ceiling: 2x the cap). Never raises."""
-        if self.wall_credit_fn is None:
-            return 0.0
+        """Queue wait + active box execution to leave out of the wall clock, capped at one wall cap (hard ceiling: 2x the cap). Never raises."""
         if full or self._credit_at is None or not 0 <= now - self._credit_at < WALL_CREDIT_REFRESH_S:
             try:
-                self.credited_s = min(max(0.0, float(self.wall_credit_fn(now, full))), self.wall_s)
+                base = max(0.0, float(self.wall_credit_fn(now, full))) if self.wall_credit_fn else 0.0
+                interval_fn = getattr(self.wall_credit_fn, 'intervals', None)
+                if interval_fn:
+                    offset = time.time() - time.monotonic()
+                    queue = [(start - offset, end - offset) for start, end in interval_fn()]
+                    box = self._box_execution_s(now, queue)
+                else:
+                    # An opaque credit source cannot establish non-overlap.
+                    box = max(0.0, self._box_execution_s(now, []) - base)
+                self.credited_s = min(base, self.wall_s) + box
+                self._credit_at = now
             except Exception:
-                pass  # keep the last credit; a broken ledger must not stop or extend a lane unpredictably
-            self._credit_at = now
+                pass  # preserve the last known credit
         return self.credited_s
 
     def wall_expired(self, now):
@@ -630,12 +681,34 @@ class Guard:
             self.reason = 'wall-clock'
         return self.reason
 
+    def _maybe_wrapup_steer(self, now):
+        """One wrap-up steer at WRAP_UP_LEAD_S of remaining effective wall time (after credits). Never raises."""
+        fn = self.wrapup_steer_fn
+        if fn is None or self._wrapup_fired or not self.wall_s:
+            return
+        if self.wall_s < WRAP_UP_MIN_WALL_S:
+            return
+        now = float(now)
+        self._refresh_credit(now, False)
+        remaining = self.wall_s - ((now - self.wall_origin) - self.credited_s)
+        if remaining <= WRAP_UP_LEAD_S:
+            self._refresh_credit(now, True)
+            remaining = self.wall_s - ((now - self.wall_origin) - self.credited_s)
+            if remaining <= WRAP_UP_LEAD_S:
+                try:
+                    self._wrapup_fired = fn(WRAP_UP_TEXT) is not False
+                except Exception:
+                    pass  # retry on the next poll; a missing stream must not stop the lane
+
     def poll(self, now):
         """Time-based stop. The wall deadline holds even while a tool is still running;
         the silence clock does not run while a tool or a background task is in flight."""
         if self.reason:
             return self.reason
-        if self.check_wall(now) or self.inflight or self.live_tasks:
+        if self.check_wall(now):
+            return self.reason
+        self._maybe_wrapup_steer(now)
+        if self.inflight or self.live_tasks:
             return self.reason
         now = float(now)
         idle = now - self.last_tool_at
@@ -720,14 +793,21 @@ class Guard:
             self.reads += 1
         if name.lower() == 'monitor' or str(args.get('run_in_background')).lower() == 'true':
             self.background = True
+        # A remote box run spans the tool call and its result: track the interval for the wall-clock credit.
+        is_box = isinstance(command, str) and box_run(command)
+        is_box_wait = isinstance(command, str) and bool(re.search(r'(?:^|\s)(?:\S*/)?wait-terminal\.py(?:\s|$)', command))
+        if is_box or is_box_wait:
+            self._box_starts[self.call_n] = float(now)
         if name.lower() in EDIT_TOOLS:
             kind = 'edit'
         elif isinstance(command, str) and git_commit(command):
             kind = 'commit'
         elif isinstance(command, str) and git_push(command):
             kind = 'push'
-        elif isinstance(command, str) and box_run(command):
+        elif is_box:
             kind = 'boxrun'
+        elif is_box_wait:
+            kind = 'boxwait'
         elif name.lower() == 'bash' and self.diff_fn:
             kind = 'bash'
         else:
@@ -782,9 +862,15 @@ class Guard:
             spec = self._take_pending(block, solo)
             if not spec:
                 continue
-            if spec['kind'] == 'boxrun':
+            if spec['kind'] in ('boxrun', 'boxwait'):
                 if _result_executed(block):
-                    self._progress()
+                    start = self._box_starts.pop(spec['n'], None)
+                    if start is not None:
+                        self._box_intervals.append((start, float(now)))
+                    if spec['kind'] == 'boxrun':
+                        self._progress()
+                else:
+                    self._box_starts.pop(spec['n'], None)
             elif not _result_failed(block):
                 if spec['kind'] in ('edit', 'push') or (spec['kind'] == 'commit' and self._commit_moved_head()):
                     self._progress()
