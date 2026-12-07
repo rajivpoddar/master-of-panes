@@ -31,7 +31,7 @@ HOME = Path.home()
 INSTALLED = HOME / '.claude/scripts'
 PM_REPO = HOME / 'Downloads/projects/heydonna-app'
 WORKTREES = Path('/private/tmp/proxy-worktrees')
-MIRROR = WORKTREES / '.source.git'
+MIRROR = HOME / '.cache/proxy-agent/source.git'
 NAME = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}')
 PY = [sys.executable, '-I']
 
@@ -635,8 +635,8 @@ def requested_branch(brief):
     return branches[0]
 
 
-def branch_holder(branch):
-    records = git(MIRROR, 'worktree', 'list', '--porcelain').split('\n\n')
+def branch_holder(branch, mirror=None):
+    records = git(mirror or MIRROR, 'worktree', 'list', '--porcelain').split('\n\n')
     for record in records:
         lines = record.splitlines()
         if 'branch refs/heads/' + branch in lines:
@@ -644,7 +644,7 @@ def branch_holder(branch):
     return None
 
 
-def release_dead_holder(holder, branch):
+def release_dead_holder(holder, branch, mirror=None):
     # Only our own named lane worktrees can be reclaimed. An ambiguous process
     # view, dirty checkout or unpushed commit is a lock, never a deletion.
     if holder.parent != WORKTREES or not NAME.fullmatch(holder.name) or holder.is_symlink():
@@ -659,7 +659,7 @@ def release_dead_holder(holder, branch):
         if git(holder, 'status', '--porcelain', '--untracked-files=all', '--ignored=matching'):
             raise Refusal(2, 'BRANCH_LOCKED ' + str(holder))
         git(holder, 'merge-base', '--is-ancestor', 'HEAD', 'refs/remotes/origin/' + branch)
-        git(MIRROR, 'worktree', 'remove', str(holder))
+        git(mirror or MIRROR, 'worktree', 'remove', str(holder))
     except (OSError, subprocess.SubprocessError):
         raise Refusal(2, 'BRANCH_LOCKED ' + str(holder))
 
@@ -827,12 +827,24 @@ def cwd_for(args, req, env=None):
     branch = None if req.pm_role else requested_branch(req.brief)  # a PM role starts detached at origin/main and fetches what it needs
     if env.get('PROXY_AGENT_SHADOW') == '1':
         return shadow_checkout(src, path, branch)
-    # Keep both the checkout and linked Git administrative state inside the
-    # existing /tmp write fence. Never write branch custody to the PM checkout.
+    # Share the old lock during migration; legacy lanes keep their existing Git state.
     with lock(WORKTREES / '.source.lock'):
-        if not MIRROR.exists():
-            git(WORKTREES, 'init', '--bare', str(MIRROR))
-            git(MIRROR, 'remote', 'add', 'origin', git(PM_REPO, 'remote', 'get-url', 'origin'))
+        legacy = WORKTREES / '.source.git'
+        origin = git(PM_REPO, 'remote', 'get-url', 'origin')
+        if not os.path.lexists(MIRROR):
+            MIRROR.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            # Build away from the destination, so interruption cannot publish a partial mirror.
+            with tempfile.TemporaryDirectory(prefix='.source-migration-', dir=MIRROR.parent) as temp:
+                candidate = Path(temp) / 'source.git'
+                if legacy != MIRROR and os.path.lexists(legacy):
+                    if legacy.is_symlink() or legacy.stat().st_uid != os.getuid() or git(legacy, 'remote', 'get-url', 'origin') != origin:
+                        raise Refusal(2, 'unverified_worktree_mirror')
+                    git(WORKTREES, 'clone', '--bare', '--no-hardlinks', str(legacy), str(candidate))
+                    git(candidate, 'remote', 'set-url', 'origin', origin)
+                else:
+                    git(WORKTREES, 'init', '--bare', str(candidate))
+                    git(candidate, 'remote', 'add', 'origin', origin)
+                os.rename(candidate, MIRROR)
         repair_missing_mirror_head()
         if MIRROR.is_symlink() or MIRROR.stat().st_uid != os.getuid() or git(MIRROR, 'remote', 'get-url', 'origin') != git(PM_REPO, 'remote', 'get-url', 'origin'):
             raise Refusal(2, 'unverified_worktree_mirror')
@@ -851,6 +863,22 @@ def cwd_for(args, req, env=None):
                 git(MIRROR, 'fetch', '--no-tags', 'origin', '+' + remote_ref + ':refs/remotes/origin/' + branch)
             except subprocess.SubprocessError:
                 raise Refusal(2, 'BRANCH_FETCH_FAILED ' + branch)
+            # Legacy lanes retain branch custody; reclaim only under the existing
+            # clean, pushed, no-live-process checks.
+            if legacy != MIRROR and legacy.exists():
+                if legacy.is_symlink() or legacy.stat().st_uid != os.getuid() or git(legacy, 'remote', 'get-url', 'origin') != origin:
+                    raise Refusal(2, 'unverified_worktree_mirror')
+                holder = branch_holder(branch, legacy)
+                if holder:
+                    release_dead_holder(holder, branch, legacy)
+                old_ref = capture(['git', '-C', str(legacy), 'rev-parse', '--verify', '--quiet', remote_ref])
+                if old_ref.returncode == 0:
+                    try:
+                        git(MIRROR, 'merge-base', '--is-ancestor', old_ref.stdout.strip(), 'refs/remotes/origin/' + branch)
+                    except subprocess.SubprocessError:
+                        raise Refusal(2, 'BRANCH_UNPUSHED ' + branch)
+                elif old_ref.returncode != 1:
+                    raise Refusal(2, 'BRANCH_FETCH_FAILED ' + branch)
             holder = branch_holder(branch)
             if holder:
                 release_dead_holder(holder, branch)

@@ -234,6 +234,13 @@ def test_finish_passes_the_patch_to_the_stop_line_then_removes_the_tree(repo, tm
     assert 'WORKTREE_REMOVED' in lane.log.read_text()
 
 
+def test_resumed_legacy_lane_reclaims_from_legacy_mirror(repo, tmp_path, monkeypatch):
+    lane, path, seen, _ = make_lane(repo, tmp_path, monkeypatch)
+    monkeypatch.setattr(worker, 'MIRROR', tmp_path / 'durable' / 'source.git')
+    assert lane.finish(0) == 0
+    assert seen.read_text() == 'worktree=remove' and not path.exists()
+
+
 def test_finish_clean_tree_is_removed_with_no_patch(repo, tmp_path, monkeypatch):
     lane, path, seen, _ = make_lane(repo, tmp_path, monkeypatch)
     assert lane.finish(143) == 143

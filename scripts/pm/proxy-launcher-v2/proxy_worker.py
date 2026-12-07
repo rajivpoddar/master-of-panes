@@ -630,7 +630,11 @@ class Lane:
         if self.stop_reason == 'capacity-stop' or self.env.get('PROXY_AGENT_KEEP_WORKTREE') == '1':
             return None
         try:
-            return proxy_wt_reclaim.prepare(j['name'], j.get('cwd') or '', root=WORKTREES, mirror=MIRROR)
+            cwd = j.get('cwd') or ''
+            common = proxy_wt_reclaim._git(cwd, 'rev-parse', '--path-format=absolute', '--git-common-dir')
+            legacy = WORKTREES / '.source.git'
+            mirror = legacy if common.returncode == 0 and common.stdout.strip() == str(legacy) else MIRROR
+            return proxy_wt_reclaim.prepare(j['name'], cwd, root=WORKTREES, mirror=mirror)
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             print('PROXY_AGENT_WARN reason=worktree_reclaim_' + type(exc).__name__, file=sys.stderr)
             return None

@@ -863,6 +863,49 @@ def lane_fixture(tmp_path, monkeypatch):
     return repo, root, git
 
 
+def test_durable_mirror_survives_new_worktree_root(tmp_path, monkeypatch):
+    repo, root, git = lane_fixture(tmp_path, monkeypatch)
+    durable = tmp_path / 'cache' / 'source.git'
+    monkeypatch.setattr(launcher, 'MIRROR', durable)
+    monkeypatch.setattr(launcher, 'requested_branch', lambda _: None)
+    args = parse(['hd-builder', str(tmp_path / 'brief.md')], {'PROXY_AGENT_NAME': 'first'})
+    req = Request('hd-builder', 'auto', 1, '', {})
+    launcher.cwd_for(args, req)
+    first = git(durable, 'rev-parse', 'refs/remotes/origin/main')
+    monkeypatch.setattr(launcher, 'WORKTREES', tmp_path / 'fresh-lanes')
+    args.name = 'second'
+    lane = launcher.cwd_for(args, req)
+    assert git(lane, 'rev-parse', 'HEAD') == first
+    assert git(lane, 'rev-parse', '--git-common-dir') == str(durable)
+
+
+def test_durable_mirror_seeds_without_disturbing_legacy_lane(tmp_path, monkeypatch):
+    repo, root, git = lane_fixture(tmp_path, monkeypatch)
+    root.mkdir(mode=0o700)
+    legacy = root / '.source.git'
+    git(root, 'clone', '--bare', str(repo), str(legacy))
+    git(legacy, 'remote', 'set-url', 'origin', git(repo, 'remote', 'get-url', 'origin'))
+    git(repo, 'push', 'origin', 'HEAD:refs/heads/occupied')
+    git(legacy, 'branch', 'occupied', 'main')
+    old_lane = root / 'old-lane'
+    git(legacy, 'worktree', 'add', str(old_lane), 'occupied')
+    (old_lane / 'unsaved').write_text('keep')
+    durable = tmp_path / 'cache' / 'source.git'
+    monkeypatch.setattr(launcher, 'MIRROR', durable)
+    args = parse(['hd-builder', str(tmp_path / 'brief.md')], {'PROXY_AGENT_NAME': 'new-lane'})
+    req = Request('hd-builder', 'auto', 1, '', {})
+    monkeypatch.setattr(launcher, 'requested_branch', lambda _: None)
+    lane = launcher.cwd_for(args, req)
+    assert git(lane, 'rev-parse', '--git-common-dir') == str(durable)
+    assert git(durable, 'rev-parse', 'refs/heads/occupied') == git(old_lane, 'rev-parse', 'HEAD')
+    assert (old_lane / 'unsaved').read_text() == 'keep'
+    args.name = 'other-lane'
+    monkeypatch.setattr(launcher, 'requested_branch', lambda _: 'occupied')
+    with pytest.raises(launcher.Refusal, match='BRANCH_LOCKED'):
+        launcher.cwd_for(args, req)
+    assert (old_lane / 'unsaved').read_text() == 'keep'
+
+
 PM_LANE_ROLES = ('customer-artifact-investigator', 'mop-main-repair', 'pm-ops-tooling', 'pm-admission-reviewer', 'growth')
 DEV_LANE_ROLES = ('hd-builder', 'hd-planner', 'hd-proof-qa', 'hd-investigator', 'remote-qa-runner')
 
