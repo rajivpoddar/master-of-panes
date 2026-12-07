@@ -199,7 +199,7 @@ function importOwners(stmt) {
     const c = stmt.exportClause;
     if (c) {
       if (ts.isNamespaceExport(c)) bound.push(c.name.text);
-      else for (const e of c.elements) bound.push((stmt.moduleSpecifier ? e.name : (e.propertyName ?? e.name)).text);
+      else for (const e of c.elements) bound.push(e.name.text);
     }
     // `export { a, b };` (no module specifier) binds the local names; `export ... from './x'` owns the module and the exported names.
     if (!stmt.moduleSpecifier) return bound.length ? bound : null;

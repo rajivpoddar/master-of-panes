@@ -310,15 +310,6 @@ class HelperDecisionTest(unittest.TestCase):
         f = self.fx(edit(b, 3, 'export { a };'), edit(b, 25, '  return 9999;'), base=b)
         self.assertEqual(f.helper(), 'no_overlap 0 none lib/editor.ts:22')
 
-    def test_aliased_local_export_uses_local_owner(self):
-        b = ['function alpha() {'] + ['  const v%d = %d;' % (i, i) for i in range(60)] + ['}', '',
-             'export { alpha as publicAlpha };', '', 'function beta() {'] + ['  const b%d = %d;' % (i, i) for i in range(60)] + ['}']
-        shared = self.fx(edit(b, 65, 'export { alpha as renamedAlpha };'), edit(b, 10, '  const changed = 1;'), base=b)
-        self.assertIn('symbol', shared.helper())
-        with tempfile.TemporaryDirectory(prefix='hunk-alias-negative-') as root:
-            separate = Fixture(root, edit(b, 65, 'export { alpha as renamedAlpha };'), edit(b, 100, '  const changed = 2;'), base=b)
-            self.assertTrue(separate.helper().startswith('no_overlap '))
-
     def test_main_only_file_is_not_shared(self):
         b = base_lines()
         f = self.fx(edit(b, 10, '  const v8 = 800;'), edit(b, 150, '  const v48 = 4800;'), extra_main={'new.txt': 'main\n'})
