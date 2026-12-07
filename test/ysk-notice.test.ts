@@ -155,6 +155,42 @@ test("submenu missing after 1 aborts and remembers the note", async () => {
   assert.equal([...box.rows.values()][0], "retryable");
 });
 
+test("late submenu resumes only the matching custody without sending 1 again", async () => {
+  const late = pane([`Heads up · ${NOTE}`, "", "CI is not required before these merges.", SUBMENU], "");
+  const quote = yskSideAgentQuote(submenuBodyLines(late) ?? []) ?? "";
+  let phase: "sub" | "quote" | "suffixed" | "done" = "sub";
+  const box = harness(async () => phase === "sub" ? late : phase === "quote" ? pane([], quote)
+    : phase === "suffixed" ? pane([], quote + YSK_NOTICE_PROCESS_SUFFIX) : pane(["sent"], ""));
+  const destination = `${PIN.paneId}|${PIN.processId}|${PIN.sessionId}`;
+  box.deps.noticeCustody = (hash) => hash === yskNoteHash(NOTE)
+    ? { retryable: true, terminal: false, attempts: 1, destination } : null;
+  box.deps.claimNotice = (hash, dest) => hash === yskNoteHash(NOTE) && dest === destination ? "execute" : "consumed";
+  box.deps.sendLiteral = async (text) => {
+    box.keys.push(text);
+    if (text === "2") phase = "quote";
+    else if (text === YSK_NOTICE_PROCESS_SUFFIX) phase = "suffixed";
+  };
+  box.deps.pressEnter = async () => { phase = "done"; box.bump(); };
+  const result = await driveYskNotice(box.deps);
+  assert.equal(result.outcome, "submitted");
+  assert.equal(result.reason, "process_this_notice");
+  assert.deepEqual(box.keys, ["2", YSK_NOTICE_PROCESS_SUFFIX]);
+  assert.equal(box.enters(), 1);
+});
+
+test("late submenu without matching destination custody is untouched", async () => {
+  const late = pane([`Heads up · ${NOTE}`, "", "More detail.", SUBMENU], "");
+  for (const destination of [null, "%99|4242|sess-a", "%11|9999|sess-a", "%11|4242|other"]) {
+    const box = harness(async () => late);
+    box.deps.noticeCustody = () => destination === null ? null
+      : { retryable: true, terminal: false, attempts: 1, destination };
+    const result = await driveYskNotice(box.deps);
+    assert.equal(result.reason, "submenu_without_attempt");
+    assert.deepEqual(box.keys, []);
+    assert.equal(box.enters(), 0);
+  }
+});
+
 test("quote missing after 2 aborts without the suffix", async () => {
   let phase: "top" | "sub" = "top";
   const box = harness(async () => (phase === "top" ? top() : submenu()));

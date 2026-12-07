@@ -184,6 +184,7 @@ export type YskNoticeCustody = {
   retryable: boolean;
   terminal: boolean;
   attempts: number;
+  destination?: string;
 };
 
 /** One-way digest of a capture; never return raw diagnostic content. */
@@ -216,6 +217,21 @@ export function submenuBodyLines(snapshot: string | null | undefined): string[] 
     return body.length ? body : null;
   }
   return null;
+}
+
+/** Recover the original top-menu summary, excluding the expanded explanation. */
+function submenuHeaderNote(snapshot: string | null): string | null {
+  const lines = submenuBodyLines(snapshot);
+  if (!lines?.length) return null;
+  const match = HEADS_UP.exec(lines[0].trim());
+  if (!match) return null;
+  const continuation: string[] = [];
+  for (const line of lines.slice(1)) {
+    if (!line.trim()) break;
+    continuation.push(line.trim());
+  }
+  const note = normalizeYskNote([match[1], ...continuation].join(" "));
+  return note.length >= MIN_NOTE_CHARS ? note : null;
 }
 
 /** Exact composer text Choice 2 inserts for a learn-more body. */
@@ -371,17 +387,23 @@ export async function driveYskNotice(deps: YskDriveDeps): Promise<YskDriveResult
     if (parsed.kind === "none") return finish({ outcome: "noop", reason: "no_notice", keysSent, enterPresses: 0 });
     if (parsed.kind === "uncertain") return finish({ outcome: "noop", reason: parsed.reason, keysSent, enterPresses: 0 });
     if (parsed.kind === "draft") return finish({ outcome: "noop", reason: "draft_present", keysSent, enterPresses: 0 });
-    if (parsed.kind === "submenu") return finish({ outcome: "noop", reason: "submenu_without_attempt", keysSent, enterPresses: 0 });
-
-    const note = parsed.note;
+    const resume = parsed.kind === "submenu";
+    const note = resume ? submenuHeaderNote(first) : parsed.note;
+    if (!note || (resume && parsed.composer !== "")) {
+      return finish({ outcome: "noop", reason: "submenu_without_attempt", keysSent, enterPresses: 0 });
+    }
     const noteHash = yskNoteHash(note);
     const prior = deps.noticeCustody?.(noteHash) ?? null;
+    const destination = `${pin.paneId}|${pin.processId}|${pin.sessionId}`;
+    if (resume && (!prior?.retryable || prior.destination !== destination)) {
+      return finish({ outcome: "noop", reason: "submenu_without_attempt", keysSent, enterPresses: 0 });
+    }
     attempt = (prior?.attempts ?? 0) + 1;
     if (prior?.terminal) {
       return finish({ outcome: "noop", reason: "deduped", noteHash, keysSent, enterPresses: 0, pmLog: false });
     }
     // Later tick only. The first attempt may run during a live PM turn.
-    if (prior?.retryable && pin.activity !== "idle") {
+    if (!resume && prior?.retryable && pin.activity !== "idle") {
       return finish({ outcome: "noop", reason: "retry_waits_for_idle", noteHash, keysSent, enterPresses: 0 });
     }
     const sessionFence = (): string | null => deps.authority(pin);
@@ -417,11 +439,13 @@ export async function driveYskNotice(deps: YskDriveDeps): Promise<YskDriveResult
 
     const beforeDigit = await blocked((snapshot) => {
       const screen = parseYskCapture(snapshot);
-      return screen.kind === "top" && screen.note === note && screen.composer === "";
+      return resume
+        ? screen.kind === "submenu" && screen.composer === "" && submenuHeaderNote(snapshot) === note
+        : screen.kind === "top" && screen.note === note && screen.composer === "";
     });
     if (beforeDigit) return finish({ outcome: "noop", reason: beforeDigit, noteHash, keysSent, enterPresses: 0 });
 
-    const claim = deps.claimNotice(noteHash, `${pin.paneId}|${pin.processId}|${pin.sessionId}`);
+    const claim = deps.claimNotice(noteHash, destination);
     if (claim === null) return finish({ outcome: "noop", reason: "custody_unreadable", noteHash, keysSent, enterPresses: 0 });
     if (claim === "terminal") {
       return finish({ outcome: "noop", reason: "deduped", noteHash, keysSent, enterPresses: 0, pmLog: false });
@@ -429,19 +453,22 @@ export async function driveYskNotice(deps: YskDriveDeps): Promise<YskDriveResult
     if (claim === "consumed") return finish({ outcome: "noop", reason: "deduped", noteHash, keysSent, enterPresses: 0 });
     claimedHash = noteHash;
 
-    const stillTop = await blocked((snapshot) => {
-      const screen = parseYskCapture(snapshot);
-      return screen.kind === "top" && screen.note === note && screen.composer === "";
-    });
-    if (stillTop) return finish({ outcome: "abort", reason: stillTop, noteHash, keysSent, enterPresses: 0 });
-    await deps.sendLiteral("1", pin);
-    keysSent.push("1");
-    const submenu = await pollCapture(tracked, pin, deps.submenuTimeoutMs ?? 2000, (snapshot) => {
-      const screen = parseYskCapture(snapshot);
-      if (screen.kind !== "submenu" || screen.composer !== "") return false;
-      const frame = composerFrame(snapshot);
-      return !!frame && squashHas(frame.above, note);
-    });
+    let submenu = first;
+    if (!resume) {
+      const stillTop = await blocked((snapshot) => {
+        const screen = parseYskCapture(snapshot);
+        return screen.kind === "top" && screen.note === note && screen.composer === "";
+      });
+      if (stillTop) return finish({ outcome: "abort", reason: stillTop, noteHash, keysSent, enterPresses: 0 });
+      await deps.sendLiteral("1", pin);
+      keysSent.push("1");
+      submenu = await pollCapture(tracked, pin, deps.submenuTimeoutMs ?? 15000, (snapshot) => {
+        const screen = parseYskCapture(snapshot);
+        if (screen.kind !== "submenu" || screen.composer !== "") return false;
+        const frame = composerFrame(snapshot);
+        return !!frame && squashHas(frame.above, note);
+      });
+    }
     if (!submenu) {
       return finish({ outcome: "abort", reason: "submenu_missing", noteHash, keysSent, enterPresses: 0 });
     }
@@ -449,7 +476,8 @@ export async function driveYskNotice(deps: YskDriveDeps): Promise<YskDriveResult
     const beforeChat = await blocked((snapshot) => {
       const screen = parseYskCapture(snapshot);
       const frame = composerFrame(snapshot);
-      return screen.kind === "submenu" && screen.composer === "" && !!frame && squashHas(frame.above, note);
+      return screen.kind === "submenu" && screen.composer === "" && !!frame &&
+        (resume ? submenuHeaderNote(snapshot) === note : squashHas(frame.above, note));
     });
     if (beforeChat) return finish({ outcome: "abort", reason: beforeChat, noteHash, keysSent, enterPresses: 0 });
     const ownedQuote = yskSideAgentQuote(submenuBodyLines(submenu) ?? []);

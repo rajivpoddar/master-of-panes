@@ -437,11 +437,10 @@ const yskNoticeTick = (): void => {
       // readable claude pane (idle or mid-turn) and an empty composer. A
       // running turn queues the note; it does not defer it.
       const peek = parseYskCapture(await capturePaneSnapshot(config.pmPaneAddress, true));
-      if (peek.kind !== "top") {
+      if (peek.kind !== "top" && peek.kind !== "submenu") {
         const reason = peek.kind === "uncertain" ? peek.reason
           : peek.kind === "draft" ? "draft_present"
           : peek.kind === "unreadable" ? "composer_unreadable"
-          : peek.kind === "submenu" ? "submenu_without_attempt"
           : "no_notice";
         console.log(`[ysk-notice] outcome=noop reason=${reason} keys=0 enter=0`);
         return;
@@ -492,6 +491,7 @@ const yskNoticeTick = (): void => {
               retryable: row.state === "started" && row.reason === "submenu_missing" && row.attempts < 3,
               terminal: row.state === "ambiguous" && row.reason === "failed",
               attempts: row.attempts,
+              destination: row.destination,
             };
           } catch {
             return null;
