@@ -25,7 +25,7 @@ sys.path.insert(0, str(SCRIPTS))  # -I excludes the script directory; add this t
 from proxy_burn import Burn, sarvam_transcripts
 from proxy_bans import restrictions
 import grok_meter
-from proxy_pools import INK, REVIEW_TYPES, Request, decide, identity, model_arg, nested_models, pool_of, resolved_type, runner_of, sizing
+from proxy_pools import INK, REVIEW_TYPES, Request, decide, identity, model_arg, nested_models, pool_of, resolve_pin, resolved_type, runner_of, sizing
 
 HOME = Path.home()
 INSTALLED = HOME / '.claude/scripts'
@@ -936,6 +936,60 @@ class LaunchParser(argparse.ArgumentParser):
         super().error(message)
 
 
+PIN_REASONS = ('per_issue_ban', 'save_sync_continuation', 'spark_infra', 'explicit_rajiv_pin')
+PIN_REFUSED_RC = 78
+
+
+def pin_guard(args, req, env, health):
+    """Refuse an explicit paid --model while Spark is healthy with free seats.
+
+    Spark unhealthy or full keeps today's behavior; unpinned (auto) is unchanged.
+    12b/qa reviewer launches whose model is fixed by policy are exempt (automatic, no refusal).
+    """
+    if args.model == 'auto':
+        return
+    model = resolve_pin(args.model)
+    if not model:
+        return  # malformed pin: behave as today (refused downstream by policy_reason)
+    if pool_of(model) == 'spark':
+        return  # Spark/Inkling pin is not paid
+    if not health(INK):
+        return  # Spark unhealthy: behave as today
+    free = spark_limit(env) - live_pools(env, exclude=args.name).get('spark', 0)
+    if free <= 0:
+        return  # Spark full: behave as today
+    reason = args.pin_reason
+    if reason in PIN_REASONS and (reason != 'explicit_rajiv_pin' or args.pin_ts):
+        args.pin_reason = reason
+        return
+    if req.role in REVIEW_TYPES:
+        args.pin_reason = 'policy_reviewer_pin'  # automatic exemption, not a refusal
+        return
+    raise Refusal(PIN_REFUSED_RC,
+                  f'PIN_REFUSED spark_free={free} model={model} need --pin-reason '
+                  '{per_issue_ban|save_sync_continuation|spark_infra|explicit_rajiv_pin}')
+
+
+def log_pin_reason(args, env):
+    """Record the pin exemption into the queued launch.json (best effort)."""
+    if not args.pin_reason:
+        return
+    path = run_root(env) / args.name / 'active' / 'launch.json'
+    try:
+        spec = read_json(path)
+    except Exception:
+        return
+    if not isinstance(spec, dict):
+        return
+    spec['pin_reason'] = args.pin_reason
+    if args.pin_reason == 'explicit_rajiv_pin' and args.pin_ts:
+        spec['pin_ts'] = args.pin_ts
+    try:
+        atomic(path, spec)
+    except OSError:
+        pass
+
+
 def launch_parser(strict=False):
     """The ONE launch grammar. allow_abbrev is off so it agrees with proxy_dispatch.option, which matches exact option names only."""
     p = LaunchParser(strict=strict, allow_abbrev=False)
@@ -949,6 +1003,8 @@ def launch_parser(strict=False):
     p.add_argument('--pm-role', action='store_true')
     p.add_argument('--resume')
     p.add_argument('--dry-run', action='store_true')
+    p.add_argument('--pin-reason', default='')
+    p.add_argument('--pin-ts', default='')
     p.add_argument('--data-scope', help=argparse.SUPPRESS)
     p.add_argument('--qa-mode', help=argparse.SUPPRESS)
     p.add_argument('--check-segment', type=Path, help=argparse.SUPPRESS)
@@ -1232,8 +1288,10 @@ def start(args, req, argv, handoff):
     env = req.env
     reservation = run_root(env) / '.v2-admission' / (args.name + '.json')
     original = [f'--orig-arg={a}' for a in argv]
+    pin_guard(args, req, env, spark_health(env))
     if not args.dry_run:
         state(args, 'queue', ['--type', req.role, '--brief', str(args.original), *original], check=False)
+        log_pin_reason(args, env)
     host_gate(env)
     review(args, 'check')
     d = choose(args, req, env, reservation)
