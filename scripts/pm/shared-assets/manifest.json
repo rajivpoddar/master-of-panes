@@ -420,7 +420,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-pm-buddhi",
-      "sha256": "07b50045778f566c96f0eaf448e3ad39fbb6897f0f2fba3f7f5e5137cbedef0d",
+      "sha256": "0878d9abde4ddab353607db8db0f676de8db1536b830b048a6112d734912aca0",
       "source_path": "claude/rules/20-buddhi-pm.md"
     },
     {
@@ -1451,7 +1451,7 @@
       "dependency_status": "closed",
       "mode": 493,
       "ownership_class": "shared-claude-qa-tooling",
-      "sha256": "563115cecc8f6bbcd7eb1bb33c628ea24010b56fd76b7ea07ac89d64234c673b",
+      "sha256": "6565333936ba8b65e4a924d72c42d9d662543c99c14cfb438ce1bb8decd4aff1",
       "source_path": "claude/scripts/remote-qa-spec.sh"
     },
     {

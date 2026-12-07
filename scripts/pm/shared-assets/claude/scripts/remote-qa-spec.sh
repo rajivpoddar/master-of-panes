@@ -979,6 +979,15 @@ ssh "${ssho[@]}" "root@$ip" "set -e; cd /work/heydonna-app; git cat-file -e '$he
 # The box was provisioned at the branch tip; the exact head may carry a different lockfile.
 "$rtb" run "$box" -- bun install --frozen-lockfile >"$out/deps.log" 2>&1
 fi
+# Batch overlay for the AC-4 diagnostic spec (#13651): test-only transform applied to the box checkout BEFORE the runtime,
+# so candidate and baseline both run bounded, fail-closed batches. Inert for every other spec.
+if [ "$spec" = tests/e2e/specs/qa-tests/blank-navigation-span-diagnostic-12887.spec.ts ]; then
+  _overlay_src="$PWD/scripts/qa/blank_nav_batch_spec.py"
+  [ -r "$_overlay_src" ] || { echo 'QA_BATCH_OVERLAY_REFUSED: overlay script missing at $PWD/scripts/qa/blank_nav_batch_spec.py (invoke the controller from the repo checkout)' >&2; exit 1; }
+  qa_put "$_overlay_src" /root/qa/blank_nav_batch_spec.py
+  qa_rsh "set -e; cd '$remote'; python3 -I /root/qa/blank_nav_batch_spec.py '$spec'" >"$out/batch-overlay.log" 2>&1 || { echo 'QA_BATCH_OVERLAY_FAILED (see batch-overlay.log)' | tee -a "$out/lane.txt" >&2; exit 1; }
+  echo "QA_BATCH_OVERLAY ok spec=$spec" | tee -a "$out/lane.txt"
+fi
 qa_put "$env_file" "$remote/.env.local.next"
 qa_put "$pem" /root/qa/synth-private.pem
 qa_put "$HOME/.claude/scripts/remote-qa-config.cjs" /root/qa/config.cjs
