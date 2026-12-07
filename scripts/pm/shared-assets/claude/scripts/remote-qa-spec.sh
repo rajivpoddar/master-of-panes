@@ -861,7 +861,9 @@ cleanup() {
       qa_no_box=1
       echo "QA_BOX_NOT_ACQUIRED playwright_ran=no detail=$(tail -n 1 "$out/up.log" 2>/dev/null | cut -c1-200)" | tee -a "$out/lane.txt" >&2
     fi
+    local pre_label_rc="$rc"
     onmiss_label "$out" "$rc" "$run_id"; rc=$ONMISS_RC; verdict=$ONMISS_VERDICT; reason=$ONMISS_REASON
+    if [ "${qa_cap_refused:-}" = 1 ] && [ "$pre_label_rc" = 2 ]; then rc=2; reason=QA_PR_TICKET_CAP; fi
     echo "LLM_MODE=$(llm_label) label=$ONMISS_LABEL live_captures=$ONMISS_CAPTURES charged_upper_bound_usd=$ONMISS_BOUND${exact_manifest:+ exact_manifest_sha256=$exact_digest readback_match=$ONMISS_MATCH join=$ONMISS_JOIN}${reason:+ reason=$reason} payloads=staged+canonical-put-if-absent canonical_writes=$ONMISS_PUBLISHED" | tee -a "$out/lane.txt"
   fi
   if [ "$media_status" = PARTIAL ]; then
@@ -903,6 +905,51 @@ if [ -n "$pool_lane" ]; then
 else
   up_env=(); up_extra=()
 fi
+# BEGIN QA_PR_TICKET_CAP_CHECK
+qa_pr_ticket_cap_check() {
+  local result rc
+  result=$(python3 -I - "$head" "${QA_PR_TICKET_CAP:-2}" "${RTB_STATE:-$HOME/.cache/rtb-state}/pool" <<'PY'
+import fcntl, json, os, re, sys
+head, cap, pool = sys.argv[1:]
+try:
+    if not re.fullmatch(r'[0-9]+', cap) or int(cap) < 1:
+        raise ValueError('invalid cap')
+    # The ledger writers take this same lock; never wait on a stuck writer.
+    with open(os.path.join(pool, '.lock'), 'rb') as lock:
+        fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        names = os.listdir(pool)
+        queue = os.path.join(pool, 'queue')
+        tickets = os.listdir(queue)
+        pattern = re.compile(r'^qa-spec-s(?:[0-9]+|x)-' + re.escape(head[:8]) + r'-[0-9]+$')
+        matches = []
+        for name in names:
+            if not name.endswith('.lease'):
+                continue
+            with open(os.path.join(pool, name)) as f:
+                row = json.load(f)
+            if pattern.fullmatch(str(row.get('owner', ''))) and row.get('state') in ('leased', 'preempting'):
+                matches.append('lease:' + str(row.get('alias') or name))
+        for name in tickets:
+            if not name.endswith('.json'):
+                continue
+            with open(os.path.join(queue, name)) as f:
+                row = json.load(f)
+            if pattern.fullmatch(str(row.get('owner', ''))) and not row.get('granted'):
+                matches.append('ticket:' + name[:-5])
+    if len(matches) >= int(cap):
+        print('QA_PR_TICKET_CAP: head=' + head[:8] + ' cap=' + cap + ' live=' + ','.join(matches))
+        sys.exit(2)
+except Exception as exc:
+    print('QA_PR_TICKET_CAP_UNAVAILABLE: ' + str(exc))
+    sys.exit(1)
+PY
+  ) && rc=0 || rc=$?
+  if [ "$rc" = 2 ]; then printf '%s\n' "$result" >&2; return 2; fi
+  if [ "$rc" != 0 ]; then printf '%s\n' "${result:-QA_PR_TICKET_CAP_UNAVAILABLE: snapshot failed}" >&2; fi
+  return 0
+}
+# END QA_PR_TICKET_CAP_CHECK
+if [ -n "$pool_lane" ]; then qa_pr_ticket_cap_check || { qa_cap_refused=1; exit 2; }; fi
 qa_spec_owner="qa-spec-s${slot:-x}-${head:0:8}-$$"
 env ${up_env[@]+"${up_env[@]}"} "$rtb" up --owner "$qa_spec_owner" --branch "$branch" --provider "$provider" --ttl "$ttl" ${up_extra[@]+"${up_extra[@]}"} >"$out/up.log" 2>&1 || { cat "$out/up.log" >&2; exit 1; }
 box=$(sed -n 's/^BOX=//p' "$out/up.log")
