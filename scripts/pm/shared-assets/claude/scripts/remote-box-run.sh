@@ -14,6 +14,8 @@ set -u
 
 RTB="${REMOTE_TEST_BOX:-$HOME/.claude/scripts/remote-test-box.sh}"
 POLL_SLEEP="${REMOTE_BOX_RUN_POLL_S:-1}"
+# Pass the invoking run's progress receipt to every remote-test-box subprocess.
+export RTB_WAIT_RUN_ID="${RTB_WAIT_RUN_ID:-}" RTB_WAIT_RECEIPT="${RTB_WAIT_RECEIPT:-}"
 
 lease=()
 cmd=()
