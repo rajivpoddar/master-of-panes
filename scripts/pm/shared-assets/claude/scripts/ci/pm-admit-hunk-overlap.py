@@ -193,15 +193,20 @@ function importOwners(stmt) {
         else for (const e of c.namedBindings.elements) bound.push(e.name.text);
       }
     }
-  } else if (ts.isExportDeclaration(stmt) && stmt.moduleSpecifier) {
-    spec = stmt.moduleSpecifier;
+    return ['import:' + (ts.isStringLiteralLike(spec) ? spec.text : spec.getText(source)), ...bound];
+  }
+  if (ts.isExportDeclaration(stmt)) {
     const c = stmt.exportClause;
     if (c) {
       if (ts.isNamespaceExport(c)) bound.push(c.name.text);
       else for (const e of c.elements) bound.push(e.name.text);
     }
-  } else return null;
-  return ['import:' + (ts.isStringLiteralLike(spec) ? spec.text : spec.getText(source)), ...bound];
+    // `export { a, b };` (no module specifier) binds the local names; `export ... from './x'` owns the module and the exported names.
+    if (!stmt.moduleSpecifier) return bound.length ? bound : null;
+    spec = stmt.moduleSpecifier;
+    return ['import:' + (ts.isStringLiteralLike(spec) ? spec.text : spec.getText(source)), ...bound];
+  }
+  return null;
 }
 // A top-level module mock `vi.mock('<module>', factory)` (also doMock / unmock / doUnmock, and jest.*) is owned like an import of that module:
 // `import:<module>`. The same module mocked or imported on both sides is a shared symbol; mocks of different modules are independent and
@@ -248,6 +253,12 @@ for (const stmt of source.statements) {
   if (!moduleMock(stmt)) continue;
   for (let l = startLine(stmt) - 1; l >= 1 && !inStatement[l]; l--) if (!grid[l]) grid[l] = { n: [], z: 1 };
   for (let l = endLine(stmt) + 1; l < grid.length - 1 && !inStatement[l]; l++) if (!grid[l]) grid[l] = { n: [], z: 1 };
+}
+// Blank lines between top-level statements own nothing: neutral, like the import/describe gap rule.
+// Comment-only lines stay ownerless (a stray comment refuses rather than guesses).
+const tlLines = source.text.split('\n');
+for (let l = 1; l < grid.length - 1; l++) {
+  if (!grid[l] && l <= tlLines.length && (tlLines[l - 1] || '').trim() === '') grid[l] = { n: [], z: 1 };
 }
 const owners = [];
 for (let l = 1; l < grid.length; l++) {

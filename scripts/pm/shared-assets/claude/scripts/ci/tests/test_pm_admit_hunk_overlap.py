@@ -293,6 +293,23 @@ class HelperDecisionTest(unittest.TestCase):
         f = self.fx(edit(b, 202, 'export const LIMIT = 5;'), b + ['export const LIMIT_ALIAS = 3;'], base=b)
         self.assertEqual(f.helper(), 'no_overlap 0 none lib/editor.ts:61')   # was 62: pre-existing off-by-one (append anchor 263 - edit 202)
 
+    def test_deletion_hunk_spanning_blank_lines_is_neutral(self):
+        """Real case convex/creditsLedger.ts (PR #15824): a deletion hunk covering blank lines between two
+        top-level declarations must not report ownership unknown."""
+        b = (['export function alpha() {'] + ['  return %d;' % i for i in range(18)] + ['}']     # 1-20
+             + ['']                                                                            # 21
+             + ['export function beta() {'] + ['  return %d;' % i for i in range(18)] + ['}']   # 22-41
+             + ['export function gamma() {'] + ['  return %d;' % i for i in range(56)] + ['}'])  # 42-99
+        f = self.fx(edit(b, 80, '  return 800;'), b[41:], base=b)
+        self.assertEqual(f.helper(), 'no_overlap 0 none lib/editor.ts:39')
+
+    def test_export_without_module_specifier_is_owned(self):
+        """Real case convex/creditsLedger.ts (PR #15824): an `export { a, b };` line is owned by the exported names."""
+        b = ['import { a } from "./a";', 'import { b } from "./b";', 'export { a, b };'] + [''] + \
+            ['export function f() {'] + ['  return %d;' % i for i in range(20)] + ['}']
+        f = self.fx(edit(b, 3, 'export { a };'), edit(b, 25, '  return 9999;'), base=b)
+        self.assertEqual(f.helper(), 'no_overlap 0 none lib/editor.ts:22')
+
     def test_main_only_file_is_not_shared(self):
         b = base_lines()
         f = self.fx(edit(b, 10, '  const v8 = 800;'), edit(b, 150, '  const v48 = 4800;'), extra_main={'new.txt': 'main\n'})
