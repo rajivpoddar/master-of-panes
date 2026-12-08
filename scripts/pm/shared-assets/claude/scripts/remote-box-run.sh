@@ -87,6 +87,31 @@ write_receipt() {
 }
 printf 'PROOF_RUN_DIR=%s\n' "$run_dir" >&2
 
+# `down` runs in its OWN session, then this wrapper waits for it (bounded). A lane stop is SIGTERM then SIGKILL of
+# this process group: begin-release has already set the lease to `releasing`, and a `down` killed mid-SSH leaves the
+# reset unfinished, so reap quarantines the box 15 min later ("transport_unknown orphaned reset"). Outside the group
+# the reset completes after the lane dies, and the box is handed on only after the verified reset (custody unchanged).
+# Rajiv C0ALZJHGE49 thread 1796714951.598329. Without perl, falls back to a plain in-group `down`.
+detached_down() {
+  local tag="$run_dir/down" waited=0 maxw="${REMOTE_BOX_RUN_DOWN_WAIT_S:-900}" pid
+  if ! command -v perl >/dev/null 2>&1; then
+    "$RTB" down "$box" >>"$log" 2>&1 || true
+    return 0
+  fi
+  ( perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' sh -c \
+      'echo $$ >"$1.pid"; rc=0; "$2" down "$3" >>"$4" 2>&1 </dev/null || rc=$?; echo "$rc" >"$1.rc"' \
+      _ "$tag" "$RTB" "$box" "$log" >/dev/null 2>&1 </dev/null & )
+  until [[ -f "$tag.rc" ]]; do
+    pid="$(cat "$tag.pid" 2>/dev/null || true)"
+    if [[ -n "$pid" ]] && ! kill -0 "$pid" 2>/dev/null && [[ ! -f "$tag.rc" ]]; then
+      break  # the detached down died without a result
+    fi
+    (( waited >= maxw * 5 )) && break
+    waited=$((waited + 1))
+    sleep 0.2
+  done
+}
+
 release_lease() {
   if [[ "$released" -eq 0 ]]; then
     released=1
@@ -94,7 +119,7 @@ release_lease() {
       box="$(sed -n 's/^BOX=//p' "$log.up" | head -n 1 || true)"
     fi
     if [[ -n "$box" ]]; then
-      "$RTB" down "$box" >>"$log" 2>&1 || true
+      detached_down
     fi
   fi
 }

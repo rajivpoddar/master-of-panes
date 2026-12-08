@@ -1379,7 +1379,7 @@
       "dependency_status": "closed",
       "mode": 493,
       "ownership_class": "shared-claude-proxy-launcher",
-      "sha256": "b6b5dd1e4b6075eafa2f070118123af74293243fca4d541009fdd25c3af85ea4",
+      "sha256": "c27319455490e5b1174c41df80e419e1e78ececec055f471558c3803a3dc9952",
       "source_path": "claude/scripts/remote-box-run.sh"
     },
     {
@@ -1676,7 +1676,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-proxy-launcher",
-      "sha256": "0502ac2ab719858819283fedb4dec2132e7f6ade494e84a2832677f98d5a033d",
+      "sha256": "f3dc70d2eb5700d7f915ff696721e2e21e34df760ebeefba686dd3e6cecb816f",
       "source_path": "claude/scripts/tests/test_remote_box_run.py"
     },
     {
@@ -1694,7 +1694,7 @@
       "dependency_status": "closed",
       "mode": 493,
       "ownership_class": "shared-claude-proxy-launcher",
-      "sha256": "8e7ad3ac93724fab2bfc06f2728a58699aebd621c4d861130d588c77abd0dfa0",
+      "sha256": "e41cf6b421058c89025e42869f01844137a44007d4cf6cbf2004f5324308ebeb",
       "source_path": "claude/scripts/wait-terminal.py"
     },
     {
@@ -2072,7 +2072,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-proxy-skill",
-      "sha256": "995536bab1ed0885afb48139baf11bd5f4995dbd11e10bd8ba13b758a2e802e2",
+      "sha256": "d34bb6076088a8e31786f74c1e52dd10a9498b92809ca559de503bad9e4f3e32",
       "source_path": "claude/skills/proxy-agent/SKILL.md"
     },
     {

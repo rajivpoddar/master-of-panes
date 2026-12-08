@@ -13,6 +13,8 @@ Admission = burn pace + provider cooldown + physical limits (memory/disk/Spark);
 
 On rc 73 `IN_PROCESS_AVAILABLE type=… burn=… ceiling=…`, launch the same eligible brief once as an in-process Agent. On rc 74, use the existing queue receipt. Start at `Skill(launch-agent)`.
 
+**Run bound to a box job (wait-terminal.py + remote-box-run.sh):** the receipt carries `BOUND run_id=… box=<alias> gen=<n> job=<hex>`; classify ALIVE_REMOTE → keep waiting; ORPHANED → resubmit once in the foreground; UNKNOWN with ≥30 min of no log growth → resubmit once in the foreground and record both run ids. A dead local pid is NOT proof the run stopped. Runs must stay under 25 min in the foreground (split into chunks) or run box-side detached with short status polls — >30 min foreground Bash tool calls get backgrounded by the harness and killed at lane exit.
+
 ## [HIGH] Model routing = THREE tiers (v2 launcher, proxy_pools.py; CTO C0ALZJHGE49 thread 1796262301.674619, ts 1796267067.081959; Rajiv ts 1796266986.532909 "ornith can be dropped. we are going to use our fine tuned inklings exclusively on spark")
 Supersedes the earlier THREE-levels text and the PLAN/TOP/REVIEW/MID/LIGHT/BUILD1-3/PROOF1-2 lists below (kept for history). Spark = Inkling only (inkling-2-mini, pi/inkling-2-mini); ornith and qwen3.8-flash-next are removed and refused as pins.
 - Tier 0 Light/Ops (cleanup, triage, backlog, CI-status/log checks, box-only proof runs, main-red-skip, heartbeats): Inkling → OpenCode (deepseek-v4.1-flash, glm-5.3) → Sarvam → gpt-6-luna → claude-haiku-5-5.

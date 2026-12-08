@@ -194,3 +194,74 @@ def test_owner_identity_override_and_passthrough(tmp_path):
     assert r.stdout.strip() == 'proxy-live' and 'OWNER_OVERRIDDEN' not in r.stderr
     r = _owner_identity(tmp_path, 'pool-bake', None)
     assert r.stdout.strip() == 'pool-bake' and 'OWNER_OVERRIDDEN' not in r.stderr
+
+
+def _slow_down_stub(path: Path, log: Path, down_s: float):
+    """`down` takes down_s seconds (the pool reset) and only then writes RESET_DONE."""
+    path.write_text(
+        "#!/bin/bash\n"
+        "if [[ \"$1\" == up ]]; then echo BOX=rtb-test-1; exit 0; fi\n"
+        "if [[ \"$1\" == run ]]; then exec sleep 60; fi\n"
+        f"if [[ \"$1\" == down ]]; then echo DOWN_START >> {log}; sleep {down_s}; echo RESET_DONE >> {log}; exit 0; fi\n"
+        "exit 9\n"
+    )
+    path.chmod(0o700)
+
+
+def _wait_for(log: Path, needle: str, secs: float) -> bool:
+    end = time.time() + secs
+    while time.time() < end:
+        if log.exists() and needle in log.read_text():
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def test_reset_survives_sigkill_of_the_whole_process_group(tmp_path):
+    """RED-on-revert (rajiv C0ALZJHGE49 ts 1796714951.598329): lane stop = SIGTERM, then SIGKILL of the group while
+    `down` is mid-reset. The reset must still finish; an in-group `down` is killed and never reaches RESET_DONE."""
+    log = tmp_path / 'stub.log'
+    binary = tmp_path / 'rtb'
+    _slow_down_stub(binary, log, 2)
+    (tmp_path / 'stub.log').write_text('')
+    proc = subprocess.Popen(['bash', str(SCRIPT), '--owner', 'proof', '--', 'sleep', '60'],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env(binary),
+                            start_new_session=True)
+    time.sleep(1.0)  # the wrapper is polling the running command
+    proc.send_signal(signal.SIGTERM)
+    assert _wait_for(log, 'DOWN_START', 5), 'TERM trap never started down'
+    os.killpg(proc.pid, signal.SIGKILL)  # the proxy / Bash-timeout hard stop
+    proc.communicate(timeout=10)
+    assert _wait_for(log, 'RESET_DONE', 6), 'down was killed mid-reset with the lane: box would be quarantined'
+    assert log.read_text().count('DOWN_START') == 1
+
+
+def test_down_runs_outside_the_wrapper_process_group(tmp_path):
+    log = tmp_path / 'stub.log'
+    binary = tmp_path / 'rtb'
+    binary.write_text(
+        "#!/bin/bash\n"
+        "if [[ \"$1\" == up ]]; then echo BOX=rtb-test-1; exit 0; fi\n"
+        "if [[ \"$1\" == run ]]; then exit 0; fi\n"
+        f"if [[ \"$1\" == down ]]; then echo \"DOWN_PGID=$(ps -o pgid= -p $$ | tr -d ' ') SID=$(ps -o sess= -p $$ | tr -d ' ')\" >> {log}; exit 0; fi\n"
+        "exit 9\n")
+    binary.chmod(0o700)
+    proc = subprocess.Popen(['bash', str(SCRIPT), '--owner', 'proof', '--', 'true'],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env(binary),
+                            start_new_session=True)
+    out, err = proc.communicate(timeout=15)
+    assert proc.returncode == 0, (out, err)
+    line = log.read_text().strip()
+    assert f'DOWN_PGID={proc.pid} ' not in line, line  # not in the wrapper's group (wrapper is its own group leader)
+
+
+def test_exit_waits_for_the_detached_down_and_keeps_its_output(tmp_path):
+    log = tmp_path / 'stub.log'
+    binary = tmp_path / 'rtb'
+    _slow_down_stub(binary, log, 1)
+    binary.write_text(binary.read_text().replace('exec sleep 60', 'echo remote command done; exit 0'))
+    done = subprocess.run(['bash', str(SCRIPT), '--owner', 'proof', '--', 'true'],
+                          capture_output=True, text=True, env=env(binary), timeout=15)
+    assert done.returncode == 0, done.stderr
+    assert 'RESET_DONE' in log.read_text()  # finished before the wrapper returned
+    assert done.stdout.splitlines()[-1] == 'RESULT: exit=0 box=rtb-test-1'
