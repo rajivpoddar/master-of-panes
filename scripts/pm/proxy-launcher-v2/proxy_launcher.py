@@ -237,6 +237,10 @@ def spark_health(env):
 SPARK_DASHBOARD_WS = os.environ.get('SPARK_DASHBOARD_WS') or ('' if sys.platform.startswith('linux') else 'ws://192.168.68.114:3000/ws')
 
 
+def spark_dashboard_url(env):
+    return env.get('PROXY_SPARK_DASHBOARD_WS', env.get('SPARK_DASHBOARD_WS', SPARK_DASHBOARD_WS))
+
+
 def spark_dashboard(env, now, *, timeout=7.0):
     """One dashboard frame, normalized like the cache; {} on any failure.
 
@@ -244,7 +248,7 @@ def spark_dashboard(env, now, *, timeout=7.0):
     four seconds), so the read must allow a full tick plus connection overhead.
     Set PROXY_SPARK_DASHBOARD_WS to an empty string to disable the fallback.
     """
-    url = env.get('PROXY_SPARK_DASHBOARD_WS', SPARK_DASHBOARD_WS)
+    url = spark_dashboard_url(env)
     m = re.fullmatch(r'ws://([^/:]+)(?::(\d+))?(/\S*)?', url or '')
     if not m:
         return {}
@@ -348,6 +352,9 @@ def spark_throughput(env, *, now=None, continuation=False):
             path = Path(env.get('PROXY_SPARK_THROUGHPUT_CACHE') or HOME / '.claude/state/spark-throughput-v2.json')
             sample = read_json(path)
             if not _fresh_spark_counts(sample, t):
+                if sys.platform.startswith('linux') and not spark_dashboard_url(env):
+                    gate.append(lambda _: (False, 'spark_throughput_unavailable dashboard_endpoint_unset'))
+                    return gate[0](live)
                 sample = spark_dashboard(env, t)
             gate.append(_spark_gate(env, sample, t, continuation=continuation,
                                     last_admit=read_json(spark_admit_stamp(env)).get('at')))

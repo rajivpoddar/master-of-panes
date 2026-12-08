@@ -212,6 +212,25 @@ def test_spark_dashboard_default_and_env_override():
     assert run_py('import sys; sys.platform = "linux"; ' + code, SPARK_DASHBOARD_WS='ws://127.0.0.1:18123/ws') == 'ws://127.0.0.1:18123/ws'
 
 
+def test_linux_unset_dashboard_reports_unavailable_not_idle(monkeypatch, tmp_path):
+    monkeypatch.setattr(pl.sys, 'platform', 'linux')
+    monkeypatch.setattr(pl, 'SPARK_DASHBOARD_WS', '')
+    monkeypatch.setattr(pl, 'spark_dashboard', lambda *_a, **_kw: pytest.fail('unset dashboard must not be contacted'))
+    env = {'PROXY_SPARK_THROUGHPUT_CACHE': str(tmp_path / 'missing'), 'PROXY_AGENT_RUN_STATE_DIR': str(tmp_path)}
+    assert pl.spark_throughput(env, now=1000)(0) == (False, 'spark_throughput_unavailable dashboard_endpoint_unset')
+    Path(env['PROXY_SPARK_THROUGHPUT_CACHE']).write_text(json.dumps(
+        {'observed_at': 999, 'active_requests': 0, 'queued_requests': 0, 'warming_up': False}))
+    assert pl.spark_throughput(env, now=1000)(0) == (True, 'spark_idle')
+
+
+def test_spark_dashboard_url_uses_environment_and_explicit_override(monkeypatch):
+    monkeypatch.setattr(pl, 'SPARK_DASHBOARD_WS', '')
+    assert pl.spark_dashboard_url({}) == ''
+    assert pl.spark_dashboard_url({'SPARK_DASHBOARD_WS': 'ws://localhost:3456/ws'}) == 'ws://localhost:3456/ws'
+    assert pl.spark_dashboard_url({'SPARK_DASHBOARD_WS': 'ws://localhost:3456/ws', 'PROXY_SPARK_DASHBOARD_WS': ''}) == ''
+    assert pl.spark_dashboard_url({'PROXY_SPARK_DASHBOARD_WS': 'ws://localhost:4567/ws'}) == 'ws://localhost:4567/ws'
+
+
 def test_linux_inkling_worker_uses_tunnel_and_respects_override(monkeypatch):
     monkeypatch.setattr(pw.sys, 'platform', 'linux')
     monkeypatch.delenv('INKLING_BASE_URL', raising=False)
