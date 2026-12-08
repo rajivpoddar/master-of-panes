@@ -1379,7 +1379,7 @@
       "dependency_status": "closed",
       "mode": 493,
       "ownership_class": "shared-claude-proxy-launcher",
-      "sha256": "e93a711d33095daebc4e80b0b5693f3e65ed08307a1dbf3c1050011e347a8d39",
+      "sha256": "b6b5dd1e4b6075eafa2f070118123af74293243fca4d541009fdd25c3af85ea4",
       "source_path": "claude/scripts/remote-box-run.sh"
     },
     {
@@ -1460,7 +1460,7 @@
       "dependency_status": "closed",
       "mode": 493,
       "ownership_class": "shared-claude-proxy-launcher",
-      "sha256": "d56ca95af303c9dc2c03c23d157504d7eedbd8238b612e8f01d0848f8a929e67",
+      "sha256": "d0d456ffe09b6f27117b2cfb5074151d68046872e90f7843c21ac533966bd825",
       "source_path": "claude/scripts/rtb-pool-lease.py"
     },
     {
@@ -1541,7 +1541,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-hourly-heartbeat",
-      "sha256": "0c301def19db56c1fac77a8de8f64655f0bef40c86cf7b7ad24c57447d353476",
+      "sha256": "783f934e2146539d3face01594b469c412bd573f0a73936111c5252a4348f7fa",
       "source_path": "claude/scripts/tests/test_hourly_collectors.py"
     },
     {
@@ -1676,7 +1676,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-proxy-launcher",
-      "sha256": "729d2768d0f5f07b311396cd00647701e1f1a8476211417b4cc727daabe8847d",
+      "sha256": "0502ac2ab719858819283fedb4dec2132e7f6ade494e84a2832677f98d5a033d",
       "source_path": "claude/scripts/tests/test_remote_box_run.py"
     },
     {
