@@ -5,6 +5,8 @@
  * - 3h heartbeat: queues a normal PM prompt to invoke Skill(heartbeat-tasks)
  * - daily morning brief: queues a normal PM prompt to invoke Skill(morning-brief)
  * - daily growth report (10:30 local): queues a PM prompt to invoke Skill(growth-daily)
+ * - founder dev post (Tue/Thu 09:30 local): queues a PM prompt to invoke
+ *   Skill(founder-dev-post) via a background agent
  * - 1h hourly heartbeat (at :13 local): queues a normal PM prompt to invoke
  *   Skill(hourly-heartbeat). It replaces the PM session-only "HOURLY OPEN-PR
  *   DRIVE" cron (Rajiv 2026-09-29 11:02 IST, thread C0ALZJHGE49/1790659381.537339).
@@ -29,7 +31,7 @@ import {
 } from "./hourlyReportObligation.js";
 import type { PMQueuedEffectVerdict, TmuxRelay } from "./relay.js";
 
-export type PMCadenceTaskName = "heartbeat" | "morning-brief" | "hourly-heartbeat" | "growth-daily" | "lifecycle-email" | "daily-pm-restart" | "rtb-split-update";
+export type PMCadenceTaskName = "heartbeat" | "morning-brief" | "hourly-heartbeat" | "growth-daily" | "lifecycle-email" | "daily-pm-restart" | "rtb-split-update" | "founder-dev-post";
 export type PMCadenceTriggerReason = "scheduled" | "manual" | "boot";
 
 type PMCadenceTask = {
@@ -89,6 +91,17 @@ const GROWTH_DAILY_TASK: PMCadenceTask = {
   configPrefix: "pm_cadence_growth_daily",
   commandDescription:
     "MoP: growth report due. Invoke Skill(growth-daily) now: launch the growth background agent with run_in_background=true (Mondays: Skill(growth-weekly)). Do not run it inline.",
+};
+
+// Rajiv C0C7U35LBKR thread 1796702400.752199, ts 1796706687.742859 ("can we just trigger a skill
+// which attaches the alerts reminder to the thread? the skill can come up with the topics as well").
+// Replaces the founder-reminder-attach launchd job and the pre-scheduled 09:30 native alert.
+// Tue/Thu only (GROWTH-PLAYBOOK dev-post days, Rajiv ts 1796133470.445839).
+const FOUNDER_DEV_POST_TASK: PMCadenceTask = {
+  name: "founder-dev-post",
+  label: "founder dev post (Tue/Thu 09:30)",
+  configPrefix: "pm_cadence_founder_dev_post",
+  commandDescription: "MoP: founder dev post due. Invoke Skill(founder-dev-post) via a background agent with run_in_background=true. Do not run it inline.",
 };
 
 // Rajiv approved templates: C0ALZJHGE49 ts 1793088244.818019.
@@ -155,6 +168,7 @@ const TASKS: Record<PMCadenceTaskName, PMCadenceTask> = {
   "rtb-split-update": RTB_SPLIT_UPDATE_TASK,
   "growth-daily": GROWTH_DAILY_TASK,
   "lifecycle-email": LIFECYCLE_EMAIL_TASK,
+  "founder-dev-post": FOUNDER_DEV_POST_TASK,
   "daily-pm-restart": DAILY_PM_RESTART_TASK,
 };
 
@@ -169,6 +183,10 @@ const CFG_GLOBAL_PAUSED = "pm_cadence_paused";
 const LOCAL_MORNING_BRIEF_HOUR = 10;
 const GROWTH_DAILY_HOUR = 10;
 const GROWTH_DAILY_MINUTE = 30;
+const FOUNDER_DEV_POST_HOUR = 9;
+const FOUNDER_DEV_POST_MINUTE = 30;
+// Local weekdays (0 = Sunday): Tuesday and Thursday.
+const FOUNDER_DEV_POST_DAYS: ReadonlySet<number> = new Set([2, 4]);
 // Offset from the top of the hour so the hourly post never races the 3h heartbeat.
 const HOURLY_HEARTBEAT_MINUTE = 13;
 
@@ -217,6 +235,11 @@ export function isGrowthDailyWindow(now: Date): boolean {
   return now.getHours() * 60 + now.getMinutes() >= GROWTH_DAILY_HOUR * 60 + GROWTH_DAILY_MINUTE;
 }
 
+export function isFounderDevPostWindow(now: Date): boolean {
+  return FOUNDER_DEV_POST_DAYS.has(now.getDay())
+    && now.getHours() * 60 + now.getMinutes() >= FOUNDER_DEV_POST_HOUR * 60 + FOUNDER_DEV_POST_MINUTE;
+}
+
 function currentDueKeyForTask(taskName: PMCadenceTaskName, now: Date): string {
   if (taskName === "rtb-split-update") return rtbSplitUpdateDueKey(now);
   if (taskName === "daily-pm-restart") return dailyPMRestartParts(now).day;
@@ -224,6 +247,7 @@ function currentDueKeyForTask(taskName: PMCadenceTaskName, now: Date): string {
   if (taskName === "heartbeat") return heartbeatDueKey(now);
   if (taskName === "hourly-heartbeat") return hourlyHeartbeatDueKey(now);
   if (taskName === "growth-daily") return growthDailyDueKey(now);
+  if (taskName === "founder-dev-post") return localDayKey(now);
   return morningBriefDueKey(now);
 }
 
@@ -352,6 +376,8 @@ export class PMCadenceScheduler {
       if (rtb) results.push(rtb);
       const growth = await this.runIfDue("growth-daily", reason, startupTime);
       if (growth) results.push(growth);
+      const founderDevPost = await this.runIfDue("founder-dev-post", reason, startupTime);
+      if (founderDevPost) results.push(founderDevPost);
       const lifecycle = await this.runIfDue("lifecycle-email", reason, startupTime);
       if (lifecycle) results.push(lifecycle);
       const restart = await this.runIfDue("daily-pm-restart", reason, startupTime);
@@ -446,12 +472,13 @@ export class PMCadenceScheduler {
       const dailyWindowHasStarted =
         (taskName === "morning-brief" && isMorningBriefWindow(now)) ||
         (taskName === "growth-daily" && isGrowthDailyWindow(now)) ||
+        (taskName === "founder-dev-post" && isFounderDevPostWindow(now)) ||
         (taskName === "lifecycle-email" && isLifecycleEmailWindow(now)) ||
         (taskName === "daily-pm-restart" && dailyPMRestartParts(now).hour >= 4);
       const seedKey = taskName === "hourly-heartbeat" && !isHourlyHeartbeatWindow(now)
         ? `${dueKey}:pre`
         : dueKey;
-      if (!["morning-brief", "growth-daily", "lifecycle-email", "daily-pm-restart"].includes(taskName) || dailyWindowHasStarted) {
+      if (!["morning-brief", "growth-daily", "founder-dev-post", "lifecycle-email", "daily-pm-restart"].includes(taskName) || dailyWindowHasStarted) {
         this.seedCurrentBucket(taskName, reason, seedKey);
       }
       return null;
@@ -732,7 +759,7 @@ export class PMCadenceScheduler {
       if (state === "unknown") return "retain";
       return { drop: state === "resolved" ? "hourly-report-already-posted" : "hourly-debt-absent" };
     }
-    const queuedCadence = /^cadence-(heartbeat|morning-brief|hourly-heartbeat|growth-daily|lifecycle-email|daily-pm-restart|rtb-split-update)-(.+)$/.exec(eventType);
+    const queuedCadence = /^cadence-(heartbeat|morning-brief|hourly-heartbeat|growth-daily|founder-dev-post|lifecycle-email|daily-pm-restart|rtb-split-update)-(.+)$/.exec(eventType);
     if (!queuedCadence) return "deliver";
     const taskName = queuedCadence[1] as PMCadenceTaskName;
     // An occurrence queued before retirement is dropped, never delivered.
@@ -765,6 +792,9 @@ export class PMCadenceScheduler {
     }
     if (taskName === "hourly-heartbeat") {
       return isHourlyHeartbeatWindow(now) && hourlyHeartbeatDueKey(now) !== lastDueKey;
+    }
+    if (taskName === "founder-dev-post") {
+      return isFounderDevPostWindow(now) && localDayKey(now) !== lastDueKey;
     }
     if (taskName === "growth-daily") {
       return isGrowthDailyWindow(now) && growthDailyDueKey(now) !== lastDueKey;
