@@ -182,15 +182,15 @@ def px_over(procs: dict[int, tuple[int, int, str]], floor_bytes: int = PX_FLOOR_
     return found
 
 
-def format_line(pm: tuple[int, int] | None, px: list[tuple[str, int, int]] | None, note: str) -> str:
+def format_line(pm: tuple[int, int] | None, px: list[tuple[str, int, int]] | None, note: str, why: str = "") -> str:
     """px is None when the process snapshot was unavailable: that is never reported as none."""
     if pm is None:
-        pm_text = "PM unknown"
+        pm_text = f"PM unknown ({why})" if why and px is not None else "PM unknown"
     else:
         pid, rss = pm
         pm_text = f"PM {format_gib(rss)} pid {pid}"
     if px is None:
-        px_text = "unavailable"
+        px_text = f"unavailable ({why})" if why else "unavailable"
     elif not px:
         px_text = "none"
     else:
@@ -336,22 +336,22 @@ def live_snapshot(pane: str = PM_PANE) -> dict:
     try:
         listing = subprocess.run(
             ["ps", "-axo", "pid=,ppid=,rss=,command="],
-            capture_output=True, text=True, timeout=5, check=True,
+            capture_output=True, text=True, errors="replace", timeout=5, check=True,
         ).stdout
         procs = parse_ps_table(listing)
-    except (OSError, subprocess.SubprocessError, ValueError):
-        return {"pm": None, "px": None}
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        return {"pm": None, "px": None, "why": f"ps: {type(exc).__name__}"}
     if not procs:
-        return {"pm": None, "px": None}
+        return {"pm": None, "px": None, "why": "ps: empty table"}
     px = px_over(procs)
     try:
         pane_pid = subprocess.run(
             ["tmux", "display-message", "-t", pane, "-p", "#{pane_pid}"],
-            capture_output=True, text=True, timeout=5, check=True,
+            capture_output=True, text=True, errors="replace", timeout=5, check=True,
         ).stdout.strip()
         pm = nearest_claude(int(pane_pid), procs) if pane_pid.isdigit() else None
-    except (OSError, subprocess.SubprocessError, ValueError):
-        pm = None
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        return {"pm": None, "px": px, "why": f"tmux: {type(exc).__name__}"}
     return {"pm": pm, "px": px}
 
 
@@ -540,6 +540,7 @@ def hourly_line(
     snap = (collect or live_snapshot)()
     pm = snap.get("pm") if isinstance(snap, dict) else None
     px = snap.get("px") if isinstance(snap, dict) else None
+    why = str(snap.get("why") or "") if isinstance(snap, dict) else ""
     if not isinstance(px, list):
         px = None  # an unreadable snapshot is unavailable, never an empty list
     if pm is not None and (not isinstance(pm, tuple) or len(pm) != 2):
@@ -551,12 +552,12 @@ def hourly_line(
     if not arm:
         decision = decide(rss, now.timestamp(), _load_state(state_path), threshold, cooldown_s)
         note = "would_arm" if decision == "arm" else decision
-        return format_line(pm, px, note)
+        return format_line(pm, px, note, why)
     if rss is None:
-        return format_line(None, px, "unknown")
+        return format_line(None, px, "unknown", why)
     note = arm_if_needed(
         rss_bytes=rss, now_epoch=now.timestamp(), state_path=state_path, threshold=threshold,
         cooldown_s=cooldown_s, status_get=status_get or live_status, opener=opener or live_arm,
         log_path=log_path, notifier=notify,
     )
-    return format_line(pm, px, note)
+    return format_line(pm, px, note, why)

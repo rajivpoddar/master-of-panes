@@ -309,9 +309,63 @@ def live_issue_body(issue: int) -> str:
     return json.loads(proc.stdout).get("body") or ""
 
 
+def _insert_only_ac_field_lines(old: str, new: str) -> bool:
+    """True when the only change from old to new is lines inserted under an existing AC
+    section (field lines) plus whole-line appendage, and deleting the inserted lines
+    reproduces old byte-for-byte."""
+    import difflib
+    heading = re.search(r"(?im)^(#{1,4})\s*(?:acceptance criteria|acceptance criterion|acs?)(?:\s*\([^\n)]*\))?\s*:?[ \t]*$", old)
+    if not heading:
+        return False
+    level = len(heading.group(1))
+    lines = old.splitlines()
+    start = old[: heading.end()].count("\n") + 1
+    ac_end = len(lines)
+    for i in range(start, len(lines)):
+        h = re.match(r"^(#{1,6})\s+\S", lines[i])
+        if h and len(h.group(1)) <= level:
+            ac_end = i
+            break
+    new_lines = new.splitlines(keepends=True)
+    old_lines = old.splitlines(keepends=True)
+    matcher = difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=False)
+    old_idx_by_new: dict[int, int] = {}
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "equal":
+            for off in range(j2 - j1):
+                old_idx_by_new[j1 + off] = i1 + off
+    field_line = re.compile(r"^\s+(?:[-*+]\s+)?(Surface|QA reachability|Required proof)\s*:\s*\S", re.I)
+    blank = re.compile(r"^\s*$")
+    repair_mark = re.compile(r"^<!--\s*ready-pool-repair:")
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "equal":
+            continue
+        if tag != "insert":
+            return False
+        inserted = new_lines[j1:j2]
+        for line in inserted:
+            stripped = line.strip("\n\r")
+            if not (field_line.match(stripped) or blank.match(stripped) or repair_mark.match(stripped)):
+                return False
+        anchor = next((old_idx_by_new[j1 - 1] for _ in [0] if j1 > 0 and j1 - 1 in old_idx_by_new), None)
+        # field-line inserts must anchor inside the AC section; blank/mark appendage may be anywhere
+        if any(field_line.match(l.strip("\n\r")) for l in inserted):
+            if anchor is None or not (start <= anchor < ac_end):
+                return False
+    reconstructed = "".join("".join(new_lines[j1:j2]) for tag, i1, i2, j1, j2 in matcher.get_opcodes() if tag == "equal")
+    if reconstructed != old:
+        return False
+    return True
+
+
 def check_append_only_icl(old: str, new: str) -> None:
-    if old and (not new.startswith(old) or "## Issue Contract Ledger" not in new[len(old):]):
-        raise RepairError("body_edit_refused: only an appended Issue Contract Ledger is permitted")
+    if new == old:
+        return
+    if old and new.startswith(old) and "## Issue Contract Ledger" in new[len(old):]:
+        return
+    if old and _insert_only_ac_field_lines(old, new):
+        return
+    raise RepairError("body_edit_refused: only an appended Issue Contract Ledger or inserted AC field lines under existing ACs is permitted")
 
 
 def strip_ready_pool(body: str) -> str:
@@ -1179,10 +1233,58 @@ def build_ledger(acs: list[str]) -> str:
     return "\n".join(out) + "\n"
 
 
+def _validator_mod():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("icl_validator_mod", str(ICL_VALIDATOR))
+    if spec is None or spec.loader is None:
+        raise RepairError(f"cannot load {ICL_VALIDATOR}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_PROOF_CLASS_KEYWORDS = (
+    ("capture-replay", r"\bcapture[- ]replay\b"),
+    ("e2e", r"\b(e2e|playwright|end[- ]to[- ]end)\b"),
+    ("integration", r"\bintegration\b"),
+    ("artifact", r"\b(artifact|docx|ooxml|r2|export)\b"),
+    ("telemetry", r"\b(telemetry|axiom|langsmith|metric)\b"),
+    ("trace", r"\btrace\b"),
+    ("screenshot", r"\bscreenshot\b"),
+    ("unit", r"\b(unit|test|verify|assert|regression)\b"),
+)
+
+
+def _reachability_from_determinism(row: str) -> str:
+    d = row.lower()
+    if re.search(r"\bnondetermin(?:istic|ism)\b", d) or "model-dependent" in d or "model dependent" in d:
+        return "nondeterministic"
+    if re.search(r"\bdetermin(?:ic|istic|ism)\b", d) or re.search(r"\bsame\b.*\b(verdict|result|outcome|output)\b", d):
+        return "deterministic"
+    return ""
+
+
 def annotate_ac_proof(body: str) -> str:
-    """Add missing QA-proof sub-fields under existing `AC-n:` lines only; AC text is untouched."""
+    """Derive the missing Surface / QA reachability / Required proof sub-fields under
+    existing `AC-n:` lines from the issue's own ledger rows (required-proof -> proof
+    classes, determinism -> reachability, AC text -> surface). AC text is untouched.
+
+    Returns the body unchanged (fail closed) when the ledger is missing/synthesized or
+    a row needed for derivation is absent."""
     heading = _AC_HEADING.search(body or "")
     if not heading:
+        return body
+    val = _validator_mod()
+    rows = val.parse_rows(val.ledger_section(body))
+    required_proof = val.row_value(rows, val.REQUIRED_ROWS["required_proof"])
+    determinism = val.row_value(rows, val.REQUIRED_ROWS["determinism"])
+    if not required_proof.strip() or not determinism.strip():
+        return body
+    proofs = [name for name, rx in _PROOF_CLASS_KEYWORDS if re.search(rx, required_proof, re.I)]
+    if not proofs:
+        return body
+    reachability = _reachability_from_determinism(determinism)
+    if not reachability:
         return body
     level = len(heading.group(1))
     lines = body.splitlines()
@@ -1211,18 +1313,13 @@ def annotate_ac_proof(body: str) -> str:
         have = {field_line.match(b).group(1).lower() for b in block if field_line.match(b)}
         text = m.group(2)
         visual = bool(_VISUAL_WORDS.search(text))
-        proofs = [name for name, rx in _PROOF_WORDS if rx.search(text)] or ["unit"]
-        if visual and "screenshot" not in proofs:
-            proofs.insert(0, "screenshot")
         add = []
         if "surface" not in have:
             add.append(f"   - Surface: {'visual' if visual else 'nonvisual'}")
         if "qa reachability" not in have:
-            add.append("   - QA reachability: deterministic")
+            add.append(f"   - QA reachability: {reachability}")
         if "required proof" not in have:
             add.append(f"   - Required proof: {', '.join(proofs)}")
-        if visual and "qa scenario" not in have:
-            add.append(f"   - QA scenario: Reach the state described by this AC in the UI and capture it: {_first_clause(text, 160)}")
         out.append(lines[i]); out += block; out += add; out += trail
         i = j
     out += lines[end:]
@@ -1321,11 +1418,20 @@ def repair_contract(issue: dict[str, Any], *, fallback_priority: str = "") -> di
         else:
             out = out.rstrip("\n") + "\n\n" + block + "\n"
     errors = ledger_errors(out)
+    synthesized_ledger = False
     if "missing_issue_contract_ledger" in errors:
         out = out.rstrip("\n") + "\n\n" + build_ledger(acs)
+        synthesized_ledger = True
         errors = ledger_errors(out)
     elif any(e.startswith(("missing_icl_row", "placeholder_icl_row")) for e in errors):
         res.update(status="NEEDS_CONTRACT", reasons=["partial_ledger_not_rewritten:" + ",".join(errors)], ledger_errors=errors); return res
+    if any(e.startswith("missing_ac_field") for e in errors) and not synthesized_ledger:
+        annotated = annotate_ac_proof(out)
+        if annotated != out:
+            annotated_errors = ledger_errors(annotated)
+            if not any(e.startswith("missing_ac_field") for e in annotated_errors):
+                out = annotated
+                errors = annotated_errors
     if any(e.startswith("missing_ac_field") for e in errors):
         res.update(status="NEEDS_CONTRACT", reasons=["missing_explicit_qa_proof_contract"], ledger_errors=errors); return res
     if errors:
@@ -1391,7 +1497,8 @@ def run_deterministic(source: Path, data: dict[str, Any], issue_filter: set[int]
                 summary["failed"].append({"issue": n, "error": str(exc)[:200]}); continue
             if "body_file" not in entry:
                 continue
-        if apply and st in {"REPAIRED", "ALREADY_COMPLETE"}:
+        already_todo = "status:todo" in {str(l.get("name") if isinstance(l, dict) else l) for l in issue.get("labels") or []}
+        if apply and st in {"REPAIRED", "ALREADY_COMPLETE"} and not already_todo:
             if promoter_down:
                 summary["failed"].append({"issue": n, "error": f"UNKNOWN: promotion skipped, promoter unavailable earlier in run ({promoter_down})"})
                 summary[key].append(entry)
