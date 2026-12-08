@@ -51,13 +51,17 @@ class Precheckout(unittest.TestCase):
         req = types.SimpleNamespace(pm_role=False, brief=brief)
         return launcher.cwd_for(args, req)
 
-    def fake_ps(self, live=False):
+    def fake_ps(self, live=False, parent_named=False):
         real = launcher.capture
         def run(args, **kwargs):
             if args[0] == 'ps':
-                rows = [f'{1000+i} harmless' for i in range(100)] + [f'{os.getpid()} current']
+                reserved = {1, os.getpid(), os.getppid()}
+                rows = [f'{100000+i} 1 harmless' for i in range(100) if 100000+i not in reserved]
+                rows += [f'1 0 launchd', f'{os.getppid()} 1 ' +
+                         ('proxy-agent --name lane-old' if parent_named else 'wrapper'),
+                         f'{os.getpid()} {os.getppid()} current']
                 if live:
-                    rows.append('12345 proxy-agent --name lane-old --model inkling')
+                    rows.append('123456 1 proxy-agent --name lane-old --model inkling')
                 return subprocess.CompletedProcess(args, 0, '\n'.join(rows), '')
             return real(args, **kwargs)
         return run
@@ -161,11 +165,19 @@ class Precheckout(unittest.TestCase):
         self.assertTrue((new / 'file').exists())
         self.assertTrue((self.worktrees / 'saved-old' / 'file').exists())
 
+    def test_missing_initializing_same_name_parent_reclaimed(self):
+        old = self.missing_initializing('No branch line\n')
+        with patch.object(launcher, 'capture', side_effect=self.fake_ps(parent_named=True)):
+            new = self.checkout('No branch line\n', 'lane-old')
+        self.assertEqual(new, old)
+        self.assertTrue((new / 'file').exists())
+
     def test_missing_initializing_detached_live_holder_remains_locked(self):
         old = self.missing_initializing('No branch line\n')
-        with patch.object(launcher, 'capture', side_effect=self.fake_ps(live=True)):
-            with self.assertRaises(launcher.Refusal):
+        with patch.object(launcher, 'capture', side_effect=self.fake_ps(live=True, parent_named=True)):
+            with self.assertRaises(launcher.Refusal) as error:
                 self.checkout('No branch line\n', 'lane-old')
+        self.assertEqual(error.exception.reason, 'BRANCH_LOCKED ' + str(old))
         self.assertIn(str(old), git(launcher.MIRROR, 'worktree', 'list', '--porcelain'))
 
     def test_missing_initializing_unpushed_head_remains_locked(self):

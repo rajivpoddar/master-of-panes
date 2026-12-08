@@ -679,11 +679,20 @@ def release_dead_holder(holder, branch, mirror=None, *, missing_only=False):
         raise Refusal(2, 'BRANCH_LOCKED ' + str(holder))
     mirror = mirror or MIRROR
     try:
-        processes = capture(['ps', '-axo', 'pid=,command='], timeout=10, check=True, errors='replace').stdout
-        rows = processes.splitlines()
-        if len(rows) < 80 or not any(line.split(None, 1)[0] == str(os.getpid()) for line in rows if line.strip()):
+        processes = capture(['ps', '-axo', 'pid=,ppid=,command='], timeout=10, check=True, errors='replace').stdout
+        rows = [line.split(None, 2) for line in processes.splitlines() if line.strip()]
+        if len(rows) < 80 or any(len(row) != 3 or not row[0].isdigit() or not row[1].isdigit() for row in rows):
             raise Refusal(2, 'BRANCH_LOCKED ' + str(holder))
-        if any(holder.name in line for line in rows if line.strip() and line.split(None, 1)[0] != str(os.getpid())):
+        parents = {int(pid): int(ppid) for pid, ppid, _ in rows}
+        ancestors = set()
+        pid = os.getpid()
+        while pid != 1:
+            if pid in ancestors or pid not in parents:
+                raise Refusal(2, 'BRANCH_LOCKED ' + str(holder))
+            ancestors.add(pid)
+            pid = parents[pid]
+        ancestors.add(1)
+        if any(holder.name in command for pid, _, command in rows if int(pid) not in ancestors):
             raise Refusal(2, 'BRANCH_LOCKED ' + str(holder))
         if not os.path.lexists(holder):
             records = git(mirror, 'worktree', 'list', '--porcelain').split('\n\n')
