@@ -1838,7 +1838,7 @@
       "dependency_status": "closed",
       "mode": 493,
       "ownership_class": "shared-claude-codex-review-companion",
-      "sha256": "47018e84c9ba0550d7e73f3795eb36e282b046340764a01bb6dddb463371bc5a",
+      "sha256": "29db2dc2b1fa38c053cebe729ef74cbca10d81eb2398a0adfd4358263ba92a31",
       "source_path": "claude/skills/codex-review-companion/codex-review-companion.mjs"
     },
     {
