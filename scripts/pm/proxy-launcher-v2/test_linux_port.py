@@ -70,12 +70,13 @@ def test_bwrap_fence_really_allows_only_the_declared_root(tmp_path):
     assert no.returncode != 0 and not (other / 'out').exists()
 
 
-def worker_prefix(monkeypatch, tmp_path, *, sandbox, bwrap, linux):
+def worker_prefix(monkeypatch, tmp_path, *, sandbox, bwrap, linux, probe=lambda: None):
     real = os.access
     monkeypatch.setattr(pw.os, 'access', lambda p, m: sandbox if p == '/usr/bin/sandbox-exec' else bwrap if p == pw.BWRAP else real(p, m))
     monkeypatch.setattr(pw.sys, 'platform', 'linux' if linux else 'darwin')
     monkeypatch.setattr(pw, 'settings', lambda job, env, brief, log: (tmp_path / 's.json', profile(tmp_path, [str(tmp_path)]), []))
     monkeypatch.setattr(pw.shutil, 'which', lambda *a, **k: sys.executable)
+    monkeypatch.setattr(pw, 'check_bwrap_userns', probe)
     agent = tmp_path / 'agent.md'
     agent.write_text('body')
     job = {'agent_doc': str(agent), 'name': 'n', 'type': 'claude', 'model': 'm', 'model_arg': 'm', 'max_turns': 1, 'pm_role': False}
@@ -93,6 +94,32 @@ def test_linux_uses_bwrap_and_refuses_when_neither_fence_exists(monkeypatch, tmp
         worker_prefix(monkeypatch, tmp_path, sandbox=False, bwrap=False, linux=True)
     with pytest.raises(ValueError, match='native_write_fence_unavailable'):
         worker_prefix(monkeypatch, tmp_path, sandbox=False, bwrap=True, linux=False)
+
+
+def test_linux_worker_refuses_when_userns_probe_fails(monkeypatch, tmp_path):
+    def denied():
+        raise ValueError('native_write_fence_userns_unavailable')
+    with pytest.raises(ValueError, match='native_write_fence_userns_unavailable'):
+        worker_prefix(monkeypatch, tmp_path, sandbox=False, bwrap=True, linux=True, probe=denied)
+
+
+def test_bwrap_userns_probe_fails_closed_on_denial_and_timeout(monkeypatch):
+    from types import SimpleNamespace
+    calls = []
+    def run(argv, **kwargs):
+        calls.append(argv)
+        return SimpleNamespace(returncode=0)
+    monkeypatch.setattr(pw.subprocess, 'run', run)
+    pw.check_bwrap_userns()
+    assert calls == [[pw.BWRAP, '--ro-bind', '/', '/', '--', '/bin/true']]
+    monkeypatch.setattr(pw.subprocess, 'run', lambda *a, **kw: SimpleNamespace(returncode=1))
+    with pytest.raises(ValueError, match='native_write_fence_userns_unavailable'):
+        pw.check_bwrap_userns()
+    def timeout(*a, **kw):
+        raise subprocess.TimeoutExpired('bwrap', 5)
+    monkeypatch.setattr(pw.subprocess, 'run', timeout)
+    with pytest.raises(ValueError, match='native_write_fence_userns_unavailable'):
+        pw.check_bwrap_userns()
 
 
 # ---- /proc/meminfo gate (fail closed) ---------------------------------------------------------------------------------------------
@@ -180,5 +207,33 @@ def test_settings_fence_gains_the_worktree_root_only_when_env_is_set():
 
 def test_spark_dashboard_default_and_env_override():
     code = 'import proxy_launcher as p; print(p.SPARK_DASHBOARD_WS)'
-    assert run_py(code) == 'ws://192.168.68.114:3000/ws'
-    assert run_py(code, SPARK_DASHBOARD_WS='ws://127.0.0.1:18123/ws') == 'ws://127.0.0.1:18123/ws'
+    assert run_py('import sys; sys.platform = "darwin"; ' + code) == 'ws://192.168.68.114:3000/ws'
+    assert run_py('import sys; sys.platform = "linux"; ' + code) == ''
+    assert run_py('import sys; sys.platform = "linux"; ' + code, SPARK_DASHBOARD_WS='ws://127.0.0.1:18123/ws') == 'ws://127.0.0.1:18123/ws'
+
+
+def test_linux_inkling_worker_uses_tunnel_and_respects_override(monkeypatch):
+    monkeypatch.setattr(pw.sys, 'platform', 'linux')
+    monkeypatch.delenv('INKLING_BASE_URL', raising=False)
+    job = {'env': {}, 'model': pl.INK, 'type': 'hd-builder', 'name': 'l', 'token': 't', 'nested': {}, 'cwd': ''}
+    assert pw.by_env(job)['ANTHROPIC_BASE_URL'] == 'http://127.0.0.1:18122'
+    job['env']['INKLING_BASE_URL'] = 'http://localhost:9999'
+    assert pw.by_env(job)['ANTHROPIC_BASE_URL'] == 'http://localhost:9999'
+
+
+def test_linux_spark_probes_use_tunnel_and_respect_overrides(monkeypatch):
+    import io
+    import harness_guard as hg
+    monkeypatch.setattr(pl.sys, 'platform', 'linux')
+    urls = []
+    def open_url(url, timeout):
+        urls.append(url)
+        return io.BytesIO(b'{"data":[{"id":"inkling-2-mini"}]}')
+    monkeypatch.setattr(pl.urllib.request, 'urlopen', open_url)
+    assert pl.spark_health({})(pl.INK)
+    assert urls.pop() == 'http://127.0.0.1:18122/v1/models'
+    assert pl.spark_health({'INKLING_HEALTH_URL': 'http://localhost:9999/v1/models'})(pl.INK)
+    assert urls.pop() == 'http://localhost:9999/v1/models'
+    monkeypatch.setattr(hg, 'served_models', lambda url: urls.append(url) or {'custom-local'})
+    assert hg.nudge_model('custom-local', {})
+    assert urls == ['http://127.0.0.1:18122/v1/models']

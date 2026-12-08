@@ -219,8 +219,8 @@ def spark_health(env):
 
     def served(model):
         ink = identity(model) in (INK, 'pi/' + INK)
-        url = (env.get('INKLING_HEALTH_URL') or 'http://192.168.68.114:18120/v1/models') if ink else (
-            env.get('SPARK_MODELS_URL') or 'http://192.168.68.114:18120/v1/models')
+        default = 'http://127.0.0.1:18122/v1/models' if sys.platform.startswith('linux') else 'http://192.168.68.114:18120/v1/models'
+        url = (env.get('INKLING_HEALTH_URL') or default) if ink else (env.get('SPARK_MODELS_URL') or default)
         if url not in checks:
             try:
                 with urllib.request.urlopen(url, timeout=1) as r:
@@ -232,7 +232,9 @@ def spark_health(env):
     return served
 
 
-SPARK_DASHBOARD_WS = os.environ.get('SPARK_DASHBOARD_WS') or 'ws://192.168.68.114:3000/ws'  # Linux: set via env
+# The Linux 18122 tunnel serves the model API, not the dashboard. An operator can
+# supply a dashboard tunnel explicitly; do not guess its endpoint or probe the Mac LAN.
+SPARK_DASHBOARD_WS = os.environ.get('SPARK_DASHBOARD_WS') or ('' if sys.platform.startswith('linux') else 'ws://192.168.68.114:3000/ws')
 
 
 def spark_dashboard(env, now, *, timeout=7.0):

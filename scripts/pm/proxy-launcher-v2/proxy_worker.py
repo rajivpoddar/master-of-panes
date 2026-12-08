@@ -145,7 +145,8 @@ def by_env(job):
     model = job['model']
     window, out = sizing(model)
     ink = model in (INK, 'pi/' + INK)
-    base, key = (env.get('INKLING_BASE_URL', 'http://192.168.68.114:18120'), 'local-only') if ink else client_env()
+    spark_base = 'http://127.0.0.1:18122' if sys.platform.startswith('linux') else 'http://192.168.68.114:18120'
+    base, key = (env.get('INKLING_BASE_URL', spark_base), 'local-only') if ink else client_env()
     env.update(ANTHROPIC_BASE_URL=base, ANTHROPIC_AUTH_TOKEN=key, PROXY_AGENT='1', PROXY_AGENT_RUN='1',
                PROXY_AGENT_TYPE=job['type'], PROXY_AGENT_NAME=job['name'], PROXY_AGENT_RUN_NAME=job['name'],
                PROXY_AGENT_RUN_TOKEN=job['token'], PROXY_LAUNCHER_V2='1', PROXY_AGENT_NOTICE_MODEL=model,
@@ -207,6 +208,18 @@ def make_prompt(job, env, original, log):
 BWRAP = '/usr/bin/bwrap'
 
 
+def check_bwrap_userns():
+    """Probe as the launching user; AppArmor may deny user namespaces despite bwrap existing."""
+    try:
+        result = subprocess.run([BWRAP, '--ro-bind', '/', '/', '--', '/bin/true'],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, timeout=5, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        raise ValueError('native_write_fence_userns_unavailable') from None
+    if result.returncode:
+        raise ValueError('native_write_fence_userns_unavailable')
+
+
 def bwrap_prefix(profile, binpath):
     """Linux twin of the sandbox-exec write fence: the same sandbox.sb subpaths stay writable, everything else is read-only.
     Fail closed: a profile with no writable subpath, or one naming '/', is refused rather than fenced to nothing."""
@@ -243,6 +256,7 @@ def worker_cmd(job, env, brief, log):
         if os.access('/usr/bin/sandbox-exec', os.X_OK):
             prefix = ['/usr/bin/sandbox-exec', '-f', str(profile), '/usr/bin/env', 'TMPDIR=/private/tmp', binpath]
         elif sys.platform.startswith('linux') and os.access(BWRAP, os.X_OK):
+            check_bwrap_userns()
             prefix = bwrap_prefix(profile, binpath)
         else:
             raise ValueError('native_write_fence_unavailable')

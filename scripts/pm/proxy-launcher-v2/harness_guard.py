@@ -49,6 +49,7 @@ import json
 import os
 import re
 import shlex
+import sys
 import time
 from pathlib import Path
 
@@ -260,8 +261,8 @@ def nudge_model(model, env):
         return True
     if name.startswith(('claude-', 'gpt-', 'agy/')):
         return False  # hosted builder ids are never served by the Spark; skip the 1s /v1/models probe
-    urls = {env.get('SPARK_MODELS_URL') or 'http://192.168.68.114:18120/v1/models',
-            env.get('INKLING_HEALTH_URL') or 'http://192.168.68.114:18120/v1/models'}
+    default = 'http://127.0.0.1:18122/v1/models' if sys.platform.startswith('linux') else 'http://192.168.68.114:18120/v1/models'
+    urls = {env.get('SPARK_MODELS_URL') or default, env.get('INKLING_HEALTH_URL') or default}
     swift = env.get('SWIFT_QWEN38_SPARK_BASE_URL')
     if swift:
         urls.add(swift.rstrip('/') + '/v1/models')
