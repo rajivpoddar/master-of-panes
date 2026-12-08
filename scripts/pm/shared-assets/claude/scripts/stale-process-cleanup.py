@@ -28,6 +28,7 @@ import os
 import re
 import signal
 import subprocess
+import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -36,7 +37,7 @@ from typing import Any, Callable
 
 OUT_JSON = Path("/tmp/stale-process-cleanup-latest.json")
 PROJECT_BASE = Path("/Users/rajiv/Downloads/projects")
-MOP_DB = Path("/Users/rajiv/.local/share/master-of-panes/data/mop.db")
+MOP_DB = Path("/home/sutra/.local/share/master-of-panes/data/mop.db" if sys.platform.startswith("linux") else "/Users/rajiv/.local/share/master-of-panes/data/mop.db")
 STATUS_JSON = Path("/tmp/stale-process-cleanup-status.json")
 PM_WORKTREE_PREFIX = "/private/tmp/claude-501/wt-"
 PM_WORKTREE_MIN_AGE_S = 60 * 60
@@ -2745,7 +2746,7 @@ def run_self_test() -> int:
         return {"pid": pid, "ppid": ppid, "uid": uid, "etime": "x", "age_seconds": int(age_h * 3600),
                 "stat": stat, "start_time": f"t{pid}", "command": cmd}
     BR = "/opt/homebrew/Cellar/node/24.9.0_1/bin/node /Users/rajiv/.claude/plugins/cache/openai-codex/codex/1.0.1/scripts/app-server-broker.mjs serve --cwd /x"
-    NS = "node /opt/homebrew/bin/codex app-server"
+    NS = "node /home/sutra/.npm-global/bin/codex app-server" if sys.platform.startswith("linux") else "node /opt/homebrew/bin/codex app-server"
     VS = "/opt/homebrew/lib/node_modules/@openai/codex/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex app-server"
     NR = "/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node_repl"
     tbl = {r["pid"]: r for r in [

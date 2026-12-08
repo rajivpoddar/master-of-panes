@@ -1,4 +1,11 @@
 #!/bin/bash
+if [ "$(uname -s)" = "Linux" ]; then
+  SUPPORT_HOME=/home/sutra
+  DEFAULT_CLAUDE_BIN=/home/sutra/.npm-global/bin/claude
+else
+  SUPPORT_HOME=/Users/rajiv
+  DEFAULT_CLAUDE_BIN=/opt/homebrew/bin/claude
+fi
 
 set -euo pipefail
 
@@ -61,7 +68,7 @@ case "$SPARK_PROFILE" in
     # GPT-6.1 Sol through the local CLIProxyAPI (Rajiv GO 2026-10-09, C0ALZJHGE49/1791527549.296399).
     SPARK_MODEL="${GPT61SOL_SPARK_MODEL:-gpt-6.1-sol}"
     SPARK_BASE_URL="${GPT61SOL_SPARK_BASE_URL:-http://127.0.0.1:8317}"
-    SPARK_KEY_ENV_FILE="${GPT61SOL_SPARK_KEY_ENV_FILE:-/Users/rajiv/.config/cliproxyapi/client.env}"
+    SPARK_KEY_ENV_FILE="${GPT61SOL_SPARK_KEY_ENV_FILE:-${SUPPORT_HOME}/.config/cliproxyapi/client.env}"
     SPARK_EXPECTED_MODEL="$SPARK_MODEL"
     SPARK_READINESS_TIMEOUT_SECONDS="10"
     SPARK_API_TIMEOUT_MS="1200000"
@@ -73,7 +80,7 @@ case "$SPARK_PROFILE" in
     # GPT-6.1 Terra high through the local CLIProxyAPI (Rajiv D0AMF0XE6TS thread 1793097880.100719, ts 1793098122.648999).
     SPARK_MODEL="${GPT61TERRA_SPARK_MODEL:-gpt-6.1-terra}"
     SPARK_BASE_URL="${GPT61TERRA_SPARK_BASE_URL:-http://127.0.0.1:8317}"
-    SPARK_KEY_ENV_FILE="${GPT61TERRA_SPARK_KEY_ENV_FILE:-/Users/rajiv/.config/cliproxyapi/client.env}"
+    SPARK_KEY_ENV_FILE="${GPT61TERRA_SPARK_KEY_ENV_FILE:-${SUPPORT_HOME}/.config/cliproxyapi/client.env}"
     SPARK_EXPECTED_MODEL="$SPARK_MODEL"
     SPARK_READINESS_TIMEOUT_SECONDS="10"
     SPARK_API_TIMEOUT_MS="1200000"
@@ -86,7 +93,7 @@ case "$SPARK_PROFILE" in
     # The client key lives outside the repo in the CLIProxy env file.
     SPARK_MODEL="${GPT6LUNA_SPARK_MODEL:-gpt-6-luna}"
     SPARK_BASE_URL="${GPT6LUNA_SPARK_BASE_URL:-http://127.0.0.1:8317}"
-    SPARK_KEY_ENV_FILE="${GPT6LUNA_SPARK_KEY_ENV_FILE:-/Users/rajiv/.config/cliproxyapi/client.env}"
+    SPARK_KEY_ENV_FILE="${GPT6LUNA_SPARK_KEY_ENV_FILE:-${SUPPORT_HOME}/.config/cliproxyapi/client.env}"
     SPARK_EXPECTED_MODEL="$SPARK_MODEL"
     SPARK_READINESS_TIMEOUT_SECONDS="10"
     SPARK_API_TIMEOUT_MS="1200000"
@@ -97,7 +104,7 @@ case "$SPARK_PROFILE" in
   muse13-contributor)
     SPARK_MODEL="muse-spark-1.3-contributor"
     SPARK_BASE_URL="https://api.meta.ai"
-    SPARK_KEY_FILE="/Users/rajiv/.config/meta/api-key"
+    SPARK_KEY_FILE="${SUPPORT_HOME}/.config/meta/api-key"
     SPARK_EXPECTED_MODEL="$SPARK_MODEL"
     SPARK_READINESS_TIMEOUT_SECONDS="30"
     SPARK_MAX_CONTEXT_TOKENS="240000"
@@ -107,17 +114,17 @@ case "$SPARK_PROFILE" in
   ornith)
     SPARK_MODEL="${DEV_SLOT_SPARK_MODEL:-ornith-1.5-35b-a3b}"
     SPARK_BASE_URL="${DEV_SLOT_SPARK_BASE_URL:-${ORNITH15_SPARK_BASE_URL:-${QWEN38_SPARK_BASE_URL:-http://192.168.68.113:30000}}}"
-    SPARK_KEY_FILE="${DEV_SLOT_SPARK_API_KEY_FILE:-${ORNITH15_SPARK_API_KEY_FILE:-${QWEN38_SPARK_API_KEY_FILE:-/Users/rajiv/.config/ornith15/api-key}}}"
+    SPARK_KEY_FILE="${DEV_SLOT_SPARK_API_KEY_FILE:-${ORNITH15_SPARK_API_KEY_FILE:-${QWEN38_SPARK_API_KEY_FILE:-${SUPPORT_HOME}/.config/ornith15/api-key}}}"
     ;;
   ornstein)
     SPARK_MODEL="${ORNSTEIN_SPARK_MODEL:-ornstein3.8-27b}"
     SPARK_BASE_URL="${ORNSTEIN_SPARK_BASE_URL:-http://192.168.68.113:30000}"
-    SPARK_KEY_FILE="${ORNSTEIN_SPARK_API_KEY_FILE:-${DEV_SLOT_SPARK_API_KEY_FILE:-/Users/rajiv/.config/ornith15/api-key}}"
+    SPARK_KEY_FILE="${ORNSTEIN_SPARK_API_KEY_FILE:-${DEV_SLOT_SPARK_API_KEY_FILE:-${SUPPORT_HOME}/.config/ornith15/api-key}}"
     ;;
   ling-mia)
     SPARK_MODEL="${LING_MIA_SPARK_MODEL:-ling-3.0-flash}"
     SPARK_BASE_URL="${LING_MIA_SPARK_BASE_URL:-http://192.168.68.113:30000}"
-    SPARK_KEY_FILE="${LING_MIA_SPARK_API_KEY_FILE:-${DEV_SLOT_SPARK_API_KEY_FILE:-/Users/rajiv/.config/ornith15/api-key}}"
+    SPARK_KEY_FILE="${LING_MIA_SPARK_API_KEY_FILE:-${DEV_SLOT_SPARK_API_KEY_FILE:-${SUPPORT_HOME}/.config/ornith15/api-key}}"
     SPARK_EXPECTED_MODEL="$SPARK_MODEL"
     SPARK_READINESS_TIMEOUT_SECONDS="10"
     SPARK_API_TIMEOUT_MS="1200000"
@@ -127,7 +134,7 @@ case "$SPARK_PROFILE" in
   deepseek-v4)
     SPARK_MODEL="${DEEPSEEK_V4_SPARK_MODEL:-deepseek-v4-flash-0731}"
     SPARK_BASE_URL="${DEEPSEEK_V4_SPARK_BASE_URL:-http://192.168.68.113:30000}"
-    SPARK_KEY_FILE="${DEEPSEEK_V4_SPARK_API_KEY_FILE:-${DEV_SLOT_SPARK_API_KEY_FILE:-/Users/rajiv/.config/ornith15/api-key}}"
+    SPARK_KEY_FILE="${DEEPSEEK_V4_SPARK_API_KEY_FILE:-${DEV_SLOT_SPARK_API_KEY_FILE:-${SUPPORT_HOME}/.config/ornith15/api-key}}"
     SPARK_EXPECTED_MODEL="$SPARK_MODEL"
     SPARK_READINESS_TIMEOUT_SECONDS="10"
     SPARK_API_TIMEOUT_MS="1200000"
@@ -144,7 +151,7 @@ case "$SPARK_PROFILE" in
     # That base URL has no OpenAI model list, so the readiness probe asks the
     # account's own /v1/models endpoint for the same key.
     SPARK_MODELS_BASE_URL="${DEEPSEEK_FLASH_41_SPARK_MODELS_BASE_URL:-https://api.deepseek.com}"
-    SPARK_KEY_FILE="${DEEPSEEK_FLASH_41_SPARK_API_KEY_FILE:-/Users/rajiv/.config/deepseek/api-key}"
+    SPARK_KEY_FILE="${DEEPSEEK_FLASH_41_SPARK_API_KEY_FILE:-${SUPPORT_HOME}/.config/deepseek/api-key}"
     SPARK_EXPECTED_MODEL="$SPARK_MODEL"
     SPARK_READINESS_TIMEOUT_SECONDS="15"
     SPARK_API_TIMEOUT_MS="1200000"
@@ -157,7 +164,7 @@ case "$SPARK_PROFILE" in
   qwen38-next)
     SPARK_MODEL="qwen3.8-flash-next"
     SPARK_BASE_URL="http://192.168.68.113:30000"
-    SPARK_KEY_FILE="/Users/rajiv/.config/ornith15/api-key"
+    SPARK_KEY_FILE="${SUPPORT_HOME}/.config/ornith15/api-key"
     SPARK_EXPECTED_MODEL="$SPARK_MODEL"
     SPARK_API_TIMEOUT_MS="1200000"
     SPARK_MAX_CONTEXT_TOKENS="240000"
@@ -171,7 +178,7 @@ case "$SPARK_PROFILE" in
   qwen38-mia)
     SPARK_MODEL="${QWEN38_MIA_SPARK_MODEL:-qwen3.8-27b}"
     SPARK_BASE_URL="${QWEN38_MIA_SPARK_BASE_URL:-http://192.168.68.113:30000}"
-    SPARK_KEY_FILE="${QWEN38_MIA_SPARK_API_KEY_FILE:-${DEV_SLOT_SPARK_API_KEY_FILE:-/Users/rajiv/.config/heydonna/qwen38-spark-api-key}}"
+    SPARK_KEY_FILE="${QWEN38_MIA_SPARK_API_KEY_FILE:-${DEV_SLOT_SPARK_API_KEY_FILE:-${SUPPORT_HOME}/.config/heydonna/qwen38-spark-api-key}}"
     SPARK_EXPECTED_MODEL="$SPARK_MODEL"
     SPARK_API_TIMEOUT_MS="1200000"
     SPARK_MAX_CONTEXT_TOKENS="240000"
@@ -181,7 +188,7 @@ case "$SPARK_PROFILE" in
   swift-qwen38)
     SPARK_MODEL="${SWIFT_QWEN38_SPARK_MODEL:-swift-qwen3.8-27b-nvfp4}"
     SPARK_BASE_URL="${SWIFT_QWEN38_SPARK_BASE_URL:-http://192.168.68.113:30000}"
-    SPARK_KEY_FILE="${SWIFT_QWEN38_SPARK_API_KEY_FILE:-${DEV_SLOT_SPARK_API_KEY_FILE:-/Users/rajiv/.config/ornith15/api-key}}"
+    SPARK_KEY_FILE="${SWIFT_QWEN38_SPARK_API_KEY_FILE:-${DEV_SLOT_SPARK_API_KEY_FILE:-${SUPPORT_HOME}/.config/ornith15/api-key}}"
     SPARK_EXPECTED_MODEL="$SPARK_MODEL"
     SPARK_READINESS_TIMEOUT_SECONDS="10"
     SPARK_API_TIMEOUT_MS="1200000"
@@ -192,7 +199,7 @@ case "$SPARK_PROFILE" in
   qwopus)
     SPARK_MODEL="${QWOPUS_SPARK_MODEL:-qwopus3.8-27b-flash}"
     SPARK_BASE_URL="${QWOPUS_SPARK_BASE_URL:-http://192.168.68.113:30000}"
-    SPARK_KEY_FILE="${QWOPUS_SPARK_API_KEY_FILE:-${DEV_SLOT_SPARK_API_KEY_FILE:-/Users/rajiv/.config/heydonna/qwen38-spark-api-key}}"
+    SPARK_KEY_FILE="${QWOPUS_SPARK_API_KEY_FILE:-${DEV_SLOT_SPARK_API_KEY_FILE:-${SUPPORT_HOME}/.config/heydonna/qwen38-spark-api-key}}"
     SPARK_EXPECTED_MODEL="$SPARK_MODEL"
     SPARK_API_TIMEOUT_MS="1200000"
     SPARK_MAX_CONTEXT_TOKENS="122880"
@@ -274,9 +281,9 @@ case "$SPARK_PROFILE" in
     exit 2
     ;;
 esac
-CLAUDE_BIN="${CLAUDE_SLOT_BIN:-/opt/homebrew/bin/claude}"
-SKILL_SYNC="${CLAUDE_SLOT_SKILL_SYNC:-/Users/rajiv/.claude/scripts/sync-dev-slot-skill-allowlist.mjs}"
-DEV_SLOT_RULES="${CLAUDE_DEV_SLOT_RULES:-/Users/rajiv/.claude/dev-slot-rules}"
+CLAUDE_BIN="${CLAUDE_SLOT_BIN:-$DEFAULT_CLAUDE_BIN}"
+SKILL_SYNC="${CLAUDE_SLOT_SKILL_SYNC:-$SUPPORT_HOME/.claude/scripts/sync-dev-slot-skill-allowlist.mjs}"
+DEV_SLOT_RULES="${CLAUDE_DEV_SLOT_RULES:-$SUPPORT_HOME/.claude/dev-slot-rules}"
 PROJECT_RULES="${CLAUDE_PROJECT_RULES:-/Users/rajiv/Downloads/projects/heydonna-app/.claude/rules}"
 
 case "$SLOT_NUMBER" in

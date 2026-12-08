@@ -183,6 +183,8 @@ def ready_pool_value(body: str, field: str) -> str:
 
 
 _CLAUDE_BINARIES = {"/opt/homebrew/bin/claude", str(Path.home() / ".local/bin/claude"), str(Path.home() / ".claude/local/claude")}
+if sys.platform.startswith("linux"):
+    _CLAUDE_BINARIES.add("/home/sutra/.npm-global/bin/claude")
 
 
 def _agy_shim() -> Path | None:
