@@ -1464,6 +1464,24 @@
       "source_path": "claude/scripts/remote-qa-spec.sh"
     },
     {
+      "canonical_target": "/Users/rajiv/.claude/scripts/remote-test-box-mac.sh",
+      "dependencies": [],
+      "dependency_status": "closed",
+      "mode": 484,
+      "ownership_class": "shared-claude-qa-tooling",
+      "sha256": "28e1099b3f49f67810a8fa9e8e0e22974daec2e1d08d41d6d7fa0cfd6d533416",
+      "source_path": "claude/scripts/remote-test-box-mac.sh"
+    },
+    {
+      "canonical_target": "/Users/rajiv/.claude/scripts/remote-test-box.sh",
+      "dependencies": [],
+      "dependency_status": "closed",
+      "mode": 493,
+      "ownership_class": "shared-claude-qa-tooling",
+      "sha256": "6a2d7938999e72e368b7e3e8b01ef338fee688f261784ae8c64ffb12ebcc019e",
+      "source_path": "claude/scripts/remote-test-box.sh"
+    },
+    {
       "canonical_target": "/Users/rajiv/.claude/scripts/rtb-pool-lease.py",
       "dependencies": [],
       "dependency_status": "closed",
@@ -1471,6 +1489,24 @@
       "ownership_class": "shared-claude-proxy-launcher",
       "sha256": "d0d456ffe09b6f27117b2cfb5074151d68046872e90f7843c21ac533966bd825",
       "source_path": "claude/scripts/rtb-pool-lease.py"
+    },
+    {
+      "canonical_target": "/Users/rajiv/.claude/scripts/rtb-pool-reset.sh",
+      "dependencies": [],
+      "dependency_status": "closed",
+      "mode": 493,
+      "ownership_class": "shared-claude-proxy-launcher",
+      "sha256": "36cc22c197d520befdafbd1a72705208e63bfbf58514d8947d492ae3d1abb9db",
+      "source_path": "claude/scripts/rtb-pool-reset.sh"
+    },
+    {
+      "canonical_target": "/Users/rajiv/.claude/scripts/rtb-pool-watch.py",
+      "dependencies": [],
+      "dependency_status": "closed",
+      "mode": 420,
+      "ownership_class": "shared-claude-proxy-launcher",
+      "sha256": "2917f48700029826aa42eac169aa06f65a3be4f1680f023db4b21825b8cdfd57",
+      "source_path": "claude/scripts/rtb-pool-watch.py"
     },
     {
       "canonical_target": "/Users/rajiv/.claude/scripts/sakshi-heartbeat.sh",
@@ -1516,6 +1552,15 @@
       "ownership_class": "shared-claude-issue-triage-tests",
       "sha256": "4236323ffd3614e4abc260befe5ef1f0c5da0188f857b5bd265b18d7f122a2ba",
       "source_path": "claude/scripts/test_ready_pool_select.py"
+    },
+    {
+      "canonical_target": "/Users/rajiv/.claude/scripts/test_rtb_pool_watch_queue.py",
+      "dependencies": [],
+      "dependency_status": "closed",
+      "mode": 420,
+      "ownership_class": "shared-claude-proxy-launcher",
+      "sha256": "3d754a6c8d000a21efc39492eb65d1bd887ed785ac38e0d6e33c4f9d20d1492e",
+      "source_path": "claude/scripts/test_rtb_pool_watch_queue.py"
     },
     {
       "canonical_target": "/Users/rajiv/.claude/scripts/tests/test-proxy-agent-review-cap.sh",
@@ -1687,6 +1732,15 @@
       "ownership_class": "shared-claude-proxy-launcher",
       "sha256": "f3dc70d2eb5700d7f915ff696721e2e21e34df760ebeefba686dd3e6cecb816f",
       "source_path": "claude/scripts/tests/test_remote_box_run.py"
+    },
+    {
+      "canonical_target": "/Users/rajiv/.claude/scripts/tests/test_rtb_pool_watch.py",
+      "dependencies": [],
+      "dependency_status": "closed",
+      "mode": 420,
+      "ownership_class": "shared-claude-proxy-launcher",
+      "sha256": "6be402bca73c537a94cd750bbccd9de4e3132c5e455c62afa2f030bc13e035dd",
+      "source_path": "claude/scripts/tests/test_rtb_pool_watch.py"
     },
     {
       "canonical_target": "/Users/rajiv/.claude/scripts/validate-issue-contract-ledger.py",
