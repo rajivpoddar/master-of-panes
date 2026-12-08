@@ -1451,7 +1451,7 @@
       "dependency_status": "closed",
       "mode": 493,
       "ownership_class": "shared-claude-qa-tooling",
-      "sha256": "6565333936ba8b65e4a924d72c42d9d662543c99c14cfb438ce1bb8decd4aff1",
+      "sha256": "1891870f8ac4537cbb76bb407ff74dfad5af83c8865545b616a6d610a98a0c2e",
       "source_path": "claude/scripts/remote-qa-spec.sh"
     },
     {

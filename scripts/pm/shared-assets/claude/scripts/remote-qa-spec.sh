@@ -58,6 +58,9 @@
 #   (value from the process env, never argv; same allowlist; ownership = saved receipt + scoped CONVEX_ADMIN_KEY binding + the
 #   controller's box receipt/anchors, checked before the write; prints QA_DEPLOYMENT_ENV_SET names=STRIPE_WEBHOOK_SECRET.)
 #   Without --stripe-test-env nothing changes (slot .env.local files already hold Stripe entries; presence is NOT the trigger).
+#   --flag NAME=true|false (OPT-IN; needs --disposable-convex; #16182): set ONE flag from FLAG_ALLOWLIST in remote-qa-convex.py
+#   (e.g. PAY_PER_EXPORT_ENROLLMENT_ENABLED) on the disposable deployment via the same ownership-checked set-env (set after
+#   create, before the spec runs). Names come from the helper's FLAG_ALLOWLIST, values true|false only, no Stripe entries, no secret.
 #   --on-miss-exact MANIFEST --canary-receipt FILE (OPT-IN, M15; CTO GO C0ALZJHGE49 thread 1794677380.515009 ts 1795301055.769519,
 #   Option A custody ts 1795301727.470839): SCOPED exact-hash capture, REPLACING stock --on-miss (never both, never a default).
 #   MANIFEST = {"version":1,"head":"<40hex = --head>","approval_ref":"...","hashes":[{"hash":"<64hex>","provider","model","operation",
@@ -107,7 +110,7 @@ umask 077
 {
 rtb="$HOME/.claude/scripts/remote-test-box.sh"
 source "$HOME/.claude/scripts/remote-qa-ownership.sh"   # qa_emit_ownership_receipt (shared with capture mode)
-llm_onmiss='' stripe_test_env='' pre_write_check='' extra_secrets=() extra_args_remote='' extra_box_env='' requires_modal='' run_id="qa-spec-$(date -u +%Y%m%dT%H%M%SZ)-$$"
+llm_onmiss='' stripe_test_env='' pre_write_check='' extra_secrets=() extra_args_remote='' extra_box_env='' requires_modal='' flag_args=() run_id="qa-spec-$(date -u +%Y%m%dT%H%M%SZ)-$$"
 exact_manifest='' canary_receipt='' exact_digest='' arm_pid='' exact_args='' exact_overlay_args='' onmiss_stock=''
 grant_receipt='' exact_dry='' product_pin='' exact_spend_box='' exact_profile='' spec_blob='' app_data=''
 app_data_bucket='' m15_draft='' m15_observer='' m15_draft_sha='' m15_observer_sha=''
@@ -235,11 +238,12 @@ while [ $# -gt 0 ]; do
     --exact-dry-check) exact_dry=1; shift;; # authoritative-miss dry-check: the proxy never prices, claims, reserves or dispatches (see header)
     --stripe-test-env) stripe_test_env=--stripe-test-env; shift;; # opt-in Stripe TEST env on the disposable deployment (see header)
     --extra-secret) extra_secrets+=("${2:?--extra-secret needs NAME=generate}"); shift 2;; # opt-in box-generated dev-only secret (see header)
+    --flag) flag_args+=("${2:?--flag needs NAME=true|false}"); shift 2;; # opt-in non-secret flag on the disposable deployment (see header)
     *) echo "Unknown spec argument: $1" >&2; exit 2;;
   esac
 done
 [[ "$slot" =~ ^[1-8]$ && "$head" =~ ^[0-9a-f]{40}$ ]] && [ -n "$branch" ] && [ -n "$out" ] && [ -n "$spec" ] || {
-  echo 'spec --slot N --branch B --head SHA40 --spec tests/e2e/specs/...spec.ts --out DIR --allow-seed-replace [--mutate-patch F] [--test-line N] [--project P] [--with-deps] [--legs GREEN,RED,GREEN] [--env-file F] [--config JSON] [--ttl 150m] [--timeout SECS] [--prod-build] [--trace] [--dry-run [--check-sample-ids REPO]] [--disposable-convex [--pair-sample-id] [--pre-write-check CMD] [--on-miss] [--stripe-test-env]] [--requires-modal --extra-secret SUPPORTING_DOCUMENT_RECEIPT_SECRET=generate]' >&2; exit 2; }
+  echo 'spec --slot N --branch B --head SHA40 --spec tests/e2e/specs/...spec.ts --out DIR --allow-seed-replace [--mutate-patch F] [--test-line N] [--project P] [--with-deps] [--legs GREEN,RED,GREEN] [--env-file F] [--config JSON] [--ttl 150m] [--timeout SECS] [--prod-build] [--trace] [--dry-run [--check-sample-ids REPO]] [--disposable-convex [--pair-sample-id] [--pre-write-check CMD] [--on-miss] [--stripe-test-env] [--flag NAME=true|false]] [--requires-modal --extra-secret SUPPORTING_DOCUMENT_RECEIPT_SECRET=generate]' >&2; exit 2; }
 [[ "$spec" =~ ^tests/e2e/(specs|qa-tests)/[A-Za-z0-9_./-]+\.spec\.ts$ && "$spec" != *..* ]] || { echo '--spec must be a repo-relative tests/e2e/specs/**.spec.ts or tests/e2e/qa-tests/**.spec.ts path' >&2; exit 2; }
 case "$spec" in tests/e2e/qa-tests/*|tests/e2e/specs/qa-tests/*) project=qa-tests;; esac
 if [ -n "$pool_lane" ]; then
@@ -251,6 +255,16 @@ else
 fi
 [ -z "$pre_write_check" ] || [ "$disposable_convex" = 1 ] || { echo '--pre-write-check requires --disposable-convex (it verifies the ownership receipt)' >&2; exit 2; }
 [ -z "$stripe_test_env" ] || [ "$disposable_convex" = 1 ] || { echo '--stripe-test-env requires --disposable-convex (never a slot/shared dev backend)' >&2; exit 2; }
+if [ -n "${flag_args[0]:-}" ]; then
+  [ "$disposable_convex" = 1 ] || { echo '--flag requires --disposable-convex (never a slot/shared dev backend)' >&2; exit 2; }
+  for _flag in "${flag_args[@]}"; do
+    [[ "$_flag" =~ ^([A-Z][A-Z0-9_]*)=(true|false)$ ]] || { echo 'QA_FLAG_REFUSED: --flag needs NAME=true|false' >&2; exit 2; }
+    _n="${BASH_REMATCH[1]}"
+    python3 -I -c 'import importlib.util,sys; s=importlib.util.spec_from_file_location("c",sys.argv[1]); m=importlib.util.module_from_spec(s); s.loader.exec_module(m); sys.exit(0 if sys.argv[2] in m.FLAG_ALLOWLIST else 1)' "$convex_helper" "$_n" \
+      || { echo 'QA_FLAG_REFUSED: NAME not in FLAG_ALLOWLIST' >&2; exit 2; }
+  done
+  unset _flag _n
+fi
 # The M15 spec cannot attach an ASR draft without the receipt signer/verifier pair. Use the same
 # box-generated secret path as an explicit opt-in, so an omitted flag cannot produce a false QA failure.
 if [ "$spec" = tests/e2e/specs/qa-tests/m15-asr-draft-langsmith.spec.ts ] && [ ${#extra_secrets[@]} -eq 0 ]; then
@@ -383,7 +397,7 @@ if [ -n "$sample_check_repo" ]; then
     echo 'sample_ids pairing=skipped'
   fi
 fi
-if [ "$dry_run" = yes ]; then echo "DRY_RUN slot=$slot head=$head spec=$spec legs=$legs test_line=${test_line:-} project=${project:-} with_deps=$with_deps prod_build=$prod_build trace=$trace timeout_secs=$timeout_secs pool=${pool_lane:-0} priority=${pool_priority:-} disposable_convex=${disposable_convex:-0} pre_write_check=$([ -n "$pre_write_check" ] && echo yes || echo no) stripe_test_env=$([ -n "$stripe_test_env" ] && echo yes || echo no) llm_mode=$(llm_label)${llm_onmiss:+ onmiss_cap_usd=3 onmiss_fixture_bucket=heydonna-fixtures onmiss_scope=run+attempt onmiss_headroom=pre-lane app_data=ci-parity app_data_bucket=heydonna-uploads}${strict_manifest:+ strict_digest=$strict_digest strict_fixtures=3 strict_bucket=heydonna-qa forwarding=off product_pin=$product_pin app_data=$app_data app_data_bucket=$app_data_bucket m15_staged=$([ -n "$m15_draft" ] && echo yes || echo no)}${m15_overlay_sha:+ m15_overlay_sha256=$m15_overlay_sha m15_convex_flag=config m15_next_flags=spec_env m15_observer_gate=before_browser}"; exit 0; fi
+if [ "$dry_run" = yes ]; then echo "DRY_RUN slot=$slot head=$head spec=$spec legs=$legs test_line=${test_line:-} project=${project:-} with_deps=$with_deps prod_build=$prod_build trace=$trace timeout_secs=$timeout_secs pool=${pool_lane:-0} priority=${pool_priority:-} disposable_convex=${disposable_convex:-0} pre_write_check=$([ -n "$pre_write_check" ] && echo yes || echo no) stripe_test_env=$([ -n "$stripe_test_env" ] && echo yes || echo no) flags=$([ -n "${flag_args[0]:-}" ] && printf "%s" "${#flag_args[@]}" || echo 0) llm_mode=$(llm_label)${llm_onmiss:+ onmiss_cap_usd=3 onmiss_fixture_bucket=heydonna-fixtures onmiss_scope=run+attempt onmiss_headroom=pre-lane app_data=ci-parity app_data_bucket=heydonna-uploads}${strict_manifest:+ strict_digest=$strict_digest strict_fixtures=3 strict_bucket=heydonna-qa forwarding=off product_pin=$product_pin app_data=$app_data app_data_bucket=$app_data_bucket m15_staged=$([ -n "$m15_draft" ] && echo yes || echo no)}${m15_overlay_sha:+ m15_overlay_sha256=$m15_overlay_sha m15_convex_flag=config m15_next_flags=spec_env m15_observer_gate=before_browser}"; exit 0; fi
 # Report unexpected failures without exposing command arguments or environment values.
 trap 'rc=$?; printf "QA_SPEC_ERROR: command failed at line %s (rc=%s)\n" "$LINENO" "$rc" >&2' ERR
 # Shared slot Convex may still use production storage; never start a QA box against it.
@@ -493,6 +507,7 @@ qa_run_boundary_end() {
 }
 qa_pre_lane_exit() {   # EXIT trap from the claim until cleanup() takes over: tear down a created Convex, then record terminal
   local rc=$?
+  [ "$rc" -eq 0 ] && rc=1
   trap - EXIT; set +e
   disposable_cleanup || rc=1
   echo "$rc" >"$out/terminal.rc"
@@ -544,6 +559,15 @@ if [ "$disposable_convex" = 1 ]; then
   # The pre-lane EXIT trap armed at the run claim tears this deployment down (and records terminal) until cleanup() takes over.
   python3 -I "$convex_helper" create --root "$managed_dir" --base-env "$env_file" $stripe_test_env
   env_file="$managed_dir/dev.env"
+  # Allowlisted non-secret flags on the disposable deployment, set after create and before the spec runs.
+  # Same ownership/key-binding/live-ownership gates as every set-env; the value enters the box process only via env.
+  if [ -n "${flag_args[0]:-}" ]; then
+    for _flag in "${flag_args[@]}"; do
+      _n="${_flag%%=*}"; _v="${_flag#*=}"
+      env "$_n=$_v" python3 -I "$convex_helper" set-env --root "$managed_dir" --name "$_n" --from-env "$_n"
+    done
+    unset _flag _n _v
+  fi
 fi
 dep=$(val CONVEX_DEPLOYMENT)
 expiry=$(val QA_CONVEX_DEPLOYMENT_EXPIRES_AT_MS || true)
@@ -1026,7 +1050,7 @@ if [ -n "$managed_dir" ]; then
   receipt_sha=$(shasum -a 256 "$out/convex-ownership.json" | cut -d' ' -f1)
   [[ "$run_id" =~ ^[A-Za-z0-9._-]+$ && "$box" =~ ^[A-Za-z0-9-]+$ && "$receipt_sha" =~ ^[0-9a-f]{64}$ ]] || { echo 'PRE_WRITE_ANCHORS_INVALID' >&2; exit 1; }
   echo "QA_PREWRITE_ANCHORS run=$run_id head=$head box=$box receipt_sha256=$receipt_sha" | tee -a "$out/lane.txt"
-  if [ -n "$stripe_test_env" ]; then
+  if [ -n "$stripe_test_env" ] || [ -n "${flag_args[0]:-}" ]; then
     # Box-side allowlisted env setter (see header): helper + non-secret ownership copy, read-only; the runtime exports their paths.
     qa_rsh "set -e; mkdir -p /root/qa/convex-root; chmod 700 /root/qa/convex-root"
     qa_put "$convex_helper" /root/qa/convex-lane.py
