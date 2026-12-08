@@ -57,6 +57,13 @@ def test_default_shim_resume_ownership_and_queue_parity(tmp_path, monkeypatch):
     assert result.returncode == 2 and 'unreadable_or_invalid_resume_manifest' in result.stderr
     result = invoke('--resume', 'modern', '--model', 'other')
     assert result.returncode == 2 and 'resume_model_mismatch' in result.stderr
+    manifest('pinned', launcher_v2='/tmp/proxy-agent-v2.sh', model_arg='exact-model', requested_model='exact-model', reason='capacity-stop')
+    assert invoke('--resume', 'pinned', '--model', 'auto').returncode == 2
+    assert invoke('--resume', 'pinned', '--model', 'exact-model').returncode == 0
+    manifest('unpinned', launcher_v2='/tmp/proxy-agent-v2.sh', model_arg=INK, requested_model='auto', reason='capacity-stop')
+    assert invoke('--resume', 'unpinned', '--model', 'auto').returncode == 0
+    manifest('unpinned', launcher_v2='/tmp/proxy-agent-v2.sh', model_arg=INK, requested_model='auto', reason='quota')
+    assert invoke('--resume', 'unpinned', '--model', 'auto').returncode == 2
 
     spec = importlib.util.spec_from_file_location('phase_d_drain', SCRIPT_DIR / 'proxy-queue-drain.py')
     drain = importlib.util.module_from_spec(spec)
@@ -116,6 +123,26 @@ def test_deny_router_equivalent_identity(pin):
     assert d.refused and not d.model and not d.preempt
 
 
+def test_capacity_replay_command_preserves_pin_and_auto_intent(monkeypatch):
+    spec = importlib.util.spec_from_file_location('run_state_capacity', LEGACY / 'proxy-run-state.py')
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    data = {'launcher_v2': '/tmp/launcher', 'original_brief': '/tmp/brief', 'model': INK,
+            'model_arg': INK, 'reason': 'capacity-stop', 'type': 'hd-builder'}
+    import shlex
+    for requested, expected in [('auto', 'auto'), (INK, INK)]:
+        cmd = mod.resume_command('lane', {}, {**data, 'requested_model': requested})
+        assert shlex.split(cmd)[-2:] == ['--model', expected]
+    assert shlex.split(mod.resume_command('lane', {}, data))[-2:] == ['--model', INK]
+
+
+def test_auto_skips_cooled_codex_and_uses_claude():
+    meter = Meter(codex=(True, 'ok'), claude=(True, 'ok'), cooldown={TERRA: 'cooldown_until=9999'})
+    d = pick('hd-builder', meter=meter, spark=False)
+    assert d.model == SONNET
+    assert (TERRA, 'cooldown_until=9999') in d.reasons
+
+
 def test_strict_p0_pin_in_cooldown_neither_falls_through_nor_preempts():
     d = pick('hd-builder', 'sol', 'PRIORITY: P0', meter=Meter(claude=(True, 'ok'), cooldown={SOL: 'cooldown_until=9999'}))
     assert not d.model and not d.offer and not d.preempt
@@ -140,10 +167,9 @@ def test_inkling_is_the_first_pool_for_every_auto_launch(role, brief):
 
 @pytest.mark.parametrize('role, brief', ANY_AUTO_BRIEFS)
 def test_cloud_walk_after_spark_is_the_tier_order_for_every_auto_launch(role, brief):
-    # A full or unavailable Spark falls to the same tier walk whatever the brief says: a protected builder is not steered
-    # to a different pool list. (Tier 1 and Tier 2 both reach Claude Sonnet first; Tier 2 skips Opus unless P0/P1 lockout authorizes it.)
+    # A full Spark uses the tier walk, with Codex ahead of Claude.
     ok = dict.fromkeys(('opencode', 'claude', 'ultra', 'codex', 'grok', 'sarvam'), (True, 'ok'))
-    expected = OPUS if policy_reason(Request(role, 'auto', 1, brief, {}), OPUS) == '' else SONNET  # authorized P0/P1 lockout only
+    expected = SOL if Request(role, 'auto', 1, brief, {}).tier == 2 else TERRA
     d = pick(role, brief=brief, meter=Meter(**ok), spark=False)
     assert d.model == expected and not d.offer and not d.preempt
 
@@ -165,12 +191,12 @@ def test_eligible_rework_ci_and_qa_route_to_inkling_first(role, brief):
 def test_ci_repair_falls_through_to_existing_tier_order(spark, live, reason):
     d = pick('ci-repair-agent', spark=spark, live={'spark': live},
              meter=Meter(claude=(True, 'ok'), codex=(True, 'ok')))
-    assert (d.model, d.reasons) == (SONNET, ((INK, reason),))
+    assert (d.model, d.reasons) == (TERRA, ((INK, reason),))
 
 
 def test_mid_walk_order_from_eligible_local_through_paid_spillover():
     models = {
-        'claude': SONNET, 'ultra': ULTRA[1], 'codex': TERRA,
+        'codex': TERRA, 'claude': SONNET, 'ultra': ULTRA[1],
         'grok': GROK, 'opencode': OC[0], 'sarvam': 'sarvam-glm-5.3',
     }
     usable = dict.fromkeys(models, (True, 'burn=1 ceiling=2'))
@@ -413,7 +439,7 @@ def test_spark_gate_drives_fallthrough_without_overriding_physical_limit(tmp_pat
         assert throughput(live) == (True, reason)
     else:
         assert decision.model == SONNET
-        assert decision.reasons == ((INK, reason),)
+        assert decision.reasons == ((INK, reason), (TERRA, 'over_budget'))
 
 
 def test_stale_spark_cache_falls_back_to_a_direct_dashboard_read(tmp_path, monkeypatch):

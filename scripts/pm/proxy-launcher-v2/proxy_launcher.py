@@ -1040,8 +1040,8 @@ def shape_error(args):
     """Why a parsed launch is not a runnable request, else None. Shared by the launcher and the queue drain."""
     if args.check_segment:
         return None
-    if args.resume and (args.model == 'auto' or args.cwd or args.pm_role or args.dry_run):
-        return 'resume requires an exact model and the original cwd; use the stored brief'
+    if args.resume and (args.cwd or args.pm_role or args.dry_run):
+        return 'resume requires the original cwd; use the stored brief'
     if not args.resume and not (args.role and args.brief):
         return 'expected a role and brief, or --resume NAME --model MODEL'
     return None
@@ -1359,7 +1359,8 @@ def start(args, req, argv, handoff):
         job = stage_job(args, req, model, cwd, out, receipt, launch_env=env)
         rung = (3 if req.role == 'hd-builder' else 2) if req.tier == 2 else 1
         state(args, 'start', ['--type', req.role, '--brief', str(args.brief), '--cwd', str(cwd), '--out', str(out),
-                              '--model', job['model'], '--model-arg', job['model_arg'], '--pm-role', str(int(req.pm_role)), '--rung', str(rung),
+                              '--model', job['model'], '--model-arg', job['model_arg'], '--requested-model', req.model,
+                              '--pm-role', str(int(req.pm_role)), '--rung', str(rung),
                               '--lane-started-at', env.get('PROXY_LANE_STARTED_AT', ''), '--predecessor', env.get('PROXY_PREDECESSOR', ''),
                               '--predecessor-out', env.get('PROXY_PREDECESSOR_OUT', ''), '--inherited-head', env.get('PROXY_INHERITED_HEAD', ''),
                               '--escalations', env.get('PROXY_ESCALATIONS', ''), '--pm-session', job['pm_session']])

@@ -123,7 +123,8 @@ print(json.dumps({'type': 'result', 'session_id': 'fixture-session', 'result': t
            'PROXY_AGENT_OUT_DIR': str(tmp_path / 'out'), 'PROXY_AGENT_COMBINED_LOG': str(tmp_path / 'combined.log'),
            'PROXY_BURN_V2_CACHE': str(tmp_path / 'meters.json'), 'PROXY_AGENT_RUNNING_WAIT_S': '4',
            'PROXY_AGENT_DISK_WATCH': '0', 'PROXY_QUEUE_DRAIN': '0', 'PROXY_AGENT_TMUX_SESSION': 'proof',
-           'PROXY_AGENT_PRIORITY_LOOKUP': '0', 'GIT_CONFIG_NOSYSTEM': '1'}
+           'PROXY_AGENT_PRIORITY_LOOKUP': '0', 'GIT_CONFIG_NOSYSTEM': '1',
+           'INKLING_HEALTH_URL': 'http://127.0.0.1:9/v1/models'}  # fixture must not depend on live Spark
     worker = [sys.executable, '-I']
     ledger = [*worker, env['PROXY_AGENT_PM_OPS_CLI']]
 

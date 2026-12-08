@@ -45,7 +45,8 @@ def route(argv, env):
     if owner is None:
         raise ValueError('V1 retired; relaunch fresh')
     model = option(argv, '--model')
-    if model is not None and model != pin:
+    auto_replay = model == 'auto' and data.get('requested_model') == 'auto' and data.get('reason') == 'capacity-stop'
+    if model is not None and model != pin and not auto_replay:
         raise ValueError('resume_model_mismatch')
     return 'v2', list(argv) if model is not None else [*argv, '--model', pin]
 

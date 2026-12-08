@@ -47,8 +47,8 @@ ALIASES = dict(zip(('haiku', 'sonnet', 'opus', 'fable', 'luna', 'terra', 'sol', 
 # (Rajiv D0AMF0XE6TS ts 1796379047.500769); only the per-issue handoff ban (a model that stalled with zero progress) skips it in candidates().
 TIERS = (
     (INK, *OC, *SAR, LUNA, HAIKU),
-    (INK, SONNET, ULTRA[1], TERRA, GROK, *OC, *SAR),
-    (INK, OPUS, ULTRA[2], SONNET, ULTRA[1], FABLE, SOL, GROK),
+    (INK, TERRA, SONNET, ULTRA[1], GROK, *OC, *SAR),
+    (INK, SOL, OPUS, ULTRA[2], SONNET, ULTRA[1], FABLE, GROK),
 )
 LOW_TYPES = frozenset({'cleanup-pr-runner', 'pm-triage-agent', 'pm-backlog-promoter'})
 # Tier 0 also takes the ops lanes that run no builder workflow (CI-status/log checks, box-only proof runs, main-red-skip). LOW_TYPES

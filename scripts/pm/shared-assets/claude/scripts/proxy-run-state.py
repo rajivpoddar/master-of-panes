@@ -226,7 +226,8 @@ def resume_command(name, spec, data):
     env, model = [], data['model']
     if data.get('launcher_v2'):
         env = ['PROXY_LAUNCHER_V2=1']
-        launcher, brief, model = data['launcher_v2'], data['original_brief'], data['model_arg']
+        launcher, brief = data['launcher_v2'], data['original_brief']
+        model = 'auto' if data.get('requested_model') == 'auto' and data.get('reason') == 'capacity-stop' else data['model_arg']
     # Expose argv[1] to queue consumers while resuming the manifest-owned lane.
     prefix = [typ, brief] if typ and brief else []
     return shlex.join(['env', 'PROXY_AGENT_NAME=' + name, *env, launcher, *prefix, '--resume', name, '--model', str(model)])
@@ -340,6 +341,7 @@ def main():
     p.add_argument('--jsonl', default='')
     p.add_argument('--model', default='')
     p.add_argument('--model-arg', default='')
+    p.add_argument('--requested-model', default='')
     p.add_argument('--rc', default='')
     p.add_argument('--reason', default='')
     p.add_argument('--result', default='RESULT UNSTRUCTURED reason=no_final_result_line')
@@ -551,7 +553,8 @@ def main():
                 'cwd': str(cwd), 'cwd_identity': [st.st_dev, st.st_ino], 'git_identity': worktree_identity(cwd), 'out': a.out,
                 'model': a.model, 'started_at': datetime.datetime.now(datetime.timezone.utc).isoformat(), 'token': a.token}
         if a.model_arg:
-            data.update(model_arg=a.model_arg, launcher_v2=os.environ['PROXY_AGENT_LAUNCHER'])
+            data.update(model_arg=a.model_arg, requested_model=previous.get('requested_model', a.requested_model),
+                        launcher_v2=os.environ['PROXY_AGENT_LAUNCHER'])
         deadline = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=minutes)).isoformat()
         data['expected_minutes'] = minutes
         # role/rung/lane_started_at/escalations are read by proxy-escalate.py at stop time.

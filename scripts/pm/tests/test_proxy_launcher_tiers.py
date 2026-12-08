@@ -29,8 +29,8 @@ def test_spark_pool_is_inkling_only():
 
 def test_tier_orders():
     assert TIERS[0] == (INK, *OC, *SAR, LUNA, HAIKU)
-    assert TIERS[1] == (INK, SONNET, ULTRA[1], TERRA, GROK, *OC, *SAR)
-    assert TIERS[2] == (INK, OPUS, ULTRA[2], SONNET, ULTRA[1], FABLE, SOL, GROK)
+    assert TIERS[1] == (INK, TERRA, SONNET, ULTRA[1], GROK, *OC, *SAR)
+    assert TIERS[2] == (INK, SOL, OPUS, ULTRA[2], SONNET, ULTRA[1], FABLE, GROK)
     assert [pool_of(m) for m in TIERS[0][:3]] == ['spark', 'opencode', 'opencode']
 
 
@@ -132,7 +132,7 @@ def test_handoff_ban_skips_inkling_in_every_tier():
 
 def test_save_v2_ban_keeps_inkling_first_and_claude_ultra_codex_after_it():
     got = candidates(req('hd-builder', 'WORKSTREAM: save-v2', ban_source='save-v2'))
-    assert got == (INK, OPUS, ULTRA[2], SONNET, ULTRA[1], FABLE, SOL)
+    assert got == (INK, SOL, OPUS, ULTRA[2], SONNET, ULTRA[1], FABLE)
 
 
 @pytest.mark.parametrize('brief', ('WORKSTREAM: save-v2', 'WORKSTREAM: save-lockout', 'WORK_FLAVOR: sync-lockout', 'WORKSTREAM: m88',
@@ -154,7 +154,7 @@ class Meter:
 
 
 @pytest.mark.parametrize('role, brief, first_cloud', [
-    ('cleanup-pr-runner', '', OC[0]), ('hd-builder', '', SONNET), ('hd-builder', 'PRIORITY: P0', SONNET),
+    ('cleanup-pr-runner', '', OC[0]), ('hd-builder', '', TERRA), ('hd-builder', 'PRIORITY: P0', SOL),
 ])
 def test_cloud_walk_starts_after_inkling_at_the_tiers_first_pool(role, brief, first_cloud):
     ok = dict.fromkeys(('opencode', 'claude', 'ultra', 'codex', 'grok', 'sarvam'), (True, 'ok'))
@@ -260,8 +260,8 @@ def test_exact_pins_ignore_the_preference(pin):
 
 def test_ultra_first_only_reorders_paired_models_and_nested_models_are_unchanged():
     from proxy_pools import nested_models, ultra_first
-    assert ultra_first(TIERS[1]) == (INK, ULTRA[1], SONNET, TERRA, GROK, *OC, *SAR)
-    assert ultra_first(TIERS[2]) == (INK, ULTRA[2], OPUS, ULTRA[1], SONNET, FABLE, SOL, GROK)
+    assert ultra_first(TIERS[1]) == (INK, TERRA, ULTRA[1], SONNET, GROK, *OC, *SAR)
+    assert ultra_first(TIERS[2]) == (INK, SOL, ULTRA[2], OPUS, ULTRA[1], SONNET, FABLE, GROK)
     assert ultra_first(TIERS[0]) == TIERS[0] and ultra_first((SONNET, ULTRA[0])) == (SONNET, ULTRA[0])
     assert nested_models(req('hd-builder'), SONNET) == {'HAIKU': HAIKU, 'SONNET': SONNET, 'OPUS': ''}
     assert nested_models(req('hd-builder'), ULTRA[1]) == {'HAIKU': ULTRA[0], 'SONNET': ULTRA[1], 'OPUS': ''}
