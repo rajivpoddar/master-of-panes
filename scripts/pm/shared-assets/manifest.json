@@ -1098,7 +1098,7 @@
       "dependency_status": "closed",
       "mode": 493,
       "ownership_class": "shared-claude-hourly-heartbeat",
-      "sha256": "2527b236ca3171bc9b4b5fb17e936ed7104796e2e28ffb05084cae60f318b01d",
+      "sha256": "6f213cac818e7825c9df8ea95d4a8d1592e98788bf1fb10c77d8395ac62e34fd",
       "source_path": "claude/scripts/pm/heartbeat/heartbeat-compose.py"
     },
     {
@@ -1152,7 +1152,7 @@
       "dependency_status": "closed",
       "mode": 493,
       "ownership_class": "shared-claude-hourly-heartbeat",
-      "sha256": "315c295f342b49319e4851b2b1c229184ffa6a2f0312b191fc9bda8177536f4f",
+      "sha256": "c7d8f79282ec598fe6f0facc631eeab516e311500b1063df162045319ed0c680",
       "source_path": "claude/scripts/pm/heartbeat/pm-claude-memory.py"
     },
     {
@@ -1541,7 +1541,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-hourly-heartbeat",
-      "sha256": "043d3317c0e9eec3d4ccc488a546593fa2966e02a62d92b1e1ecea528bed4a03",
+      "sha256": "233dbfbde4fe289538331e208b125c6cb11050c0eb6c7780dcdede469a21f9f3",
       "source_path": "claude/scripts/tests/test_hourly_collectors.py"
     },
     {

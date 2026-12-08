@@ -364,6 +364,8 @@ def active_users_block(active: dict | None, window_label: str) -> tuple[list[str
     """One header line + up to MAX_USERS compact user lines (keeps the post <= ~22 lines)."""
     if active is None:
         return [f"*Active users ({window_label}):* unavailable"], "active users unavailable"
+    if active.get("unavailable_reason"):
+        return [f"*Active users ({window_label}):* UNAVAILABLE ({active['unavailable_reason']})"], "active users unavailable"
     users = active.get('users', [])
     def excluded_domain(row):
         email = str(row.get('user') or '').strip().lower()
@@ -2406,7 +2408,7 @@ def _proxy_live_processes() -> dict[str, list[tuple[int, int]]] | None:
     """Cross-check named Claude processes against live PID sockets, without reading logs."""
     try:
         result = subprocess.run(['ps', '-ww', '-axo', 'pid,etime,command'],
-                                capture_output=True, text=True, timeout=3, check=True)
+                                capture_output=True, text=True, errors='replace', timeout=3, check=True)
         live = {}
         for line in result.stdout.splitlines():
             match = re.match(r'^\s*(\d+)\s+(\S+)\s+(.*)$', line)
@@ -2436,7 +2438,7 @@ def _proxy_live_panes() -> dict[str, set[int]] | None:
     try:
         result = subprocess.run(['tmux', 'list-panes', '-a', '-F',
                                  '#{session_name}\t#{window_name}\t#{pane_dead}\t#{pane_pid}\t#{@proxy_name}'],
-                                capture_output=True, text=True, timeout=3, check=True)
+                                capture_output=True, text=True, errors='replace', timeout=3, check=True)
         names = {}
         for line in result.stdout.splitlines():
             parts = line.split('\t')
@@ -2456,7 +2458,7 @@ def _proxy_live_panes() -> dict[str, set[int]] | None:
 
 def _proxy_ancestry() -> dict[int, int] | None:
     try:
-        result = subprocess.run(['ps', '-axo', 'pid,ppid'], capture_output=True, text=True, timeout=3, check=True)
+        result = subprocess.run(['ps', '-axo', 'pid,ppid'], capture_output=True, text=True, errors='replace', timeout=3, check=True)
         parents = {}
         for line in result.stdout.splitlines()[1:]:
             fields = line.split()
@@ -2483,7 +2485,7 @@ def _proxy_pid_token_matches(pid: int, token: object) -> bool:
         return False
     try:
         result = subprocess.run(['ps', '-Eww', '-p', str(pid), '-o', 'command='],
-                                capture_output=True, text=True, timeout=3, check=True)
+                                capture_output=True, text=True, errors='replace', timeout=3, check=True)
         tokens = re.findall(r'(?:^|\s)PROXY_AGENT_RUN_TOKEN=([^\s]+)', result.stdout)
         return tokens == [token]
     except (OSError, subprocess.SubprocessError):
@@ -2514,14 +2516,16 @@ def _read_proxies(now: datetime, path: Path | None = None, liveness: dict | None
             records = conn.execute("SELECT target_id, issue, pr, evidence_json "
                                    "FROM obligations WHERE kind='proxy_run' AND status='open'").fetchall()
     except (OSError, sqlite3.Error):
-        return None
+        return {"unavailable_reason": "PM ledger read failed"}
     rows = []
     candidates_by_row = []
     liveness = _proxy_live_processes() if liveness is None else liveness
     panes = _proxy_live_panes() if panes is None else panes
     ancestry = _proxy_ancestry() if ancestry is None else ancestry
     if liveness is None or panes is None or ancestry is None:
-        return None  # Failed collection is unavailable, not evidence of termination.
+        # Failed collection is unavailable, not evidence of termination. Name the failing source(s).
+        failed = [n for n, v in (("ps", liveness), ("tmux", panes), ("ps ancestry", ancestry)) if v is None]
+        return {"unavailable_reason": " + ".join(failed) + " read failed"}
     binding = binding or _proxy_run_binding
     pid_binding = pid_binding or _proxy_pid_token_matches
     for record in records:
@@ -2572,7 +2576,10 @@ def read_proxies(now: datetime, cache_path: Path | None = None, collect=None, bu
     result: list = []
 
     def run():
-        result.append((collect or _read_proxies)(now))
+        try:
+            result.append((collect or _read_proxies)(now))
+        except Exception as exc:  # name the failing source (issue 16208); never a bare "unavailable"
+            result.append({"unavailable_reason": type(exc).__name__})
 
     worker = threading.Thread(target=run, daemon=True)
     worker.start()
@@ -2743,6 +2750,8 @@ def proxies_block(doc: dict | None) -> list[str]:
         return ["*Proxies:* unavailable"]
     if doc.get("budget_exhausted"):
         return ["*Proxies:* unavailable (collector budget)"]
+    if doc.get("unavailable_reason"):
+        return [f"*Proxies:* unavailable ({doc['unavailable_reason']})"]
     # The report contains live proxy obligations only.
     visible = [r for r in doc["rows"] if r.get("state") not in {'finished', 'dead', 'dead window', 'left-over window'} and not r.get('dead')]
 
@@ -4740,6 +4749,18 @@ def unblockable_block(failures: list[str], issues: list[dict] | None = None, res
 # ---------------------------------------------------------------------------
 
 
+def _child_failure_reason(proc) -> str:
+    """Why a collector child exited non-zero. heartbeat-axiom.py prints {"ops_error": ...} on STDOUT, not
+    stderr, so stderr alone loses the real reason (#16207)."""
+    try:
+        doc = json.loads(proc.stdout)
+        if isinstance(doc, dict) and doc.get("ops_error"):
+            return str(doc["ops_error"]).strip()[:120]
+    except (ValueError, TypeError):
+        pass
+    return proc.stderr.strip()[-120:]
+
+
 def _run_json(cmd: list[str], failures: list[str], label: str, timeout: int = 20, redact_stderr: bool = False):
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=timeout)
@@ -4752,7 +4773,7 @@ def _run_json(cmd: list[str], failures: list[str], label: str, timeout: int = 20
             _support_diagnostic(f"exit {proc.returncode}", proc.stderr)
             failures.append(f"{label}: fetch failed (exit {proc.returncode})")
         else:
-            failures.append(f"{label}: rc={proc.returncode} {proc.stderr.strip()[-120:]}")
+            failures.append(f"{label}: rc={proc.returncode} {_child_failure_reason(proc)}")
         return None
     try:
         return json.loads(proc.stdout)
@@ -4902,6 +4923,10 @@ def store_observation(path, value, at):
         os.replace(tmp, path)
 
 
+class CollectorUnavailable(RuntimeError):
+    """A collector failed with a named reason that parallel_collect should report verbatim."""
+
+
 def parallel_collect(jobs, wall_cap=COMPOSE_COLLECTOR_BUDGET, cache_dir=HOURLY_CACHE):
     """Daemon workers cannot extend the report deadline; only the coordinator caches.
 
@@ -4921,6 +4946,9 @@ def parallel_collect(jobs, wall_cap=COMPOSE_COLLECTOR_BUDGET, cache_dir=HOURLY_C
             value = collect()
             inbox.put((name, value, None, time.time()))
         except Exception as exc:
+            if isinstance(exc, CollectorUnavailable):
+                inbox.put((name, None, str(exc)[:160], time.time()))
+                return
             inbox.put((name, None, "timed out" if isinstance(exc, subprocess.TimeoutExpired) or "timeout" in str(exc).lower() or "timed out" in str(exc).lower() else type(exc).__name__, time.time()))
 
     for name, collect in jobs.items():
@@ -4938,6 +4966,19 @@ def parallel_collect(jobs, wall_cap=COMPOSE_COLLECTOR_BUDGET, cache_dir=HOURLY_C
         value, error = results.get(name, (None, "timed out"))
         # Do not fall back to a rendered PR list derived from the retired, contaminated raw cache.
         path = cache_dir / ("prs-v2.json" if name == "prs" else name + ".json")
+        if name == "active":
+            # A user count is a point-in-time reading: a failed live check never falls back to an older
+            # sample shown as current (#16207). The row renders UNAVAILABLE (<reason>) instead.
+            if collector_success(value):
+                try:
+                    cache_dir.mkdir(parents=True, exist_ok=True)
+                    store_observation(path, value, observed[name])
+                except OSError:
+                    pass
+                results[name] = value
+            else:
+                results[name] = {"unavailable_reason": error or "failed"}
+            continue
         if name in {'mac-box', 'proxies', 'ci-selection', 'reminders'}:
             # Proxy observations must never fall back to legacy MoP/log caches.
             # Individual mac-box sources own their own caches. A CI selection line is rendered live or as
@@ -5052,7 +5093,7 @@ def collect_hourly(args, py, hours, now, failures):
             value = _run_json(cmd, errors, name, COLLECTOR_TIMEOUTS[name])
             if errors:
                 failures.extend(errors)
-                raise RuntimeError("; ".join(errors))
+                raise CollectorUnavailable("; ".join(errors))
             return value
         return run
 

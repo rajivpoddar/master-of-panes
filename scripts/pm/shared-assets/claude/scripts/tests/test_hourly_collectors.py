@@ -227,5 +227,103 @@ class UsageSamplerClaimGate(unittest.TestCase):
         self.assertLess(body.index("usage_sample_claim_ok(claim)"), body.index("subprocess.Popen"))
 
 
+MEMORY_SOURCE = Path(__file__).resolve().parents[1] / "pm/heartbeat/pm-claude-memory.py"
+_mspec = importlib.util.spec_from_file_location("hourly_pm_claude_memory", MEMORY_SOURCE)
+pm_memory = importlib.util.module_from_spec(_mspec)
+_mspec.loader.exec_module(pm_memory)
+
+
+class ActiveUsersFailureIsNamed(unittest.TestCase):
+    """#16207: a failed live check names its reason and never shows an old count as current."""
+
+    def test_child_failure_reason_table(self):
+        cases = [  # (stdout, stderr, expected reason fragment)
+            ('{"ops_error": "RuntimeError"}', "", "RuntimeError"),
+            ('{"ops_error": "convex users export timed out"}', "warn", "convex users export timed out"),
+            ("not json", "boom on stderr", "boom on stderr"),
+            ("", "", ""),
+        ]
+        for stdout, stderr, want in cases:
+            with self.subTest(stdout=stdout):
+                proc = subprocess.CompletedProcess(["x"], 1, stdout=stdout, stderr=stderr)
+                self.assertEqual(compose._child_failure_reason(proc), want)
+
+    def test_transport_stdout_ops_error_reaches_failures(self):
+        # The real child prints ops_error on STDOUT and exits 1, exactly like heartbeat-axiom.py.
+        cmd = ["python3", "-c", "import sys; print('{\"ops_error\": \"convex export failed\"}'); sys.exit(1)"]
+        failures = []
+        self.assertIsNone(compose._run_json(cmd, failures, "active-users", 10))
+        self.assertEqual(failures, ["active-users: rc=1 convex export failed"])
+
+    def test_failed_active_job_never_falls_back_to_cache_and_row_names_reason(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            old = {"count": 61, "non_scribie_count": 61, "users": []}
+            (root / "active.json").write_text(json.dumps({"at": time.time() - 3600, "value": old}))
+            def failing():
+                raise compose.CollectorUnavailable("active-users: rc=1 convex export failed")
+            values, stale = compose.parallel_collect({"active": failing}, cache_dir=root)
+            self.assertEqual(values["active"], {"unavailable_reason": "active-users: rc=1 convex export failed"})
+            self.assertNotIn("active", stale)
+            lines, tldr = compose.active_users_block(values["active"], "1h")
+            self.assertEqual(lines, ["*Active users (1h):* UNAVAILABLE (active-users: rc=1 convex export failed)"])
+            self.assertNotIn("61", lines[0])
+            self.assertEqual(tldr, "active users unavailable")
+
+    def test_wall_cap_timeout_also_renders_unavailable_not_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "active.json").write_text(json.dumps({"at": time.time() - 60, "value": {"count": 9, "users": []}}))
+            values, _ = compose.parallel_collect({"active": lambda: time.sleep(1)}, wall_cap=.05, cache_dir=root)
+            self.assertEqual(values["active"], {"unavailable_reason": "timed out"})
+
+    def test_good_active_job_still_passes_through(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            doc = {"count": 3, "non_scribie_count": 3, "users": []}
+            values, _ = compose.parallel_collect({"active": lambda: doc}, cache_dir=Path(tmp))
+            self.assertEqual(values["active"], doc)
+
+
+class ProxyAndRssSourcesSurvivePsBytes(unittest.TestCase):
+    """#16208: ps output with a non-UTF-8 byte in another process's argv must not blank the lines."""
+
+    def _shim_path(self, tmp):
+        for name, body in (("ps", "printf '  PID ELAPSED COMMAND\\n  1 0 100 /sbin/launchd\\n  2 1 2048 odd-arg \\342\\n'"),
+                           ("tmux", "exit 1")):
+            f = Path(tmp) / name
+            f.write_text("#!/bin/sh\n" + body + "\n")
+            f.chmod(0o755)
+        return tmp
+
+    def test_proxy_helpers_decode_invalid_bytes(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict("os.environ", {"PATH": self._shim_path(tmp) + ":/usr/bin:/bin"}):
+            self.assertEqual(compose._proxy_live_processes(), {})  # decoded: no live px, but not None
+
+    def test_rss_snapshot_reads_ps_with_invalid_bytes_and_names_failing_source(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict("os.environ", {"PATH": self._shim_path(tmp) + ":/usr/bin:/bin"}):
+            snap = pm_memory.live_snapshot()
+        self.assertEqual(snap["px"], [])  # ps decoded: px readable, none over the limit
+        self.assertEqual(snap["why"].split(":")[0], "tmux")  # the PM pane read is what failed, and it is named
+
+    def test_format_line_names_reason_never_bare_unavailable(self):
+        cases = [  # (pm, px, why, must contain, must not equal)
+            (None, None, "ps: ValueError", "unavailable (ps: ValueError)"),
+            (None, [], "tmux: CalledProcessError", "PM unknown (tmux: CalledProcessError)"),
+        ]
+        for pm, px, why, want in cases:
+            with self.subTest(why=why):
+                self.assertIn(want, pm_memory.format_line(pm, px, "unknown", why))
+
+    def test_proxies_block_names_failed_source(self):
+        doc = {"unavailable_reason": "ps read failed"}
+        self.assertEqual(compose.proxies_block(doc)[0], "*Proxies:* unavailable (ps read failed)")
+
+    def test_read_proxies_collector_exception_names_its_type(self):
+        def boom(_now):
+            raise UnicodeDecodeError("utf-8", b"\\xe2", 0, 1, "invalid")
+        doc = compose.read_proxies(datetime.now(timezone.utc), collect=boom)
+        self.assertEqual(doc, {"unavailable_reason": "UnicodeDecodeError"})
+
+
 if __name__ == "__main__":
     unittest.main()
