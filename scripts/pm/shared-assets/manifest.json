@@ -1379,7 +1379,7 @@
       "dependency_status": "closed",
       "mode": 493,
       "ownership_class": "shared-claude-proxy-launcher",
-      "sha256": "c27319455490e5b1174c41df80e419e1e78ececec055f471558c3803a3dc9952",
+      "sha256": "44d93bf3f4f72aee1829c87c1f7332a76a9619038bd8477ac8c349b17ae280b7",
       "source_path": "claude/scripts/remote-box-run.sh"
     },
     {

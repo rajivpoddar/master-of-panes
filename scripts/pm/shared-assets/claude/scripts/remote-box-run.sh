@@ -81,9 +81,19 @@ box=""
 released=0
 
 write_receipt() {
-  local rc="$1"
+  local rc="$1" lane_receipt="${RTB_WAIT_RECEIPT:-}"
   printf 'TERMINAL run_id=%s rc=%s box=%s\n' "${RTB_WAIT_RUN_ID:-unknown}" "$rc" "${box:-none}" > "$run_dir/receipt.tmp" &&
     mv "$run_dir/receipt.tmp" "$run_dir/receipt"
+  # The wrapper owns the lane receipt; when it dies (e.g. the harness kills the process group at lane exit), the runner
+  # writes a terminal FAILED/ORPHANED line for the run so the waiter never reports an in-flight-but-dead run as pending.
+  # Only if the wrapper has not already written a terminal line for this run.
+  if [[ -n "$lane_receipt" && "$lane_receipt" == /*.receipt && "$lane_receipt" != *..* ]]; then
+    if grep -q "^TERMINAL run_id=${RTB_WAIT_RUN_ID:-unknown} rc=" "$lane_receipt" 2>/dev/null; then
+      :
+    else
+      printf 'TERMINAL run_id=%s rc=%s\n' "${RTB_WAIT_RUN_ID:-unknown}" "$rc" >> "$lane_receipt" 2>/dev/null || true
+    fi
+  fi
 }
 printf 'PROOF_RUN_DIR=%s\n' "$run_dir" >&2
 
