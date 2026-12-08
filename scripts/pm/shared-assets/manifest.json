@@ -2675,6 +2675,15 @@
       "ownership_class": "shared-codex-skill-test",
       "sha256": "060745f4df904c85c954c1371ad72b8bf2ad3a00ab373bfb5753a6d205d5d7f1",
       "source_path": "codex/skills/heydonna-slack-postback/scripts/test_cto_slack_rest_mrkdwn.py"
+    },
+    {
+      "canonical_target": "/Users/rajiv/.claude/scripts/remote-qa-spec-runtime.sh",
+      "dependencies": [],
+      "dependency_status": "closed",
+      "mode": 493,
+      "ownership_class": "shared-claude-qa-tooling",
+      "sha256": "0a5d7c8f772e0dcb087a0e7b22ea537a4703c033ec6fe773f41fcef6376b6a9e",
+      "source_path": "claude/scripts/remote-qa-spec-runtime.sh"
     }
   ],
   "inventory": {
@@ -2691,7 +2700,7 @@
         "path": "~/.codex/skills/codex-stdio-send-message/.git"
       }
     ],
-    "selected_count": 295,
+    "selected_count": 296,
     "source_roots": [
       "~/.claude/dev-slot-rules/22-slot-6-retired.md",
       "~/.claude/dev-slot-rules/22-slot-revati.md",
