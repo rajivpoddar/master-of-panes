@@ -418,6 +418,12 @@ def read_ps():
 def memory_probe():
     """(free_pct, swap_mb) as proxy-agent.sh proxy_agent_memory_gate reads them; a value is None when unreadable."""
     free = swap = None
+    if sys.platform.startswith('linux'):  # no memory_pressure/sysctl on Linux: /proc/meminfo (MemAvailable share, swap in use)
+        try:
+            kv = {m.group(1): int(m.group(2)) for m in re.finditer(r'^(\w+):\s+([0-9]+)\s*kB\s*$', open('/proc/meminfo').read(), re.M)}
+            return 100 * kv['MemAvailable'] // kv['MemTotal'], (kv['SwapTotal'] - kv['SwapFree']) / 1024
+        except (OSError, KeyError, ValueError, ZeroDivisionError):
+            return None, None
     try:
         out = subprocess.run(['memory_pressure', '-Q'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=10,
                              env={**os.environ, 'LC_ALL': 'C'}).stdout
@@ -443,6 +449,8 @@ def memory_gate(env, probe=memory_probe):
     max_swap = float(env.get('PROXY_AGENT_MAX_SWAP_MB') or 1024)
     free, swap = probe()
     detail = f"free={'UNAVAILABLE' if free is None else free} swap_mb={'UNAVAILABLE' if swap is None else int(swap)}"
+    if sys.platform.startswith('linux') and (free is None or swap is None):
+        return False, detail + ' (/proc/meminfo unreadable, fail closed)'
     if (free is not None and free < min_free) or (swap is not None and swap > max_swap):
         return False, detail
     return True, detail

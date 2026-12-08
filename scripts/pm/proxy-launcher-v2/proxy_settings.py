@@ -7,7 +7,7 @@ import shlex
 import subprocess
 
 import harness_guard
-from proxy_launcher import HOME, PM_REPO, PY, atomic, helper
+from proxy_launcher import HOME, PM_REPO, PY, WORKTREES, atomic, helper
 from proxy_pools import INK, first_line
 
 PM_PRETOOL = ('block-cto-mention-without-ladder', 'block-invalid-backlog-issue-create',
@@ -72,6 +72,8 @@ def settings(job, env, brief, log):
                  '*pm-admit-ci.sh*', 'git push*']
     roots = ['/tmp', '/private/tmp'] + [str(HOME / p) for p in ('.heydonna/qa-convex-leases', '.npm', '.bun', '.cache',
                                                                  '.claude/state', '.claude/projects')]
+    if os.environ.get('PROXY_AGENT_WORKTREES'):  # Linux worktree root outside /tmp (e.g. /srv/heydonna/worktrees); Mac default unchanged
+        roots.append(str(WORKTREES))
     if job['type'] in COMPANION_ROLES:
         base = HOME / '.codex-companions'
         roots.extend(str(base / p) for p in ('sqlite', 'sessions', 'shell_snapshots', 'thread-writer-locks', 'log', 'ipc',

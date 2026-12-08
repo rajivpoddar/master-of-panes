@@ -204,6 +204,23 @@ def make_prompt(job, env, original, log):
     return prompt
 
 
+BWRAP = '/usr/bin/bwrap'
+
+
+def bwrap_prefix(profile, binpath):
+    """Linux twin of the sandbox-exec write fence: the same sandbox.sb subpaths stay writable, everything else is read-only.
+    Fail closed: a profile with no writable subpath, or one naming '/', is refused rather than fenced to nothing."""
+    roots = re.findall(r'\(allow file-write\* \(subpath ("(?:[^"\\]|\\.)*")\)\)', Path(profile).read_text())
+    roots = sorted({json.loads(r) for r in roots})
+    if not roots or '/' in roots:
+        raise ValueError('unbounded_write_fence')
+    out = [BWRAP, '--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc', '--die-with-parent']
+    for r in roots:
+        if os.path.isdir(r):
+            out += ['--bind', r, r]
+    return [*out, '--', '/usr/bin/env', 'TMPDIR=/tmp', binpath]
+
+
 def worker_cmd(job, env, brief, log):
     path, profile, skill_args = settings(job, env, brief, log)
     doc = Path(job['agent_doc']).read_text()
@@ -223,9 +240,12 @@ def worker_cmd(job, env, brief, log):
         raise ValueError('lane_runtime_missing')
     prefix = [binpath]
     if profile:
-        if not os.access('/usr/bin/sandbox-exec', os.X_OK):
+        if os.access('/usr/bin/sandbox-exec', os.X_OK):
+            prefix = ['/usr/bin/sandbox-exec', '-f', str(profile), '/usr/bin/env', 'TMPDIR=/private/tmp', binpath]
+        elif sys.platform.startswith('linux') and os.access(BWRAP, os.X_OK):
+            prefix = bwrap_prefix(profile, binpath)
+        else:
             raise ValueError('native_write_fence_unavailable')
-        prefix = ['/usr/bin/sandbox-exec', '-f', str(profile), '/usr/bin/env', 'TMPDIR=/private/tmp', binpath]
     # No model id is derived from the brief. The same exact argv is reused for continuations.
     args = [*prefix, '-p', '--name', job['name'], '--model', job['model_arg'], '--max-turns', str(job['max_turns']),
             '--output-format', 'stream-json', '--verbose', '--dangerously-skip-permissions', '--setting-sources',

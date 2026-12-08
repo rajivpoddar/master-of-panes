@@ -31,6 +31,8 @@ HOME = Path.home()
 INSTALLED = HOME / '.claude/scripts'
 PM_REPO = HOME / 'Downloads/projects/heydonna-app'
 WORKTREES = Path('/private/tmp/proxy-worktrees')
+if os.environ.get('PROXY_AGENT_WORKTREES'):  # Linux: /srv/heydonna/worktrees or /tmp/proxy-worktrees; Mac default above is unchanged
+    WORKTREES = Path(os.environ['PROXY_AGENT_WORKTREES'])
 MIRROR = HOME / '.cache/proxy-agent/source.git'
 NAME = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}')
 PY = [sys.executable, '-I']
@@ -125,7 +127,25 @@ def capture(args, *, timeout=5, env=None, check=False, errors=None):
     return subprocess.run(args, capture_output=True, text=True, errors=errors, timeout=timeout, env=env, check=check)
 
 
+def linux_meminfo(path='/proc/meminfo'):
+    """(available_pct, swap_used_mb) from /proc/meminfo, or None when it cannot be read whole (callers fail closed)."""
+    try:
+        kv = {m[1]: int(m[2]) for m in re.finditer(r'^(\w+):\s+(\d+)\s*kB\s*$', Path(path).read_text(), re.M)}
+        return 100 * kv['MemAvailable'] // kv['MemTotal'], (kv['SwapTotal'] - kv['SwapFree']) / 1024
+    except (OSError, KeyError, ValueError, ZeroDivisionError):
+        return None
+
+
 def host_memory(env):
+    if sys.platform.startswith('linux'):
+        got = linux_meminfo()
+        if got is None:
+            return False, 'MEMORY_PRESSURE unreadable /proc/meminfo (fail closed)'
+        pct, used = got
+        if pct < number(env, 'PROXY_AGENT_MIN_FREE_PCT', 20, hi=100) or used > number(env, 'PROXY_AGENT_MAX_SWAP_MB', 1024):
+            return False, f'MEMORY_PRESSURE free={pct} swap_used={used}'
+        return True, f'memory free={pct} swap_used={used}'
+
     def get(args):
         try:
             return capture(args, env={**env, 'LC_ALL': 'C'}).stdout
@@ -212,7 +232,7 @@ def spark_health(env):
     return served
 
 
-SPARK_DASHBOARD_WS = 'ws://192.168.68.114:3000/ws'
+SPARK_DASHBOARD_WS = os.environ.get('SPARK_DASHBOARD_WS') or 'ws://192.168.68.114:3000/ws'  # Linux: set via env
 
 
 def spark_dashboard(env, now, *, timeout=7.0):
