@@ -8,6 +8,7 @@ import fcntl
 import json
 import os
 import re
+import sys
 import tempfile
 import time
 import uuid
@@ -79,13 +80,13 @@ GROWTH_CHANNEL = "C0C7U35LBKR"
 CTO_USER_ID = "U0BNFGX2UAX"
 # Rescues Backup / Rescues Standby: no browser tools; never overflow targets.
 FORBIDDEN_OVERFLOW_THREADS = {"01a176af-ce21-7ea3-ac51-96caa53e946e", "01a176ae-6bfe-7342-972a-dd79a7533638"}
-QUEUE_RPC_HELPER = Path("/Users/rajiv/.codex/skills/codex-stdio-send-message/scripts/queue_preview.py")
-CODEX_BIN = "/opt/homebrew/bin/codex"
+QUEUE_RPC_HELPER = Path("/home/sutra/.codex/skills/codex-stdio-send-message/scripts/queue_preview.py" if sys.platform.startswith("linux") else "/Users/rajiv/.codex/skills/codex-stdio-send-message/scripts/queue_preview.py")
+CODEX_BIN = "/home/sutra/.npm-global/bin/codex" if sys.platform.startswith("linux") else "/opt/homebrew/bin/codex"
 # Persisted task state. A fresh `codex app-server --stdio` child never has the
 # GUI app's tasks loaded, so thread/read reports `notLoaded` for every task (54 of
 # the 63 growth probes since 2026-10-20). Busy/idle is therefore derived from
 # the task's persisted rollout lifecycle (last task_started vs task_complete).
-CODEX_STATE_DB = Path("/Users/rajiv/.codex/state_5.sqlite")
+CODEX_STATE_DB = Path("/home/sutra/.codex/state_5.sqlite" if sys.platform.startswith("linux") else "/Users/rajiv/.codex/state_5.sqlite")
 ROLLOUT_TAIL_BYTES = 4_000_000
 ROLLOUT_DONE = {"task_complete", "turn_aborted", "turn_complete", "shutdown_complete"}
 ROLLOUT_START = {"task_started", "turn_started"}

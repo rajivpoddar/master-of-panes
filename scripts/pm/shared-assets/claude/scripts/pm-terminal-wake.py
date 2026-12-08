@@ -13,7 +13,7 @@ import sys
 
 CTO_DECISIONS_TASK = "01a09112-a09c-7361-9a2a-0ada6a4e9dfb"
 DEFAULT_STDIO_HELPER = Path(
-    "/Users/rajiv/.codex/skills/codex-stdio-send-message/scripts/send_message.py"
+    "/home/sutra/.codex/skills/codex-stdio-send-message/scripts/send_message.py" if sys.platform.startswith("linux") else "/Users/rajiv/.codex/skills/codex-stdio-send-message/scripts/send_message.py"
 )
 MAX_TIMEOUT_SECONDS = 120.0
 

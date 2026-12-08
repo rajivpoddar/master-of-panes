@@ -282,7 +282,7 @@ def _support_link(url, label: str) -> str:
 # replaced by fixed text (the raw detail stays in the collector's 0600 diagnostics file).
 _SUPPORT_FAILURE = re.compile(r"^[A-Za-z0-9_ #.-]{1,40}: fetch failed \([A-Za-z0-9_ #.,;:=/-]{0,160}\)$")
 SUPPORT_FAILURE_WITHHELD = "support: fetch failed (detail withheld)"
-SUPPORT_DIAG_LOG = Path(os.environ.get("SUPPORT_DIAG_LOG") or Path.home() / ".claude/projects/-Users-rajiv-Downloads-projects-heydonna-app/state/support-inbox-diagnostics.log")
+SUPPORT_DIAG_LOG = Path(os.environ.get("SUPPORT_DIAG_LOG") or Path.home() / (".claude/projects/-home-sutra-Downloads-projects-heydonna-app/state/support-inbox-diagnostics.log" if sys.platform.startswith("linux") else ".claude/projects/-Users-rajiv-Downloads-projects-heydonna-app/state/support-inbox-diagnostics.log"))
 
 
 def support_failures(support: dict | None) -> list[str]:
@@ -427,7 +427,7 @@ def _parse_ts(value) -> datetime | None:
 
 SLOT_STATE = Path(os.environ.get(
     "HEARTBEAT_SLOT_STATE",
-    str(Path.home() / ".claude/projects/-Users-rajiv-Downloads-projects-heydonna-app/state/heartbeat-slot-epochs.json"),
+    str(Path.home() / (".claude/projects/-home-sutra-Downloads-projects-heydonna-app/state/heartbeat-slot-epochs.json" if sys.platform.startswith("linux") else ".claude/projects/-Users-rajiv-Downloads-projects-heydonna-app/state/heartbeat-slot-epochs.json")),
 ))
 
 
@@ -477,7 +477,8 @@ def slot_transitions(slots_doc: dict | None, now: datetime, prev: dict | None) -
 def slot_provisioned(n) -> bool:
     """A dev slot is provisioned once its checkout exists (S7/S8 come later)."""
     try:
-        return os.path.isdir(f"/Users/rajiv/Downloads/projects/heydonna-app-300{int(n)}")
+        home_root = "/home/sutra" if sys.platform.startswith("linux") else "/Users/rajiv"
+        return os.path.isdir(f"{home_root}/Downloads/projects/heydonna-app-300{int(n)}")
     except (TypeError, ValueError):
         return True
 
@@ -637,7 +638,7 @@ def email_block(doc: dict | None, limit: int = 8) -> list[str]:
     return [f"*Email digest (last 3h):* {total} unread need your attention", *rows]
 
 
-PM_PROJECT = Path.home() / ".claude/projects/-Users-rajiv-Downloads-projects-heydonna-app"
+PM_PROJECT = Path.home() / (".claude/projects/-home-sutra-Downloads-projects-heydonna-app" if sys.platform.startswith("linux") else ".claude/projects/-Users-rajiv-Downloads-projects-heydonna-app")
 PM_OPS_DB = PM_PROJECT / "state/pm-ops.db"
 MAX_DECISIONS = 6
 MAX_INACTIVE_AGENTS = 4

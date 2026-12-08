@@ -15,6 +15,8 @@ import sys
 import tempfile
 from unittest.mock import patch
 
+CLAUDE_BINARY = "/home/sutra/.npm-global/bin/claude" if sys.platform.startswith("linux") else "/opt/homebrew/bin/claude"
+
 # The live selector reads ~/.claude/state/gh-graphql-cache. main() stores whatever issues it
 # ranked there, fixtures included (issue 21: t100..t104 poisoned the live cache on 4 Dec).
 # Resolve the real dir BEFORE isolation so a test can prove it stayed untouched.
@@ -773,7 +775,7 @@ class LiveProxyBriefCustodyTests(unittest.TestCase):
             (job / "prompt.md").write_text("STEER\n\n" + self.BRIEF + "\n\nCONTRACT\n")
         settings = job / "settings.json" if settings_in_job else base / "other.json"
         ps = (f"50 1 99:00 python -I /m/proxy_worker.py {job}/job.json\n"
-              f"100 50 10:00 /opt/homebrew/bin/claude -p --name {name} --model m --settings {settings} --x y\n")
+              f"100 50 10:00 {CLAUDE_BINARY} -p --name {name} --model m --settings {settings} --x y\n")
         return self.run_scan(ps, window if window is not None else f"px-build-13361\t0\t{name}\n")
 
     def run_scan(self, ps, tmux_rows):
@@ -796,7 +798,7 @@ class LiveProxyBriefCustodyTests(unittest.TestCase):
         self._stamp(briefp)
         os.utime(run_sh, (self.old + (-10 if brief_newer else 10),) * 2)
         ps = (f"50 1 99:00 /bin/bash {run_sh}\n"
-              f"100 50 10:00 /opt/homebrew/bin/claude -p --name {name} --model m\n")
+              f"100 50 10:00 {CLAUDE_BINARY} -p --name {name} --model m\n")
         return self.run_scan(ps, f"px-px-foo\t0\t\n" if name == "px-foo" else "")
 
     def test_v2_lane_counts_and_binds_exactly_one_issue(self):
@@ -817,12 +819,12 @@ class LiveProxyBriefCustodyTests(unittest.TestCase):
         self.assertEqual(self.v2(brief="MODE: IMPLEMENT\nISSUE: #1111\nPR: 2222\n"), empty)  # names two tasks
 
     def test_v2_parent_that_is_not_proxy_worker_is_unverified(self):
-        ps = "50 1 99:00 /bin/zsh -c whatever\n100 50 10:00 /opt/homebrew/bin/claude -p --name proxy-build-1 --settings /x\n"
+        ps = f"50 1 99:00 /bin/zsh -c whatever\n100 50 10:00 {CLAUDE_BINARY} -p --name proxy-build-1 --settings /x\n"
         self.assertEqual(self.run_scan(ps, "px-build-1\t0\tproxy-build-1\n"), {"proxy-build-1": set()})
 
     def test_v2_duplicate_process_is_not_custody(self):
-        ps = ("100 50 10:00 /opt/homebrew/bin/claude -p --name proxy-build-1 --settings /x\n"
-              "101 50 10:00 /opt/homebrew/bin/claude -p --name proxy-build-1 --settings /x\n")
+        ps = (f"100 50 10:00 {CLAUDE_BINARY} -p --name proxy-build-1 --settings /x\n"
+              f"101 50 10:00 {CLAUDE_BINARY} -p --name proxy-build-1 --settings /x\n")
         self.assertEqual(self.run_scan(ps, "px-build-1\t0\tproxy-build-1\n"), {})
 
     def test_legacy_px_lane_still_counts_and_a_rewritten_brief_does_not(self):

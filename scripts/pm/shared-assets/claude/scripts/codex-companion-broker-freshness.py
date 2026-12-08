@@ -42,7 +42,7 @@ import sys
 import time
 from typing import Any, Callable
 
-DEFAULT_HOME = pathlib.Path("/Users/rajiv/.codex-companions")
+DEFAULT_HOME = pathlib.Path("/home/sutra/.codex-companions" if sys.platform.startswith("linux") else "/Users/rajiv/.codex-companions")
 BROKER_MARKER = "app-server-broker.mjs"
 CHILD_MARKER = "app-server"
 BUSY_RPC_CODE = -32001           # vendor BROKER_BUSY_RPC_CODE

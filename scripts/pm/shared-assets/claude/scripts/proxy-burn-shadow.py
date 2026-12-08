@@ -319,6 +319,16 @@ def pool_status(pool, accounts, rows, now, horizons=None):
 
 
 def read_config(path):
+    if sys.platform == 'linux':
+        import yaml
+        try:
+            with open(path) as handle:
+                data = yaml.safe_load(handle)
+        except yaml.YAMLError:
+            raise ValueError('bad_config') from None
+        if not isinstance(data, dict):
+            raise ValueError('bad_config')
+        return data
     # Parse YAML with macOS Ruby's standard library; project no dependency on PyYAML.
     code = '''require "psych"; require "json"; d=Psych.safe_load(File.read(ARGV[0]), permitted_classes: [], aliases: false); puts JSON.generate(d)'''
     try:
