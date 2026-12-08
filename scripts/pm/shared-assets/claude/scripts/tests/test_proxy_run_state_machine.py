@@ -114,6 +114,23 @@ def test_start_grants_the_lease_and_stays_queued_until_the_child_is_confirmed(la
     assert ev['lease_started_at'] == ev['lease_renewed_at'] == ev['started_at']
 
 
+def test_successor_records_a_fresh_wall_origin_separate_from_lane_origin(lab):
+    lab.acquire()
+    lab.run('start', '--name', NAME, '--token', TOKEN, '--type', 'hd-builder', '--brief', str(lab.brief),
+            '--cwd', str(lab.repo), '--out', str(lab.out), '--model', 'claude-sonnet-5-5', '--pm-role', '0',
+            '--lane-started-at', '2026-01-01T00:00:00+00:00', '--predecessor', 'proxy-old')
+    manifest = lab.manifest()
+    assert manifest['lane_started_at'] == '2026-01-01T00:00:00+00:00'
+    assert manifest['wall_started_at'] == manifest['started_at']
+    manifest_path = lab.tmp / 'runs' / NAME / 'manifest.json'
+    manifest['wall_started_at'] = '2026-12-08T01:50:00+00:00'
+    manifest_path.write_text(json.dumps(manifest))
+    lab.run('start', '--name', NAME, '--token', TOKEN, '--type', 'hd-builder', '--brief', str(lab.brief),
+            '--cwd', str(lab.repo), '--out', str(lab.out), '--model', 'claude-sonnet-5-5', '--pm-role', '0',
+            env={'PROXY_RESUME_ORIGINAL': str(lab.brief)})
+    assert lab.manifest()['wall_started_at'] == '2026-12-08T01:50:00+00:00'
+
+
 def test_running_is_recorded_only_after_the_child_process_exists(lab, tmp_path):
     lab.acquire()
     lab.start()

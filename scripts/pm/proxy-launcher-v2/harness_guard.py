@@ -138,8 +138,7 @@ def wall_limit(env, lane_type=None):
 
 
 def lane_age_s(name, env, now_epoch=None):
-    """Seconds since the lane first started, from the run-state manifest lane_started_at
-    (kept across resumes), else PROXY_LANE_STARTED_AT, else 0 (a fresh lane)."""
+    """Seconds since the wall budget started, retained across resumes and reset for escalated successors."""
     import datetime as dt
     import os
     from pathlib import Path
@@ -147,7 +146,10 @@ def lane_age_s(name, env, now_epoch=None):
                 or Path.home() / '.local/state/proxy-agent-runs')
     candidates = []
     try:
-        candidates.append(json.loads((root / str(name) / 'manifest.json').read_text()).get('lane_started_at'))
+        manifest = json.loads((root / str(name) / 'manifest.json').read_text())
+        candidates.append(manifest.get('wall_started_at') or
+                          (manifest.get('started_at') if manifest.get('predecessor') else None) or
+                          manifest.get('lane_started_at'))
     except (OSError, ValueError, AttributeError):
         pass
     candidates.append(env.get('PROXY_LANE_STARTED_AT'))

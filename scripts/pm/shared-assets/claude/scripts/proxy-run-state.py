@@ -560,6 +560,11 @@ def main():
         data['rung'] = a.rung if a.rung in ('1', '2', '3') else str(previous.get('rung') or '')
         data['lane_started_at'] = iso_or(a.lane_started_at, previous.get('lane_started_at'), data['started_at'])
         data['predecessor'] = a.predecessor or previous.get('predecessor') or ''
+        # Keep the original lane timestamp for reporting, but give each escalated successor
+        # a fresh wall budget; a resume retains that successor's original wall timestamp.
+        data['wall_started_at'] = (previous.get('wall_started_at') or
+                                   (previous.get('started_at') if previous.get('predecessor') else None) or
+                                   (data['started_at'] if data['predecessor'] else data['lane_started_at']))
         data['predecessor_out'] = a.predecessor_out or previous.get('predecessor_out') or ''
         data['inherited_head'] = a.inherited_head or previous.get('inherited_head') or ''
         data['escalations'] = int_or(a.escalations, int_or(previous.get('escalations'), 0))

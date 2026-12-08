@@ -8,6 +8,7 @@ import subprocess
 import threading
 import time
 
+import pytest
 import harness_guard as hg
 
 
@@ -569,6 +570,65 @@ def test_lane_age_comes_from_the_manifest_and_survives_resume(tmp_path):
     assert hg.lane_age_s('proxy-none', env) == 0.0
     env['PROXY_LANE_STARTED_AT'] = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=10)).isoformat()
     assert 590 <= hg.lane_age_s('proxy-none', env) <= 660
+
+
+@pytest.mark.parametrize('background_wait', [False, True])
+def test_active_builder_receives_wrapup_as_stream_json(tmp_path, monkeypatch, background_wait):
+    import proxy_worker as pw
+    import sys
+    from types import SimpleNamespace
+    prompt = tmp_path / 'prompt.txt'
+    prompt.write_text('do work')
+    cli = tmp_path / 'cli.py'
+    cli.write_text("import json,sys,select,os\n"
+                   "def line():\n"
+                   " b=b''\n"
+                   " while not b.endswith(b'\\n'):\n"
+                   "  assert select.select([0],[],[],3)[0], 'no steer'\n"
+                   "  c=os.read(0,1)\n"
+                   "  assert c, 'closed stdin'\n"
+                   "  b+=c\n"
+                   " return json.loads(b)\n"
+                   "first=line()\n"
+                   "second=line()\n"
+                   "assert first['message']['content']=='do work'\n"
+                   "assert '10 minutes left' in second['message']['content']\n"
+                   "print('{}',flush=True)\n")
+    renderer = tmp_path / 'renderer.py'
+    renderer.write_text('import sys\nsys.stdin.read()\n')
+    jobfile = tmp_path / 'job.json'
+    jobfile.write_text('{}')
+    (tmp_path / 'runtime-handoff').touch()
+    job = {'out': str(tmp_path / 'out'), 'jsonl': str(tmp_path / 'events'), 'log': str(tmp_path / 'log'),
+           'env': {}, 'original_brief': str(prompt), 'name': 'proxy-test', 'model': 'gpt-6-luna'}
+    lane = pw.Lane(job, jobfile)
+    started = time.monotonic()
+    lane.harness = hg.make_guard('proxy-test', 'hd-builder', {}, started=started, model='gpt-6-luna',
+                                 wrapup_steer_fn=lane.send_stream_input)
+    if background_wait:
+        lane.harness.live_tasks.add('background-task')
+    monkeypatch.setattr(pw.subprocess, 'run', lambda *a, **k: SimpleNamespace(returncode=0))
+    monkeypatch.setattr(pw, 'helper', lambda name: str(renderer))
+    monkeypatch.setattr(lane, '_group_members', lambda pgids: [])
+    monkeypatch.setattr(lane, '_watch_harness', lambda events, done: lane.harness.poll(started + 6600))
+    with (tmp_path / 'log').open('w') as log:
+        assert lane.segment([sys.executable, str(cli)], prompt, tmp_path / 'out', tmp_path / 'events', log) == (0, 0)
+
+
+def test_escalated_successor_uses_its_own_wall_origin_across_resume(tmp_path):
+    root = tmp_path / 'runs'
+    lane = root / 'proxy-successor'
+    lane.mkdir(parents=True)
+    manifest = {'lane_started_at': '2026-12-08T00:00:00+00:00',
+                'wall_started_at': '2026-12-08T01:50:00+00:00',
+                'started_at': '2026-12-08T01:58:00+00:00', 'predecessor': 'proxy-old'}
+    (lane / 'manifest.json').write_text(json.dumps(manifest))
+    import datetime as dt
+    now = dt.datetime.fromisoformat('2026-12-08T02:00:00+00:00').timestamp()
+    age = hg.lane_age_s('proxy-successor', {'PROXY_AGENT_RUN_STATE_DIR': str(root)}, now_epoch=now)
+    assert age == 600
+    guard = hg.make_guard('proxy-successor', 'hd-builder', {}, started=1000, lane_age=age)
+    assert guard.check_wall(1000) == ''
 
 
 # ---- footer: RESULT/HANDOFF contract is the last thing in the effective agent definition ----
