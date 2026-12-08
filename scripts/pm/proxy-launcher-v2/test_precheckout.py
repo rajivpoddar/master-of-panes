@@ -132,6 +132,53 @@ class Precheckout(unittest.TestCase):
         self.assertEqual(e.exception.reason, 'BRANCH_LOCKED ' + str(old))
         self.assertTrue(old.exists())
 
+    def missing_initializing(self, brief):
+        old = self.checkout(brief, 'lane-old')
+        git(launcher.MIRROR, 'worktree', 'lock', '--reason', 'initializing', str(old))
+        old.rename(self.worktrees / 'saved-old')
+        return old
+
+    def test_missing_initializing_branch_dead_holder_reclaimed(self):
+        old = self.missing_initializing('BRANCH: feature/example\n')
+        with patch.object(launcher, 'capture', side_effect=self.fake_ps()):
+            new = self.checkout('BRANCH: feature/example\n')
+        self.assertEqual(git(new, 'branch', '--show-current'), 'feature/example')
+        self.assertTrue((self.worktrees / 'saved-old' / 'file').exists())
+        self.assertNotIn(str(old), git(launcher.MIRROR, 'worktree', 'list', '--porcelain'))
+
+    def test_missing_initializing_live_holder_remains_locked(self):
+        old = self.missing_initializing('BRANCH: feature/example\n')
+        with patch.object(launcher, 'capture', side_effect=self.fake_ps(live=True)):
+            with self.assertRaises(launcher.Refusal):
+                self.checkout('BRANCH: feature/example\n')
+        self.assertIn(str(old), git(launcher.MIRROR, 'worktree', 'list', '--porcelain'))
+
+    def test_missing_initializing_detached_name_reclaimed(self):
+        old = self.missing_initializing('No branch line\n')
+        with patch.object(launcher, 'capture', side_effect=self.fake_ps()):
+            new = self.checkout('No branch line\n', 'lane-old')
+        self.assertEqual(new, old)
+        self.assertTrue((new / 'file').exists())
+        self.assertTrue((self.worktrees / 'saved-old' / 'file').exists())
+
+    def test_missing_initializing_detached_live_holder_remains_locked(self):
+        old = self.missing_initializing('No branch line\n')
+        with patch.object(launcher, 'capture', side_effect=self.fake_ps(live=True)):
+            with self.assertRaises(launcher.Refusal):
+                self.checkout('No branch line\n', 'lane-old')
+        self.assertIn(str(old), git(launcher.MIRROR, 'worktree', 'list', '--porcelain'))
+
+    def test_missing_initializing_unpushed_head_remains_locked(self):
+        old = self.checkout('BRANCH: feature/example\n', 'lane-old')
+        (old / 'file').write_text('unpushed\n')
+        git(old, '-c', 'user.email=test@example.invalid', '-c', 'user.name=Test', 'commit', '-am', 'unpushed')
+        git(launcher.MIRROR, 'worktree', 'lock', '--reason', 'initializing', str(old))
+        old.rename(self.worktrees / 'saved-old')
+        with patch.object(launcher, 'capture', side_effect=self.fake_ps()):
+            with self.assertRaises(launcher.Refusal):
+                self.checkout('BRANCH: feature/example\n')
+        self.assertIn(str(old), git(launcher.MIRROR, 'worktree', 'list', '--porcelain'))
+
     def test_shadow_isolation_is_a_standalone_clone_without_push_credentials(self):
         # (c) PROXY_AGENT_SHADOW=1: standalone clone, tokens unset, gh shim, push pinned to a dead URL, no credential helper.
         saved = {key: os.environ.get(key) for key in ('PROXY_AGENT_SHADOW', 'GH_TOKEN', 'GITHUB_TOKEN')}

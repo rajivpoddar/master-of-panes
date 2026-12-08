@@ -665,22 +665,45 @@ def branch_holder(branch, mirror=None):
     return None
 
 
-def release_dead_holder(holder, branch, mirror=None):
+def release_missing_registration(path, branch, mirror=None):
+    mirror = mirror or MIRROR
+    records = git(mirror, 'worktree', 'list', '--porcelain').split('\n\n')
+    if any('worktree ' + str(path) in record.splitlines() for record in records):
+        release_dead_holder(path, branch, mirror, missing_only=True)
+
+
+def release_dead_holder(holder, branch, mirror=None, *, missing_only=False):
     # Only our own named lane worktrees can be reclaimed. An ambiguous process
     # view, dirty checkout or unpushed commit is a lock, never a deletion.
     if holder.parent != WORKTREES or not NAME.fullmatch(holder.name) or holder.is_symlink():
         raise Refusal(2, 'BRANCH_LOCKED ' + str(holder))
+    mirror = mirror or MIRROR
     try:
         processes = capture(['ps', '-axo', 'pid=,command='], timeout=10, check=True, errors='replace').stdout
         rows = processes.splitlines()
         if len(rows) < 80 or not any(line.split(None, 1)[0] == str(os.getpid()) for line in rows if line.strip()):
             raise Refusal(2, 'BRANCH_LOCKED ' + str(holder))
-        if re.search(r'(?:^|\s)--name\s+' + re.escape(holder.name) + r'(?:\s|$)', processes, re.MULTILINE):
+        if any(holder.name in line for line in rows if line.strip() and line.split(None, 1)[0] != str(os.getpid())):
             raise Refusal(2, 'BRANCH_LOCKED ' + str(holder))
-        if git(holder, 'status', '--porcelain', '--untracked-files=all', '--ignored=matching'):
+        if not os.path.lexists(holder):
+            records = git(mirror, 'worktree', 'list', '--porcelain').split('\n\n')
+            matches = [r.splitlines() for r in records if 'worktree ' + str(holder) in r.splitlines()]
+            if len(matches) != 1 or 'locked initializing' not in matches[0]:
+                raise Refusal(2, 'BRANCH_LOCKED ' + str(holder))
+            heads = [line[5:] for line in matches[0] if line.startswith('HEAD ')]
+            if len(heads) != 1:
+                raise Refusal(2, 'BRANCH_LOCKED ' + str(holder))
+            git(mirror, 'merge-base', '--is-ancestor', heads[0], 'refs/remotes/origin/' + branch)
+            if os.path.lexists(holder):
+                raise Refusal(2, 'BRANCH_LOCKED ' + str(holder))
+            git(mirror, 'worktree', 'remove', '--force', '--force', str(holder))
+        elif missing_only:
             raise Refusal(2, 'BRANCH_LOCKED ' + str(holder))
-        git(holder, 'merge-base', '--is-ancestor', 'HEAD', 'refs/remotes/origin/' + branch)
-        git(mirror or MIRROR, 'worktree', 'remove', str(holder))
+        else:
+            if git(holder, 'status', '--porcelain', '--untracked-files=all', '--ignored=matching'):
+                raise Refusal(2, 'BRANCH_LOCKED ' + str(holder))
+            git(holder, 'merge-base', '--is-ancestor', 'HEAD', 'refs/remotes/origin/' + branch)
+            git(mirror, 'worktree', 'remove', str(holder))
     except (OSError, subprocess.SubprocessError):
         raise Refusal(2, 'BRANCH_LOCKED ' + str(holder))
 
@@ -911,10 +934,12 @@ def cwd_for(args, req, env=None):
                     raise Refusal(2, 'BRANCH_UNPUSHED ' + branch)
             elif existing.returncode != 1:
                 raise Refusal(2, 'BRANCH_FETCH_FAILED ' + branch)
+            release_missing_registration(path, branch)
             git(MIRROR, 'branch', '-f', branch, 'refs/remotes/origin/' + branch)
             git(MIRROR, 'worktree', 'add', str(path), branch)
         else:
             git(MIRROR, 'fetch', '--no-tags', 'origin', '+refs/heads/main:refs/remotes/origin/main')
+            release_missing_registration(path, 'main')
             sha = git(MIRROR, 'rev-parse', '--verify', 'refs/remotes/origin/main^{commit}')
             git(MIRROR, 'worktree', 'add', '--detach', str(path), sha)
     return path
