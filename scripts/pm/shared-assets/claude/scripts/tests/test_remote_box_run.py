@@ -31,7 +31,8 @@ def env(stub_path: Path, agent_name=None):
     base = {k: v for k, v in os.environ.items() if k != 'PROXY_AGENT_NAME'}
     if agent_name:
         base['PROXY_AGENT_NAME'] = agent_name
-    return {**base, 'REMOTE_TEST_BOX': str(stub_path), 'REMOTE_BOX_RUN_POLL_S': '0.1'}
+    return {**base, 'REMOTE_TEST_BOX': str(stub_path), 'REMOTE_BOX_RUN_POLL_S': '0.1',
+            'REMOTE_BOX_PROOF_ROOT': str(stub_path.parent / 'proof-runs')}
 
 
 def test_exit_releases_the_lease_and_prints_the_result(tmp_path):
@@ -47,6 +48,50 @@ def test_exit_releases_the_lease_and_prints_the_result(tmp_path):
     assert 'remote command done' in done.stdout
     assert log.read_text().count('DOWN') == 1
     assert 'up --owner proof' in log.read_text()
+
+
+def test_running_log_and_terminal_receipt_live_outside_worktree(tmp_path):
+    log = tmp_path / 'stub.log'
+    binary = tmp_path / 'rtb'
+    stub(binary, log, run_rc=7, sleep_s=1)
+    proc = subprocess.Popen(['bash', str(SCRIPT), '--owner', 'proof', '--pr', '123', '--', 'false'],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env(binary))
+    for _ in range(80):
+        dirs = list((tmp_path / 'proof-runs' / '123').glob('run.*'))
+        if dirs and (dirs[0] / 'output.log').exists():
+            break
+        time.sleep(0.05)
+    else:
+        proc.kill()
+        raise AssertionError('durable log not created')
+    assert (dirs[0] / 'output.log').stat().st_size > 0
+    assert not (dirs[0] / 'receipt').exists()
+    out, err = proc.communicate(timeout=10)
+    assert proc.returncode == 7, (out, err)
+    assert 'remote command done' in (dirs[0] / 'output.log').read_text()
+    assert 'TERMINAL run_id=unknown rc=7 box=rtb-test-1' in (dirs[0] / 'receipt').read_text()
+
+
+def test_expired_lease_terminates_wrapper_with_receipt_without_down(tmp_path):
+    alias = 'rtbl-1234567890abcdef-123456'
+    binary = tmp_path / 'rtb'
+    calls = tmp_path / 'calls'
+    binary.write_text('#!/bin/bash\nprintf "%s\\n" "$*" >> "$CALLS"\n'
+                      f'if [ "$1" = up ]; then echo BOX={alias}; exit 0; fi\n'
+                      'if [ "$1" = run ]; then exec sleep 30; fi\nexit 0\n')
+    binary.chmod(0o700)
+    pool = tmp_path / 'state' / 'pool-cx33'
+    pool.mkdir(parents=True)
+    (pool / 'rtb-tpool-01-123456.lease').write_text(
+        '{"alias":"' + alias + '","state":"expired","expires_at":1}')
+    e = {**env(binary), 'RTB_STATE': str(tmp_path / 'state'), 'CALLS': str(calls)}
+    done = subprocess.run(['bash', str(SCRIPT), '--owner', 'proof', '--pr', '123', '--', 'true'],
+                          capture_output=True, text=True, env=e, timeout=10)
+    assert done.returncode == 75, (done.stdout, done.stderr)
+    directory = next((tmp_path / 'proof-runs' / '123').glob('run.*'))
+    assert 'RTB_LEASE_LOST lease=' + alias in (directory / 'output.log').read_text()
+    assert 'rc=75 box=' + alias in (directory / 'receipt').read_text()
+    assert 'down ' not in calls.read_text()
 
 
 def test_a_failing_command_still_releases_exactly_once(tmp_path):

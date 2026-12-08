@@ -603,7 +603,7 @@ def grant(box, owner, prio, ttl, pid, now, req="", claimed=True, extra=None):
     gen = next_gen(box)
     l = {"box": box, "owner": owner, "prio": prio, "id": lid, "alias": alias, "gen": gen, "state": "leased",
          "leased_at": now, "expires_at": now + min(ttl, MAX_TTL_S), "pid": pid, "req": req or secrets.token_hex(8),
-         "last_cmd": now, 'prio_source': os.environ.get('RTB_PRIO_SOURCE', 'none')}
+         "last_cmd": now, 'prio_source': os.environ.get('RTB_PRIO_SOURCE', 'none'), "ttl": min(int(ttl), MAX_TTL_S)}
     if extra:
         l.update(extra)
     if claimed:
@@ -1243,6 +1243,10 @@ def main(argv):
                 return 1
             jobs[proof['job']] = proof
             l['last_keepalive'] = now
+            # A verified fenced command may outlive its original TTL. Extend by the original lease TTL,
+            # capped at the existing max-lease-age (MAX_TTL_S from leased_at).
+            ttl = int(l.get('ttl') or 3600)
+            l['expires_at'] = min(max(l['expires_at'], now + min(ttl, MAX_TTL_S)), int(l.get('leased_at', now)) + MAX_TTL_S)
             write(b, l)
             print(f'KEEPALIVE {alias} {gen} {owner} job={proof["job"]}')
             return 0

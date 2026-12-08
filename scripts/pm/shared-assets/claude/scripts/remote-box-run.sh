@@ -63,14 +63,29 @@ if [[ "${#lease[@]}" -eq 0 || "${#cmd[@]}" -eq 0 || ! -x "$RTB" ]]; then
   exit 2
 fi
 
-log="$(mktemp "${TMPDIR:-/tmp}/remote-box-run.XXXXXX")" || {
-  log=""
-  box=""
-  finish_print 2
-  exit 2
-}
+# Proof artifacts must outlive the lane worktree and be visible while a command runs.
+issue=misc
+for ((i = 0; i + 1 < ${#lease[@]}; i++)); do
+  if [[ "${lease[i]}" == "--pr" && "${lease[i+1]}" =~ ^[0-9]+$ ]]; then
+    issue="${lease[i+1]}"
+    break
+  fi
+done
+proof_root="${REMOTE_BOX_PROOF_ROOT:-$HOME/.heydonna/proof-runs}"
+umask 077
+mkdir -p "$proof_root/$issue" || exit 2
+run_dir="$(mktemp -d "$proof_root/$issue/run.XXXXXXXX")" || exit 2
+log="$run_dir/output.log"
+printf 'STARTED run_id=%s\n' "${RTB_WAIT_RUN_ID:-unknown}" > "$log" || exit 2
 box=""
 released=0
+
+write_receipt() {
+  local rc="$1"
+  printf 'TERMINAL run_id=%s rc=%s box=%s\n' "${RTB_WAIT_RUN_ID:-unknown}" "$rc" "${box:-none}" > "$run_dir/receipt.tmp" &&
+    mv "$run_dir/receipt.tmp" "$run_dir/receipt"
+}
+printf 'PROOF_RUN_DIR=%s\n' "$run_dir" >&2
 
 release_lease() {
   if [[ "$released" -eq 0 ]]; then
@@ -83,7 +98,7 @@ release_lease() {
     fi
   fi
 }
-trap 'release_lease' EXIT
+trap 'rc=$?; write_receipt "$rc"; release_lease' EXIT
 trap 'release_lease; exit 130' INT
 trap 'release_lease; exit 143' TERM
 
@@ -96,12 +111,51 @@ if [[ "$up_rc" -ne 0 || -z "$box" ]]; then
   exit "${up_rc:-2}"
 fi
 
+# Read only the local lease ledger. Unknown/unreadable state is not evidence of
+# loss; a known expired or fenced lease must not leave a wrapper waiting forever.
+lease_lost() {
+  python3 -I - "$box" "${RTB_STATE:-$HOME/.cache/rtb-state}" <<'PY'
+import json, pathlib, sys, time
+alias, root = sys.argv[1], pathlib.Path(sys.argv[2])
+if not alias.startswith('rtbl-'):
+    sys.exit(2)
+try:
+    for pool in ('pool-cx33', 'pool'):
+        directory = root / pool
+        if not directory.is_dir():
+            continue
+        for path in directory.glob('*.lease'):
+            try:
+                row = json.loads(path.read_text())
+            except (OSError, ValueError):
+                continue
+            if row.get('alias') == alias:
+                expired = row.get('state') == 'expired' or (row.get('state') == 'leased' and time.time() >= row.get('expires_at', 0))
+                sys.exit(0 if expired or row.get('state') in ('releasing', 'broken', 'rebuilding') else 1)
+except OSError:
+    pass
+sys.exit(2)
+PY
+}
+
 "$RTB" run "$box" -- "${cmd[@]}" >>"$log" 2>&1 &
 pid=$!
+poll=0
+lost=0
 until ! kill -0 "$pid" 2>/dev/null; do
+  if (( poll % 5 == 0 )) && lease_lost; then
+    printf 'RTB_LEASE_LOST lease=%s\n' "$box" >> "$log"
+    lost=1
+    # Lease custody is already lost: never issue a second down/reset here.
+    released=1
+    kill -TERM "$pid" 2>/dev/null || true
+    break
+  fi
+  poll=$((poll + 1))
   sleep "$POLL_SLEEP"
 done
 wait "$pid"
 rc=$?
+[ "$lost" -eq 0 ] || rc=75
 finish_print "$rc"
 exit "$rc"
