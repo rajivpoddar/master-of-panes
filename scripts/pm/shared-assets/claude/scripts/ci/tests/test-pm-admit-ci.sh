@@ -76,6 +76,9 @@ case "$*" in
   *'rev-list --parents -n 1 '*) all="$*"; printf '%s %s %s\n' "${all##* }" "$STUB_SHA" "$STUB_MAIN_SHA" ;;   # the merged head: parents = the pinned pre-merge head, then main
   *'merge-tree --write-tree '*) { [ -n "${S166_CASE:-}" ] || [ "${GATE_MODE:-}" = merge ] || [ "${GATE_MODE:-}" = changed ]; } && printf '%s\n' "$STUB_TREE_SHA" ;;   # the probe discards this; the carry compares it with the merged head's tree below
   *'rev-parse '*'^{tree}') if [ "${TREE_CASE:-same}" = differs ]; then printf '%s\n' 3333333333333333333333333333333333333333; else printf '%s\n' "$STUB_TREE_SHA"; fi ;;
+  # SCOPE_JSON: the answer of the scope gate's classifier (origin/main change_scope.py + rules are materialized from these two shows); unset = the classifier is unavailable, as before
+  *'show origin/main:scripts/ci/change_scope.py') [ -n "${SCOPE_JSON:-}" ] || exit 1; printf 'import os\nprint(os.environ["SCOPE_JSON"])\n' ;;
+  *'show origin/main:scripts/ci/change-scope-rules.json') [ -n "${SCOPE_JSON:-}" ] || exit 1; printf '{}\n' ;;
   *) exit 1 ;;
 esac
 EOF
@@ -178,7 +181,14 @@ case "$args" in
   "api -X PUT repos/"*"/update-branch -f expected_head_sha=$STUB_SHA")
     [ "${S166_CASE:-}" = overlap ] || [ "${UPDATE_OK:-}" = 1 ] || exit 1   # UPDATE_OK=1: GitHub accepts the update (merge-only CI-input and conflict cases)
     : > "$STUB_DIR/updated" ;;
-  "run list"*) exit 1 ;;
+  "run list"*)
+    # RUNLIST_MODE=poll: the post-write dispatch poll (--workflow <file>) answers the number of pull_request runs created since the label write: 1, or 0 for the files in RUNLIST_MISSING
+    # (space separated); RUNLIST_APPEAR_AFTER=<n> makes ci.yml's run appear only on its n-th poll. Every other run list read (the same-head in-flight read) stays unreadable, as before.
+    [ -n "${RUNLIST_MODE:-}" ] && [[ "$args" = *"--workflow "* ]] || exit 1
+    wf=${args#*--workflow }; wf=${wf%% *}
+    n=1; case " ${RUNLIST_MISSING:-} " in *" $wf "*) n=0 ;; esac
+    if [ -n "${RUNLIST_APPEAR_AFTER:-}" ] && [ "$wf" = ci.yml ]; then if [ "$(cnt "poll.$wf")" -ge "$RUNLIST_APPEAR_AFTER" ]; then n=1; else n=0; fi; fi
+    printf '%s\n' "$n" ;;
   "pr diff"*) exit 1 ;;
   "pr view"*"--json headRefOid,mergeable"*)
     if [ -f "$STUB_DIR/updated" ]; then emit "$MODE_HM" "$STUB_MERGED_SHA MERGEABLE" hm
@@ -245,8 +255,8 @@ if [[ "$*" = *pm-admit-hunk-overlap.py* ]]; then   # rule-62 hunk/symbol helper 
   exit 0
 fi
 if [[ "$*" = *pm-admit-paid-round.py* && -n "${PAID_STUB:-}" ]]; then   # PAID_STUB=<none|in_flight|...>: stubs the paid-round helper's answer (its decision logic has its own python test file)
-  printf 'paid-round-stub %s\n' "$PAID_STUB" >> "$STUB_LOG"
-  echo "paid_round: stubbed same-head state"; echo "paid_round_same_head=$PAID_STUB"; exit 0
+  printf 'paid-round-stub %s\n' "$PAID_STUB" >> "$STUB_LOG"; printf 'paid-round-args %s\n' "$*" >> "$STUB_LOG"
+  echo "paid_round: stubbed same-head state"; [ -z "${PAID_MISSING_STUB:-}" ] || echo "paid_round_missing=$PAID_MISSING_STUB"; echo "paid_round_same_head=$PAID_STUB"; exit 0
 fi
 exec "$REAL_PYTHON" "$@"
 EOF
@@ -1433,6 +1443,40 @@ PAID_STUB=none S166_CASE=no_overlap GATE_MODE=exempt run_script paid_none_contro
 check 'paid_none_control: with no in-flight activation the same fixture still admits and writes the ci-head label (the early exit is only for in_flight)' '[ "$RC" = 0 ] && grep -q "^ADMITTED" <<<"$OUT" && grep -q -- "--add-label ci-head:$SHA" "$STUB_LOG"'
 GL=$(grep -n 'paid_round_gate "\$HEAD" || exit' "$SCRIPT" | head -1 | cut -d: -f1); FL=$(grep -n 'PAID_SAME_HEAD" = in_flight \]; then$' "$SCRIPT" | head -1 | cut -d: -f1); CL=$(grep -n '^add_closing_reference$' "$SCRIPT" | head -1 | cut -d: -f1)
 check 'pm-admit-ci.sh: the in-flight return sits after paid_round_gate and BEFORE add_closing_reference (the first write)' '[ -n "$GL" ] && [ -n "$FL" ] && [ -n "$CL" ] && [ "$GL" -lt "$FL" ] && [ "$FL" -lt "$CL" ]'
+
+echo "case: dispatch verification (PM brief 2026-12-08, #16151) - the ci-head label write is only a request: every required lane must have a run before ADMITTED"
+RUNLIST_MODE=poll PM_ADMIT_DISPATCH_WAIT_S=0 PAID_STUB=none S166_CASE=no_overlap GATE_MODE=exempt run_script dispatch_ok 11173
+check 'dispatch_ok: every required lane has a run (classifier unavailable, so ci.yml, which every admitted PR requires) -> ADMITTED + DISPATCH_VERIFIED, no ADMIT_DISPATCH_MISSING' '[ "$RC" = 0 ] && grep -qx "ADMITTED #11173 at $SHA" <<<"$OUT" && grep -qx "DISPATCH_VERIFIED: a pull_request run exists on $SHA for: ci.yml" <<<"$OUT" && ! grep -q ADMIT_DISPATCH_MISSING <<<"$OUT"'
+check 'dispatch_ok: the poll read the ci.yml runs of this head, after the ci-head label write' 'grep -q "^gh run list --repo Scribie/heydonna-app --commit $SHA --workflow ci.yml " "$STUB_LOG" && [ "$(grep -n -- "--add-label ci-head:$SHA" "$STUB_LOG" | head -1 | cut -d: -f1)" -lt "$(grep -n -- "--workflow ci.yml" "$STUB_LOG" | head -1 | cut -d: -f1)" ]'
+check 'dispatch_ok: the paid-round helper was told the required lanes (--require ci.yml)' 'grep -q "^paid-round-args .*--require ci.yml" "$STUB_LOG"'
+
+RUNLIST_MODE=poll RUNLIST_MISSING=ci.yml PM_ADMIT_DISPATCH_WAIT_S=0 PAID_STUB=none S166_CASE=no_overlap GATE_MODE=exempt run_script dispatch_missing 11173
+check 'dispatch_missing: GitHub never created the ci.yml run -> ADMIT_DISPATCH_MISSING workflow=ci.yml, exit 22, NO ADMITTED line' '[ "$RC" = 22 ] && grep -qx "ADMIT_DISPATCH_MISSING workflow=ci.yml" <<<"$OUT" && ! grep -q "^ADMITTED" <<<"$OUT" && grep -q "^DISPATCH_INCOMPLETE #11173 head=$SHA" <<<"$OUT"'
+check 'dispatch_missing: the label request was made; the script wrote nothing else (no close/reopen, no merge, no dispatch or rerun)' 'grep -q -- "--add-label ci-head:$SHA" "$STUB_LOG" && ! grep -qE "workflow run|run rerun|^gh pr (close|reopen)|update-branch" "$STUB_LOG"'
+
+RUNLIST_MODE=poll RUNLIST_APPEAR_AFTER=2 PM_ADMIT_DISPATCH_WAIT_S=10 PM_ADMIT_DISPATCH_POLL_S=1 PAID_STUB=none S166_CASE=no_overlap GATE_MODE=exempt run_script dispatch_late 11173
+check 'dispatch_late: the ci.yml run appears on the 2nd poll, inside the wait -> ADMITTED after exactly 2 polls' '[ "$RC" = 0 ] && grep -qx "ADMITTED #11173 at $SHA" <<<"$OUT" && [ "$(cat "$STUB_DIR/cnt.poll.ci.yml")" = 2 ]'
+
+SCOPE_JSON='{"site_scoped":false,"paid_ci_exempt":false,"ci_required":true,"e2e_required":true,"scope":"product"}' RUNLIST_MODE=poll RUNLIST_MISSING=e2e.yml PM_ADMIT_DISPATCH_WAIT_S=0 PAID_STUB=none S166_CASE=no_overlap GATE_MODE=exempt run_script dispatch_e2e_missing 11173
+check 'dispatch_e2e_missing: the classifier requires both lanes -> e2e.yml is polled too; its absence exits 22 and ci.yml (present) is not reported' '[ "$RC" = 22 ] && grep -qx "scope gate: scope=product exempt=no" <<<"$OUT" && grep -qx "ADMIT_DISPATCH_MISSING workflow=e2e.yml" <<<"$OUT" && ! grep -q "workflow=ci.yml" <<<"$OUT" && ! grep -q "^ADMITTED" <<<"$OUT"'
+check 'dispatch_e2e_missing: the paid-round helper received --require ci.yml,e2e.yml from the classifier' 'grep -q "^paid-round-args .*--require ci.yml,e2e.yml" "$STUB_LOG"'
+
+SCOPE_JSON='{"site_scoped":false,"paid_ci_exempt":false,"ci_required":true,"e2e_required":false,"scope":"docs_sync"}' RUNLIST_MODE=poll RUNLIST_MISSING=e2e.yml PM_ADMIT_DISPATCH_WAIT_S=0 PAID_STUB=none S166_CASE=no_overlap GATE_MODE=exempt run_script dispatch_docs_sync 11173
+check 'dispatch_docs_sync: e2e not required by the classifier (its activation run is a gate-only wrapper) -> e2e.yml is neither polled nor demanded, ADMITTED' '[ "$RC" = 0 ] && grep -qx "ADMITTED #11173 at $SHA" <<<"$OUT" && ! grep -q -- "--workflow e2e.yml" "$STUB_LOG" && grep -q "^paid-round-args .*--require ci.yml\( \|\$\)" "$STUB_LOG" && ! grep -q "^paid-round-args .*e2e.yml" "$STUB_LOG"'
+
+PAID_STUB=none S166_CASE=no_overlap GATE_MODE=exempt run_script dispatch_unreadable 11173
+check 'dispatch_unreadable: an unreadable run list proves nothing -> WARN, ADMITTED as before, the VERIFY hint is kept (no DISPATCH_VERIFIED claim), no exit 22' '[ "$RC" = 0 ] && grep -q "^WARN dispatch_verify: run list unreadable for: ci.yml" <<<"$OUT" && grep -qx "ADMITTED #11173 at $SHA" <<<"$OUT" && grep -q "^VERIFY: confirm new CI and E2E runs exist" <<<"$OUT" && ! grep -q DISPATCH_VERIFIED <<<"$OUT"'
+
+LABELS_JSON="{\"labels\":[{\"name\":\"ci-head:$SHA\"}]}" RUNLIST_MODE=poll PM_ADMIT_DISPATCH_WAIT_S=0 PAID_STUB=incomplete_dispatch PAID_MISSING_STUB=ci.yml S166_CASE=no_overlap GATE_MODE=exempt run_script dispatch_incomplete_rearm 11173
+check 'dispatch_incomplete_rearm: paid_round_same_head=incomplete_dispatch on a head that already has its label -> same-head re-arm (label removed then re-added), notice names the missing lane, ADMITTED, no override' '[ "$RC" = 0 ] && grep -qx "REARM: removed same-head label ci-head:$SHA so the re-add starts fresh CI/E2E runs" <<<"$OUT" && grep -qx "INCOMPLETE_DISPATCH_REARM #11173 $SHA: required lane(s) with no run: ci.yml; the label re-add fires BOTH workflows (no per-workflow dispatch exists), so a lane that already ran starts again" <<<"$OUT" && grep -qx "ADMITTED #11173 at $SHA" <<<"$OUT" && [ "$(grep -n -- "--remove-label ci-head:$SHA" "$STUB_LOG" | head -1 | cut -d: -f1)" -lt "$(grep -n -- "--add-label ci-head:$SHA" "$STUB_LOG" | head -1 | cut -d: -f1)" ]'
+LABELS_JSON="{\"labels\":[{\"name\":\"ci-head:$SHA\"}]}" RUNLIST_MODE=poll PM_ADMIT_DISPATCH_WAIT_S=0 PAID_STUB=completed_paid S166_CASE=no_overlap GATE_MODE=exempt run_script dispatch_completed_control 11173
+check 'dispatch_completed_control: a same-head re-arm that is NOT an incomplete dispatch prints no INCOMPLETE_DISPATCH_REARM notice' '[ "$RC" = 0 ] && grep -q "^REARM: removed same-head label" <<<"$OUT" && ! grep -q INCOMPLETE_DISPATCH_REARM <<<"$OUT"'
+
+PAID_STUB=in_flight PAID_MISSING_STUB=ci.yml S166_CASE=no_overlap GATE_MODE=exempt run_script dispatch_inflight_missing 11173
+check 'dispatch_inflight_missing: a live lane keeps ALREADY_ADMITTED with ZERO writes (a re-arm would cancel it) and WARNs about the lane with no run' '[ "$RC" = 0 ] && grep -q "^WARN paid-round: required lane(s) with no run on this head: ci.yml; re-run admission once the live lane finishes" <<<"$OUT" && grep -q "^ALREADY_ADMITTED #11173 at $SHA" <<<"$OUT" && ! grep -qE "add-label|remove-label|label create|pr edit|workflow run|run rerun" "$STUB_LOG"'
+
+AL=$(grep -n '^gh_do add_ci_head_label' "$SCRIPT" | head -1 | cut -d: -f1); VL=$(grep -n '^verify_dispatch "\$HEAD"' "$SCRIPT" | head -1 | cut -d: -f1); DL=$(grep -n '^echo "ADMITTED #\$PR at \$HEAD"' "$SCRIPT" | head -1 | cut -d: -f1)
+check 'pm-admit-ci.sh: the dispatch verification sits after the ci-head label write and BEFORE the ADMITTED line' '[ -n "$AL" ] && [ -n "$VL" ] && [ -n "$DL" ] && [ "$AL" -lt "$VL" ] && [ "$VL" -lt "$DL" ]'
 
 echo "case: static - the carry decision is documented and wired to both conditions"
 check 'pm-admit-ci.sh: the carry requires the exact probed main parent and the clean merge-tree tree, and keeps the literal hunk check' 'grep -q "\"\$MAIN_PARENT\" != \"\$MAIN_SHA\"" "$SCRIPT" && grep -q "merge-tree --write-tree \"\$PRE_MERGE_HEAD\" \"\$MAIN_SHA\"" "$SCRIPT" && grep -q "rev-parse --verify \"\$HEAD^{tree}\"" "$SCRIPT" && grep -q "authored_hunks_of" "$SCRIPT" && ! grep -qE "merge-base --is-ancestor \"\$MAIN_PARENT\"" "$SCRIPT"'

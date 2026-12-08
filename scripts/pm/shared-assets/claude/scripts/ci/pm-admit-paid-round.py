@@ -19,13 +19,30 @@ No elapsed-time proxy is used: a lane job that fails in two seconds still execut
 Per ADMITTED head: executed > queued > unresolved > idle; an admitted head with no visible activation run is unresolved.
 Executed, queued and unresolved heads all BLOCK a new paid write: an unresolved prior activation is never treated as free.
 
+CANCELLED_UNEXECUTED (PM brief 2026-12-08, PR #16123: ci.yml 47811458073 concluded cancelled with all 17 lane jobs cancelled before a runner took them; only a teardown job ran):
+a run that concluded cancelled and whose substantive jobs never did work (cancelled before a runner/step, skipped) is cancelled_unexecuted, not executed.  GitHub stamps
+started_at on a job it cancels while queued, so a cancelled job counts as work only when a runner took it or a step began; teardown/receipt bookkeeping jobs are not
+substantive.  A lane whose only runs are cancelled_unexecuted is NOT covered (same as a lane with no run, below).
+
+INCOMPLETE DISPATCH (PM brief 2026-12-08, PR #16151: the GitHub Actions incident of 7 Dec 19:29-20:09Z created the E2E run and never the ci.yml run for a head):
+a head counts as a completed/executed round for ITS OWN re-admission only when every REQUIRED lane has an activation run that did work.  Required lanes come from the
+caller (--require, the trusted classifier's ci_required / e2e_required); the default is ci.yml, which every admitted (non-exempt) PR requires.  e2e.yml is
+required only when the classifier says so, because a docs-sync PR's e2e activation run is a gate-only wrapper (excluded above) and must not read as missing.
+A head with at least one activation run, no run in a required workflow, nothing live, and its newest run older than DISPATCH_GRACE_S is
+`incomplete_dispatch`: the round never completed, so re-admission dispatches again WITHOUT the override (rc 0; the caller's same-head re-arm fires the label
+event, which starts both workflows because no per-workflow dispatch exists); an earlier incomplete head is NOT a paid round and never blocks a later head.  Inside the grace window
+the missing lane may only be GitHub lag: that stays `unresolved` (blocked, no write).  A live lane always wins (in_flight): a re-arm would cancel it.
+A head with NO visible run at all is the same case for every required lane: unresolved until its newest ci-head label event is older than the grace window
+(read from the PR events only then, once per gate; unreadable -> stays unresolved), then incomplete_dispatch.
+
 gate --repo R --pr N --head SHA [--repo-dir DIR] [--dry-run]
   rc 0   dispatch: no earlier activation blocks, OR this head's own activation is still in flight (the caller keeps ALREADY_ADMITTED), OR a logged override
   rc 21  BOX_ROUND_REQUIRED / PAID_ROUND_UNRESOLVED: nothing is dispatched; prints the box test list
          (an earlier head's paid/queued/unresolved activation, or this head's own COMPLETED activation: re-arming it would be a second paid pair)
   rc 11  UNAVAILABLE (GitHub/git unreadable): the caller refuses, never assumes round 0
   rc 64  usage
-The last line is `paid_round_same_head=<none|idle|in_flight|completed_paid|unresolved>` for the caller's re-arm block.
+The last line is `paid_round_same_head=<none|idle|in_flight|completed_paid|unresolved|incomplete_dispatch>` for the caller's re-arm block; when a required lane has no activation
+run it is preceded by `paid_round_missing=<workflow,...>`.  --require <ci.yml,e2e.yml> names the required lanes (default ci.yml).
 
 Override (logged), the ONLY way past a block: PM_ADMIT_PAID_ROUND_OVERRIDE=rajiv:<ts>@<pr>:<sha>  (exact pr and head).
 Only Rajiv may override this gate (Rajiv C0ALZJHGE49 thread 1796273800.656419, ts 1796278367.179789: "overrides should come to me instead of the cto"):
@@ -52,6 +69,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from datetime import datetime
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -78,11 +96,16 @@ MAX_LIST = 25
 RED_JOB = {"failure", "timed_out", "startup_failure"}
 CI_INPUT_PREFIXES = (".github/workflows/",)
 TEST_PATH = re.compile(r"(^|/)(tests?|__tests__|test_[^/]*|[^/]*[._-]tests?\.[^/]+|[^/]*\.(test|spec)\.[^/]+)($|/)")
-# Gate / bookkeeping jobs of ci.yml and e2e.yml.  Every OTHER job is a lane job, so an unknown or renamed job counts as lane work (blocks, never leaks a paid round).
-GATE_JOB = re.compile(r"classify-change-scope|literal-test-reads|test")
+# Gate / bookkeeping jobs of ci.yml and e2e.yml: scope/gate jobs, plus cleanup and receipt jobs that can run (and even fail) when every test job was cancelled
+# (#16123: teardown-convex-deploy-check failed in 7 s while all 17 CI lane jobs were cancelled before a runner took them).  Every OTHER job is a lane job, so an
+# unknown or renamed job counts as lane work (blocks, never leaks a paid round).
+GATE_JOB = re.compile(r"classify-change-scope|literal-test-reads|test|teardown-[a-z0-9-]+|rerun-on-infra-failure|e2e-log-capture|ci-receipt-publish|unit-cost-receipt")
 LIVE_STATUS = {"queued", "in_progress", "waiting", "pending", "requested"}
 BLOCKING = ("executed", "queued", "unresolved")
 VERIFIED_NONE_REASON = "no_area"
+LANE_WORKFLOWS = ("ci.yml", "e2e.yml")
+DEFAULT_REQUIRED = ("ci.yml",)  # every admitted (non-exempt) PR requires CI; e2e.yml only when the caller's classifier says e2e_required
+DISPATCH_GRACE_S = 120  # a lane with no run younger than this may be GitHub lag, not a miss (the admission-time poll already waited ~90 s)
 
 
 def log(line: str) -> None:
@@ -153,13 +176,19 @@ def lane_jobs(jobs):
 
 
 def job_ran(job) -> bool:
-    """A lane job that started and did not end skipped (a cancelled job that never started did no work)."""
+    """A lane job that did work: it was not skipped, and it was not cancelled before it started.
+
+    GitHub stamps started_at on a job it cancels while still queued (runner_name null/empty, steps []), so started_at proves nothing for a cancelled job
+    (#16123: 17 CI lane jobs "started" and "completed" in the same second).  A cancelled job did work only when a runner took it or a step began."""
     if job.get("status") == "in_progress":
         return True
     conclusion = str(job.get("conclusion") or "")
     if conclusion in ("", "skipped"):
         return False
-    return bool(job.get("started_at")) or conclusion != "cancelled"
+    if conclusion == "cancelled":
+        steps = job.get("steps")
+        return bool(job.get("runner_name") or job.get("runner_id") or (isinstance(steps, list) and any(isinstance(s, dict) and s.get("started_at") for s in steps)))
+    return True
 
 
 def classify_run(run, jobs) -> dict:
@@ -170,13 +199,54 @@ def classify_run(run, jobs) -> dict:
         state = "queued"
     elif not jobs:
         state = "unresolved"
+    elif str(run.get("conclusion")) == "cancelled":
+        state = "cancelled_unexecuted"  # cancelled before any substantive job did work: no paid round consumed, and the lane never executed
     else:
         state = "idle"
     return {"run": run, "jobs": jobs, "state": state, "live": live}
 
 
-def head_state(repo: str, head: str) -> dict:
-    """State of one ADMITTED head from all of its non-wrapper runs -> {kind, live, runs:[(run, jobs)], records}."""
+def _epoch(value):
+    """ISO-8601 GitHub timestamp -> epoch seconds, None when absent or unreadable."""
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def _newest_run_age(records, now: float):
+    """Seconds since the newest created/started time over the head's activation runs; None when no time is readable (never treated as old)."""
+    stamps = [t for r in records for t in (_epoch(r["run"].get("created_at")), _epoch(r["run"].get("run_started_at"))) if t is not None]
+    return (now - max(stamps)) if stamps else None
+
+
+def labeled_times(repo: str, pr: int) -> dict:
+    """{head: epoch of its newest `ci-head:<head>` labeled event} (the events pav.admitted_heads reads); heads with no readable time are absent."""
+    out = {}
+    for page in pav.gh_pages(f"repos/{repo}/issues/{pr}/events?per_page=100"):
+        if not isinstance(page, list):
+            raise Unavailable("events: bad_page")
+        for ev in page:
+            if not isinstance(ev, dict) or ev.get("event") != "labeled":
+                continue
+            label = ev.get("label")
+            name = label.get("name") if isinstance(label, dict) else None
+            m = pav.HEAD_LABEL.fullmatch(name) if isinstance(name, str) else None
+            t = _epoch(ev.get("created_at"))
+            if m and t is not None:
+                out[m.group(1)] = max(out.get(m.group(1), 0.0), t)
+    return out
+
+
+def head_state(repo: str, head: str, required=DEFAULT_REQUIRED, now=None, labeled_at=None) -> dict:
+    """State of one ADMITTED head from all of its non-wrapper runs -> {kind, live, runs:[(run, jobs)], records, missing}.
+
+    missing: required workflows with NO activation run that did work (wrapper runs and runs cancelled_unexecuted never count).  With a required workflow missing and nothing live, the head did not complete its
+    dispatch: kind = incomplete_dispatch once its newest run (or, with no run at all, its newest ci-head label event, via labeled_at()) is older than DISPATCH_GRACE_S
+    (GitHub never created the run; NOT a paid round, never blocks), else unresolved (maybe GitHub lag, or no readable time; blocks, never free).
+    A live lane keeps the kind it has (in_flight)."""
     records = []
     for run in runs_of(repo, head):
         jobs = jobs_of(repo, run["id"])
@@ -184,24 +254,50 @@ def head_state(repo: str, head: str) -> dict:
             continue
         records.append(classify_run(run, jobs))
     states = {r["state"] for r in records}
+    now_ts = time.time() if now is None else now
     if not records:
-        kind = "unresolved"  # admitted, but no activation run is visible: a pending activation, never free
+        kind = "unresolved"  # admitted, but no activation run is visible: a pending activation, never free (until the label is older than the grace window)
     else:
         kind = next((k for k in ("executed", "queued", "unresolved") if k in states), "idle")
     live = any(r["live"] for r in records)
     executed = [(r["run"], r["jobs"]) for r in records if r["state"] == "executed"]
-    return {"head": head, "kind": kind, "live": live, "runs": executed, "records": records}
+    present = {pav.workflow_key(r["run"]) for r in records if r["state"] != "cancelled_unexecuted"}  # a lane whose only runs were cancelled before any work is not covered
+    unexecuted = [f"{pav.workflow_key(r['run'])}:{r['run']['id']}" for r in records if r["state"] == "cancelled_unexecuted"]
+    missing = [w for w in required if w not in present]
+    age = None
+    if missing and not live:
+        if records:
+            age = _newest_run_age(records, now_ts)
+        else:
+            labeled = labeled_at() if labeled_at else None
+            age = (now_ts - labeled) if labeled is not None else None
+        kind = "incomplete_dispatch" if age is not None and age > DISPATCH_GRACE_S else "unresolved"
+    return {"head": head, "kind": kind, "live": live, "runs": executed, "records": records, "missing": missing, "unexecuted": unexecuted}
 
 
-def paid_state(repo: str, pr: int, head: str):
+def paid_state(repo: str, pr: int, head: str, required=DEFAULT_REQUIRED, now=None):
     """-> (blockers, same) for the admitted heads of this PR.
 
     blockers: earlier admitted heads (newest first) whose activation executed, is queued, or is unresolved.  same: this head's own state or None
     when this head was never admitted."""
     admitted = [h for h, _ in pav.admitted_heads(repo, pr)]
     blockers, same = [], None
+    times = {}
+    read = []
+
+    def labeled_at(h):
+        def get():  # the label events are read only when a head shows no run at all, once per gate; unreadable -> no time -> stays unresolved
+            if not read:
+                read.append(True)
+                try:
+                    times.update(labeled_times(repo, pr))
+                except Unavailable:
+                    pass
+            return times.get(h)
+        return get
+
     for h in admitted:
-        st = head_state(repo, h)
+        st = head_state(repo, h, required, now, labeled_at(h))
         if h == head:
             same = st
         elif st["kind"] in BLOCKING:
@@ -214,6 +310,8 @@ def same_head_label(same) -> str:
         return "none"
     if same["kind"] in ("executed", "queued") and same["live"]:
         return "in_flight"
+    if same["kind"] == "incomplete_dispatch":
+        return "incomplete_dispatch"
     if same["kind"] == "executed":
         return "completed_paid"
     if same["kind"] == "unresolved":
@@ -483,14 +581,21 @@ def box_packet(pr: int, head: str, blockers, same, repo: str, repo_dir: str | No
     return lines
 
 
-def evaluate(repo: str, pr: int, head: str, repo_dir: str | None, env=None, dry: bool = False, selector=select_e2e_specs):
+def evaluate(repo: str, pr: int, head: str, repo_dir: str | None, env=None, dry: bool = False, selector=select_e2e_specs,
+             required=DEFAULT_REQUIRED, now=None):
     env = os.environ if env is None else env
     tag = "[dry-run] " if dry else ""
-    blockers, same = paid_state(repo, pr, head)
+    blockers, same = paid_state(repo, pr, head, required, now)
     label = same_head_label(same)
     tail = f"paid_round_same_head={label}"
+    missing = list(same["missing"]) if same else []
+    miss_line = [f"paid_round_missing={','.join(missing)}"] if missing else []  # the caller warns on it (in_flight) or re-arms (incomplete_dispatch)
     if label == "in_flight":
-        return 0, [f"{tag}paid_round: same head {head} activation in flight; no new paid write (caller keeps ALREADY_ADMITTED)", tail]
+        return 0, [f"{tag}paid_round: same head {head} activation in flight; no new paid write (caller keeps ALREADY_ADMITTED)"] + miss_line + [tail]
+    if not blockers and label == "incomplete_dispatch":
+        unexec = f" cancelled_unexecuted={','.join(same['unexecuted'])}" if same.get("unexecuted") else ""
+        return 0, [f"{tag}paid_round: re-dispatch pr={pr} head={head} INCOMPLETE_DISPATCH missing={','.join(missing)}{unexec} (required lane(s) have no activation run that did work, "
+                   "so this head's paid round never completed: not a second paid round, no override needed; no earlier paid round blocks)"] + miss_line + [tail]
     if not blockers and label not in ("completed_paid", "unresolved"):
         return 0, [f"{tag}paid_round: dispatch pr={pr} head={head} (no earlier paid, queued or unresolved activation)", tail]
     blocked_by = ",".join(f"{b['head'][:12]}:{b['kind']}" for b in blockers) or f"{head[:12]}:{label}"
@@ -504,7 +609,7 @@ def evaluate(repo: str, pr: int, head: str, repo_dir: str | None, env=None, dry:
         refusal = [f"{tag}paid_round: {REFUSE_CTO}: a cto: token cannot lift the one-paid-round gate; only rajiv:<ts>@{pr}:{head}"]
         if not dry:
             log(f"paid_round override REFUSED pr={pr} head={head} reason=PAID_ROUND_OVERRIDE_REQUIRES_RAJIV blocked_by={blocked_by}")
-    return EXIT_BOX, refusal + box_packet(pr, head, blockers, same, repo, repo_dir, selector) + [tail]
+    return EXIT_BOX, refusal + box_packet(pr, head, blockers, same, repo, repo_dir, selector) + miss_line + [tail]
 
 
 def main(argv=None) -> int:
@@ -516,6 +621,8 @@ def main(argv=None) -> int:
     g.add_argument("--head", required=True)
     g.add_argument("--repo-dir")
     g.add_argument("--dry-run", action="store_true")
+    g.add_argument("--require", default=",".join(DEFAULT_REQUIRED),
+                   help="comma/space separated lane workflows the head must have an activation run in (ci.yml, e2e.yml); the caller derives them from the classifier's ci_required/e2e_required")
     try:
         args = ap.parse_args(argv)
     except SystemExit:
@@ -523,8 +630,12 @@ def main(argv=None) -> int:
     if not SHA_RE.fullmatch(args.head) or args.pr <= 0:
         print("paid_round: usage error (full 40-hex sha and a positive PR number required)")
         return EXIT_USAGE
+    required = tuple(w for w in re.split(r"[,\s]+", args.require.strip()) if w)
+    if not required or any(w not in LANE_WORKFLOWS for w in required):
+        print(f"paid_round: usage error (--require takes {' and/or '.join(LANE_WORKFLOWS)})")
+        return EXIT_USAGE
     try:
-        rc, lines = evaluate(args.repo, args.pr, args.head, args.repo_dir, dry=args.dry_run)
+        rc, lines = evaluate(args.repo, args.pr, args.head, args.repo_dir, dry=args.dry_run, required=required)
     except (Unavailable, OSError, subprocess.SubprocessError) as exc:
         print(f"paid_round: UNAVAILABLE reason={exc}")
         return EXIT_UNAVAILABLE

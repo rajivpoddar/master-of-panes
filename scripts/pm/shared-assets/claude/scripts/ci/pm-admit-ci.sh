@@ -58,6 +58,11 @@
 # overlap nearest-owner tests when main was merged, typecheck, the E2E specs for the delta on remote-qa-runner with video ON and the MP4 paths in the receipt) and exits 21. The head is then
 # proved on the box and merged by a head-pinned S167 admin merge. Still dispatches a fresh paid round when the PR-authored delta touches CI inputs (.github/workflows/**, non-test scripts/ci/**)
 # or PM_ADMIT_PAID_ROUND_OVERRIDE=rajiv:<slack ts>@<PR>:<full head sha> is set (cto: tokens are refused, PAID_ROUND_OVERRIDE_REQUIRES_RAJIV) (logged to pm-admit-skip.log). PM_ADMIT_CAP_OVERRIDE does NOT lift this gate. Exit 21 = box round required.
+# Incomplete dispatch (PM brief 2026-12-08, PR #16151; the GitHub Actions incident of 7 Dec 19:29-20:09Z created the E2E run and never the ci.yml run): (1) the paid-round helper counts a head as a
+# completed round only when EVERY required lane has an activation run (required = ci.yml, plus e2e.yml when the classifier says e2e_required, passed as --require); a head with a run but a required lane
+# that has none (and nothing live, newest run older than 120 s) is incomplete_dispatch and is re-dispatched by this script WITHOUT the override (same-head re-arm; the label event starts both workflows, there is no per-workflow dispatch).
+# (2) After the label write the script polls `gh run list --commit <head>` (PM_ADMIT_DISPATCH_WAIT_S, default 90 s) for a run of each required workflow; a lane still without one prints
+# `ADMIT_DISPATCH_MISSING workflow=<file>` and exits 22 INSTEAD of printing ADMITTED. An unreadable run list only warns. Exit 22 = label written, GitHub did not start a required lane.
 set -euo pipefail
 CHECK_12B_ONLY=0; MERGE_ONLY=0
 case "${1:-}" in
@@ -74,6 +79,9 @@ MAIN_REPO=/Users/rajiv/Downloads/projects/heydonna-app
 # Crash = non-zero (never 0): any unexpected error/unbound var exits 70 with a REFUSE line.
 trap 'rc=$?; echo "REFUSE: script_error line $LINENO rc=$rc"; exit 70' ERR
 H="" H0="" HM="" HEAD="" MERGEABLE="" LJ="" L=""
+ADMIT_REQUIRED="ci.yml"   # lane workflows the classifier requires (scope_gate sets it from ci_required / e2e_required); classifier failure keeps ci.yml, which every admitted PR requires
+PAID_MISSING=""           # required lanes with no activation run on the head, from the paid-round helper's paid_round_missing= line
+DISPATCH_UNREAD=""        # lanes whose run list was unreadable in verify_dispatch (the VERIFY hint stays when non-empty)
 STALE_PROBE_CI=0   # 1 only inside ci_input_probe (--merge-only): lagging_ref_verify reports a changed CI input and exits 4 instead of refusing
 # Fail-closed GitHub reads (2026-10-27: a GraphQL HTTP 499 on #11173 yielded an EMPTY head,
 # "ADMITTED #11173 at" and an empty `ci-head:` label). Every value admission needs is validated;
@@ -460,6 +468,8 @@ scope_gate() {
   local exempt
   exempt=$(printf '%s' "$res" | python3 -c 'import json,sys;d=json.load(sys.stdin);print("yes" if (d["site_scoped"] or d["paid_ci_exempt"] or (not d["ci_required"] and not d["e2e_required"])) else "no", d["scope"])')
   echo "scope gate: scope=${exempt#* } exempt=${exempt%% *}"
+  ADMIT_REQUIRED=$(printf '%s' "$res" | python3 -c 'import json,sys;d=json.load(sys.stdin);print(" ".join(w for w,k in (("ci.yml","ci_required"),("e2e.yml","e2e_required")) if d.get(k) is True))' 2>/dev/null) || ADMIT_REQUIRED=""
+  [ -n "$ADMIT_REQUIRED" ] || ADMIT_REQUIRED="ci.yml"
   if [ "${exempt%% *}" = yes ]; then
     if [ -n "$FORCE_CI" ]; then
       echo "scope gate OVERRIDDEN (PM --force-ci): $FORCE_CI"
@@ -1017,15 +1027,18 @@ fi
 # rc 0 dispatch (no earlier paid, queued or unresolved activation; this head's own activation still in flight; or logged PM_ADMIT_PAID_ROUND_OVERRIDE);
 # rc 21 BOX_ROUND_REQUIRED / PAID_ROUND_UNRESOLVED (nothing dispatched or written; a COMPLETED same-head activation is blocked too, so the re-arm below
 # can never start a second paid pair without the pinned override). This is the ONLY CI/E2E dispatch path: admit.py refuses (PM owns admission).
-# Sets PAID_SAME_HEAD (none|idle|in_flight|completed_paid|unresolved) from the helper's last line for the same-head block below.
+# Sets PAID_SAME_HEAD (none|idle|in_flight|completed_paid|unresolved|incomplete_dispatch) from the helper's last line for the same-head block below, and PAID_MISSING from its paid_round_missing= line.
+# incomplete_dispatch = a required lane (--require, from the classifier) has no activation run: rc 0, the same-head re-arm below re-dispatches it, no override.
 PAID_SAME_HEAD=none
 paid_round_gate() {
   local head="$1" out rc=0 dry="" state
   [ "$DRY" = 1 ] && dry="--dry-run"
+  PAID_MISSING=""
   git -C "$MAIN_REPO" fetch -q --no-tags origin "refs/pull/$PR/head" main >/dev/null 2>&1 || true
-  out=$(python3 -I "$SCRIPT_DIR/pm-admit-paid-round.py" gate --repo "$REPO" --pr "$PR" --head "$head" --repo-dir "$MAIN_REPO" $dry) || rc=$?
+  out=$(python3 -I "$SCRIPT_DIR/pm-admit-paid-round.py" gate --repo "$REPO" --pr "$PR" --head "$head" --repo-dir "$MAIN_REPO" --require "${ADMIT_REQUIRED// /,}" $dry) || rc=$?
   [ -z "$out" ] || printf '%s\n' "$out"
   state=$(printf '%s\n' "$out" | sed -n 's/^paid_round_same_head=//p' | tail -n 1)
+  PAID_MISSING=$(printf '%s\n' "$out" | sed -n 's/^paid_round_missing=//p' | tail -n 1)
   [ -z "$state" ] || PAID_SAME_HEAD="$state"
   case "$rc" in
     0) return 0 ;;
@@ -1129,6 +1142,7 @@ paid_round_gate "$HEAD" || exit "$?"
 # is present. Return BEFORE any label, body or priority write; otherwise an absent label with a live activation falls through to the ci-head label add below
 # and re-arms a second activation (CTO REVISE on MoP 6a6f9f1e, fix 3).
 if [ "$PAID_SAME_HEAD" = in_flight ]; then
+  [ -z "$PAID_MISSING" ] || echo "WARN paid-round: required lane(s) with no run on this head: $PAID_MISSING; re-run admission once the live lane finishes (a re-arm now would cancel it)"
   echo "ALREADY_ADMITTED #$PR at $HEAD (paid-round gate: same-head activation in flight; no label or other write made)"
   exit 0
 fi
@@ -1188,9 +1202,44 @@ if printf '%s' "$LJ" | jq -e --arg l "$L" '.labels[].name|select(.==$l)' >/dev/n
   consume_cap_override   # claim BEFORE the re-arm removes the label, so a race loser never strips the winner's label
   gh_do rearm_same_ci_head gh pr edit "$PR" --repo "$REPO" --remove-label "$L"
   echo "REARM: removed same-head label $L so the re-add starts fresh CI/E2E runs"
+  [ "$PAID_SAME_HEAD" != incomplete_dispatch ] || echo "INCOMPLETE_DISPATCH_REARM #$PR $HEAD: required lane(s) with no run: ${PAID_MISSING:-unknown}; the label re-add fires BOTH workflows (no per-workflow dispatch exists), so a lane that already ran starts again"
 fi
 consume_cap_override
+# Dispatch verification: the label add is only a REQUEST. During the GitHub Actions incident of 7 Dec 19:29-20:09Z GitHub created the E2E run but never the ci.yml run for #16151's head, and a bare
+# "ADMITTED" stranded the PR. Poll `gh run list --commit <head>` (up to PM_ADMIT_DISPATCH_WAIT_S, default 90 s, every PM_ADMIT_DISPATCH_POLL_S, default 5 s) for a pull_request run of EACH
+# required workflow (ADMIT_REQUIRED) created since just before the write. A lane still without a run prints ADMIT_DISPATCH_MISSING workflow=<file> and exits 22 WITHOUT printing ADMITTED; re-run
+# admission and the paid-round gate re-dispatches the head (incomplete_dispatch, no override). An UNREADABLE run list proves nothing: WARN only (the gate still sees the head at the next admission).
+DISPATCH_WAIT="${PM_ADMIT_DISPATCH_WAIT_S:-90}"; DISPATCH_POLL="${PM_ADMIT_DISPATCH_POLL_S:-5}"
+iso_utc_ago() { local e=$(( $(date +%s) - $1 )); date -u -r "$e" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -d "@$e" +%Y-%m-%dT%H:%M:%SZ; }
+verify_dispatch() {
+  local head="$1" since="$2" wf pending="$ADMIT_REQUIRED" still n deadline
+  DISPATCH_UNREAD=""
+  deadline=$(( $(date +%s) + DISPATCH_WAIT ))
+  while [ -n "$pending" ]; do
+    still=""
+    for wf in $pending; do
+      if n=$(gh run list --repo "$REPO" --commit "$head" --workflow "$wf" --limit 30 --json event,createdAt \
+          --jq "[.[]|select(.event==\"pull_request\" and .createdAt>=\"$since\")]|length" 2>/dev/null) && [[ "$n" =~ ^[0-9]+$ ]]; then
+        [ "$n" -gt 0 ] || still="$still $wf"
+      else
+        DISPATCH_UNREAD="$DISPATCH_UNREAD $wf"
+      fi
+    done
+    pending="${still# }"
+    [ -n "$pending" ] || break
+    [ "$(date +%s)" -lt "$deadline" ] || break
+    sleep "$DISPATCH_POLL"
+  done
+  [ -z "$DISPATCH_UNREAD" ] || echo "WARN dispatch_verify: run list unreadable for:$DISPATCH_UNREAD; could not confirm GitHub started those lane(s) on ${head:0:12}"
+  [ -n "$pending" ] || return 0
+  for wf in $pending; do echo "ADMIT_DISPATCH_MISSING workflow=$wf"; done
+  echo "DISPATCH_INCOMPLETE #$PR head=$head: the ci-head label is written but GitHub created no run for the lane(s) above within ${DISPATCH_WAIT}s; NOT admitted. Re-run pm-admit-ci.sh $PR: the paid-round gate reads this head as incomplete_dispatch and re-dispatches it without the override (the label re-add starts both workflows)."
+  return 22
+}
+DISPATCH_SINCE=$(iso_utc_ago 60)   # a minute of clock-skew margin before the label write
 gh_do add_ci_head_label gh pr edit "$PR" --repo "$REPO" --add-label "$L" --add-label pm-state:qa-passed-awaiting-ci
 overlap_finish
+verify_dispatch "$HEAD" "$DISPATCH_SINCE" || exit "$?"
 echo "ADMITTED #$PR at $HEAD"
-echo "VERIFY: confirm new CI and E2E runs exist on $HEAD (gh run list --commit $HEAD) before treating #$PR as in CI"
+if [ -z "$DISPATCH_UNREAD" ]; then echo "DISPATCH_VERIFIED: a pull_request run exists on $HEAD for: $ADMIT_REQUIRED"
+else echo "VERIFY: confirm new CI and E2E runs exist on $HEAD (gh run list --commit $HEAD) before treating #$PR as in CI"; fi

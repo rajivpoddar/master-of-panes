@@ -25,10 +25,12 @@ GIT_ENV = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAM
            "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull}
 
 
-def job(name, conclusion, status="completed", started=True, steps=None):
+def job(name, conclusion, status="completed", started=True, steps=None, runner=None):
     j = {"name": name, "conclusion": conclusion, "status": status, "started_at": "2026-11-27T10:00:00Z" if started else None}
     if steps is not None:
         j["steps"] = steps
+    if runner is not None:
+        j["runner_name"] = runner
     return j
 
 
@@ -41,9 +43,10 @@ WRAPPER_STEPS = [{"name": "Require exemption or exact-head real CI/E2E success",
 WRAPPER_JOBS = [job("gate", "success", steps=WRAPPER_STEPS)]
 
 
-def run(rid, conclusion="failure", status="completed", ts="10:00"):
-    return {"id": rid, "status": status, "conclusion": conclusion, "event": "pull_request", "name": "CI",
-            "path": ".github/workflows/ci.yml", "run_attempt": 1, "run_started_at": f"2026-11-27T{ts}:00Z"}
+def run(rid, conclusion="failure", status="completed", ts="10:00", workflow="ci.yml"):
+    name = {"ci.yml": "CI", "e2e.yml": "E2E Smoke Tests"}[workflow]
+    return {"id": rid, "status": status, "conclusion": conclusion, "event": "pull_request", "name": name,
+            "path": f".github/workflows/{workflow}", "run_attempt": 1, "run_started_at": f"2026-11-27T{ts}:00Z"}
 
 
 class Stubs:
@@ -51,8 +54,9 @@ class Stubs:
 
     runs_by_head: head -> list of (run, jobs).  A head in `bad_jobs` raises Unavailable on its jobs read."""
 
-    def __init__(self, admitted, runs_by_head, verdict_tests=None, bad_jobs=()):
+    def __init__(self, admitted, runs_by_head, verdict_tests=None, bad_jobs=(), labeled=None):
         self.admitted, self.runs_by_head, self.verdict_tests, self.bad_jobs = admitted, runs_by_head, verdict_tests or {}, set(bad_jobs)
+        self.labeled = labeled  # {head: epoch of its newest ci-head label event}; an Exception instance = unreadable events
 
     def __enter__(self):
         runs_of = lambda repo, head: [r for r, _ in self.runs_by_head.get(head, [])]
@@ -67,9 +71,16 @@ class Stubs:
             raise AssertionError(rid)
 
         verdicts = lambda repo, pr, head: ([{"raw": {"failing_tests": self.verdict_tests[head]}}] if head in self.verdict_tests else [], 0)
+
+        def labeled_times(repo, pr):
+            if isinstance(self.labeled, Exception):
+                raise self.labeled
+            return dict(self.labeled or {})  # default: no readable label time (hermetic: never reads GitHub)
+
         self.patches = [mock.patch.object(ppr.pav, "admitted_heads", lambda repo, pr: [(h, i) for i, h in enumerate(self.admitted, 1)]),
                         mock.patch.object(ppr, "runs_of", runs_of),
                         mock.patch.object(ppr, "jobs_of", jobs_of),
+                        mock.patch.object(ppr, "labeled_times", labeled_times),
                         mock.patch.object(ppr.pav, "verdicts_for_head", verdicts)]
         for p in self.patches:
             p.start()
@@ -114,8 +125,8 @@ def fixture(tmp):
 
 
 class Decision(unittest.TestCase):
-    def evaluate(self, head, repo_dir=None, env=None, dry=False, selector=SELECTED):
-        return ppr.evaluate("o/r", PR, head, repo_dir, env=env if env is not None else {}, dry=dry, selector=selector)
+    def evaluate(self, head, repo_dir=None, env=None, dry=False, selector=SELECTED, **kw):
+        return ppr.evaluate("o/r", PR, head, repo_dir, env=env if env is not None else {}, dry=dry, selector=selector, **kw)
 
     def test_first_round_dispatches(self):
         with Stubs([], {}):
@@ -238,6 +249,196 @@ class Decision(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertTrue(lines[0].startswith("[dry-run]"))
             self.assertFalse(Path(d, "skip.log").exists())
+
+
+# PM brief 2026-12-08 (PR #16151): the 7 Dec GitHub incident created the E2E run and never the ci.yml run; E2E alone must not read as a completed paid round.
+E2E_PAID = [job("classify-change-scope", "success"), job("e2e", "failure")]
+# The real wrapper step names (the older WRAPPER_STEPS above says "CI/E2E", which pm-admit-verdict.WRAPPER_GATE_STEP does not match).
+CI_WRAPPER_JOBS = [job("typescript", "success", steps=[{"name": "Require exemption or exact-head real CI success", "conclusion": "success"}])]
+BOTH = ("ci.yml", "e2e.yml")
+DEFAULT_CI = ("ci.yml",)
+T0 = ppr._epoch("2026-11-27T10:00:00Z")  # the fixture runs' start time
+OLD, FRESH = T0 + 600, T0 + 30  # now: well past / inside DISPATCH_GRACE_S
+
+
+def e2e_only(rid=8, **kw):
+    return [(run(rid, workflow="e2e.yml", **kw), E2E_PAID)]
+
+
+class IncompleteDispatch(unittest.TestCase):
+    def evaluate(self, head, **kw):
+        return ppr.evaluate("o/r", PR, head, None, env={}, selector=SELECTED, **kw)
+
+    def test_e2e_only_head_is_incomplete_dispatch_and_redispatches_without_the_override(self):
+        """The defect: E2E executed, ci.yml never created -> BOX_ROUND_REQUIRED forever.  Now the same head is re-dispatched (rc 0), no override."""
+        with Stubs([A], {A: e2e_only()}):
+            rc, lines = self.evaluate(A, now=OLD)
+        self.assertEqual(rc, 0)
+        self.assertIn(f"re-dispatch pr={PR} head={A} INCOMPLETE_DISPATCH missing=ci.yml", lines[0])
+        self.assertEqual(lines[-2:], ["paid_round_missing=ci.yml", "paid_round_same_head=incomplete_dispatch"])
+
+    def test_both_required_lanes_present_is_still_a_completed_paid_round(self):
+        both = [(run(7), PAID_JOBS), (run(8, workflow="e2e.yml"), E2E_PAID)]
+        with Stubs([A], {A: both}):
+            rc, lines = self.evaluate(A, required=BOTH, now=OLD)
+        self.assertEqual(rc, ppr.EXIT_BOX)
+        self.assertEqual(lines[0], f"BOX_ROUND_REQUIRED pr={PR} head={A}")
+        self.assertEqual(lines[-1], "paid_round_same_head=completed_paid")
+
+    def test_required_lanes_come_from_the_classifier(self):
+        ci_only = one(PAID_JOBS)
+        with Stubs([A], {A: ci_only}):
+            rc, lines = self.evaluate(A, required=BOTH, now=OLD)  # e2e_required: its activation run is missing
+        self.assertEqual((rc, lines[-2:]), (0, ["paid_round_missing=e2e.yml", "paid_round_same_head=incomplete_dispatch"]))
+        with Stubs([A], {A: ci_only}):
+            rc, lines = self.evaluate(A, now=OLD)  # docs-sync PR (e2e not required): its e2e activation run is a gate-only wrapper and must not read as missing
+        self.assertEqual((rc, lines[-1]), (ppr.EXIT_BOX, "paid_round_same_head=completed_paid"))
+
+    def test_a_wrapper_run_in_the_missing_workflow_does_not_count(self):
+        wrapper_ci = (run(9, conclusion="success", workflow="ci.yml", ts="10:05"), CI_WRAPPER_JOBS)
+        with Stubs([A], {A: [wrapper_ci] + e2e_only()}):
+            rc, lines = self.evaluate(A, now=OLD)
+        self.assertEqual((rc, lines[-1]), (0, "paid_round_same_head=incomplete_dispatch"))
+
+    def test_inside_the_grace_window_the_missing_lane_may_be_lag_and_stays_blocked(self):
+        with Stubs([A], {A: e2e_only()}):
+            rc, lines = self.evaluate(A, now=FRESH)
+        self.assertEqual(rc, ppr.EXIT_BOX)
+        self.assertEqual(lines[0], f"PAID_ROUND_UNRESOLVED pr={PR} head={A}")
+        self.assertEqual(lines[-2:], ["paid_round_missing=ci.yml", "paid_round_same_head=unresolved"])
+
+    def test_a_live_lane_keeps_the_head_in_flight_and_reports_the_missing_lane(self):
+        live = [(run(8, workflow="e2e.yml", conclusion=None, status="in_progress"), RUNNING_JOBS)]
+        with Stubs([A], {A: live}):
+            rc, lines = self.evaluate(A, now=OLD)
+        self.assertEqual((rc, lines[-2:]), (0, ["paid_round_missing=ci.yml", "paid_round_same_head=in_flight"]))  # a re-arm now would cancel the live lane
+
+    def test_an_earlier_incomplete_head_is_not_a_paid_round(self):
+        with Stubs([A], {A: e2e_only()}):
+            rc, lines = self.evaluate(B, now=OLD)
+        self.assertEqual((rc, lines[-1]), (0, "paid_round_same_head=none"))
+
+    def test_an_earlier_complete_paid_round_still_blocks_an_incomplete_head(self):
+        with Stubs([A, B], {A: one(PAID_JOBS), B: e2e_only(rid=9)}):
+            rc, lines = self.evaluate(B, now=OLD)
+        self.assertEqual(rc, ppr.EXIT_BOX)
+        self.assertEqual(lines[0], f"BOX_ROUND_REQUIRED pr={PR} head={B}")
+
+    def test_a_head_with_no_visible_run_and_no_readable_label_time_stays_unresolved(self):
+        for labeled in (None, ppr.Unavailable("events: gh_rc_1")):
+            with self.subTest(labeled=labeled), Stubs([A], {}, labeled=labeled):
+                rc, lines = self.evaluate(A, now=OLD)
+            self.assertEqual((rc, lines[0], lines[-1]), (ppr.EXIT_BOX, f"PAID_ROUND_UNRESOLVED pr={PR} head={A}", "paid_round_same_head=unresolved"))
+
+    def test_a_head_with_no_run_at_all_for_longer_than_the_grace_window_is_an_incomplete_dispatch(self):
+        """Total miss: GitHub created neither run.  Inside the grace window it may be lag (blocked); after it the head is re-dispatched, and it never blocks a later head."""
+        with Stubs([A], {}, labeled={A: T0}):
+            rc, lines = self.evaluate(A, now=OLD, required=BOTH)
+        self.assertEqual((rc, lines[-2:]), (0, ["paid_round_missing=ci.yml,e2e.yml", "paid_round_same_head=incomplete_dispatch"]))
+        with Stubs([A], {}, labeled={A: T0}):
+            rc, lines = self.evaluate(A, now=FRESH)
+        self.assertEqual((rc, lines[0], lines[-1]), (ppr.EXIT_BOX, f"PAID_ROUND_UNRESOLVED pr={PR} head={A}", "paid_round_same_head=unresolved"))
+        with Stubs([A], {}, labeled={A: T0}):
+            rc, lines = self.evaluate(B, now=OLD)
+        self.assertEqual((rc, lines[-1]), (0, "paid_round_same_head=none"))
+
+    def test_label_times_are_read_only_for_a_head_with_no_run(self):
+        calls = []
+        with Stubs([A], {A: e2e_only()}), mock.patch.object(ppr, "labeled_times", lambda repo, pr: calls.append(pr) or {}):
+            self.evaluate(A, now=OLD)
+        self.assertEqual(calls, [])
+
+    def test_cli_require_flag(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(ppr.main(["gate", "--pr", "5", "--head", A, "--require", "bogus.yml"]), 64)
+            self.assertEqual(ppr.main(["gate", "--pr", "5", "--head", A, "--require", " "]), 64)
+        with Stubs([A], {A: one(PAID_JOBS)}), contextlib.redirect_stdout(out):
+            self.assertEqual(ppr.main(["gate", "--repo", "o/r", "--pr", str(PR), "--head", A, "--require", "ci.yml,e2e.yml"]), 0)
+        self.assertIn("INCOMPLETE_DISPATCH missing=e2e.yml", out.getvalue())
+        self.assertTrue(out.getvalue().rstrip().endswith("paid_round_same_head=incomplete_dispatch"))
+
+
+# PM brief 2026-12-08 (PR #16123): ci.yml 47811458073 and e2e.yml 47811458117 at 3c7b78fd both concluded "cancelled" and still read as a paid round.  Real GitHub shapes:
+# a job cancelled while queued carries started_at but no runner and no steps; the CI teardown job ran and failed; the E2E run was cancelled only by its trailing ops job.
+CI_CANCELLED_BEFORE_WORK = [job("literal-test-reads", "cancelled"), job("typescript", "cancelled"), job("unit-tests-isolated", "cancelled"), job("python", "cancelled"),
+                            job("classify-change-scope", "cancelled"),
+                            job("teardown-convex-deploy-check", "failure", runner="hd-ci-plain-03", steps=[{"name": "Delete exact deploy-check preview", "conclusion": "failure", "started_at": "2026-11-27T10:05:00Z"}]),
+                            job("test", "failure", runner="heydonna-ops-light-02")]
+E2E_CANCELLED_BEFORE_WORK = [job("classify-change-scope", "success", runner="heydonna-ops-light-03"), job("e2e", "cancelled")]
+E2E_RAN_RUN_CANCELLED = [job("classify-change-scope", "success", runner="heydonna-ops-light-03"), job("teardown-pr-modal-apps", "skipped", started=False),
+                         job("e2e", "success", runner="hd-e2e-plain-02"), job("e2e-log-capture", "success", runner="heydonna-ops-light-04"), job("rerun-on-infra-failure", "cancelled")]
+CI_RAN_RUN_CANCELLED = [job("classify-change-scope", "success", runner="heydonna-ops-light-02"), job("typescript", "failure", runner="hd-ci-plain-01"), job("python", "cancelled")]
+
+
+class CancelledUnexecuted(unittest.TestCase):
+    def evaluate(self, head, **kw):
+        return ppr.evaluate("o/r", PR, head, None, env={}, selector=SELECTED, **kw)
+
+    def head(self, ci_jobs, e2e_jobs, ci_conclusion="cancelled", e2e_conclusion="cancelled"):
+        return [(run(7, ci_conclusion), ci_jobs), (run(8, e2e_conclusion, workflow="e2e.yml"), e2e_jobs)]
+
+    def test_job_ran_a_cancelled_job_needs_a_runner_or_a_started_step(self):
+        self.assertFalse(ppr.job_ran(job("typescript", "cancelled")))  # started_at is stamped on a job cancelled while queued
+        self.assertFalse(ppr.job_ran(job("typescript", "cancelled", runner="")))
+        self.assertTrue(ppr.job_ran(job("e2e", "cancelled", runner="hd-e2e-plain-02")))
+        self.assertTrue(ppr.job_ran(job("e2e", "cancelled", steps=[{"name": "Build Next.js", "conclusion": "cancelled", "started_at": "2026-11-27T10:03:00Z"}])))
+        self.assertFalse(ppr.job_ran(job("e2e", "cancelled", steps=[{"name": "Set up job", "conclusion": "cancelled"}])))
+        self.assertTrue(ppr.job_ran(job("unit-shard-1", "failure")))  # a lane job that fails fast still executed
+        self.assertFalse(ppr.job_ran(job("unit-shard-1", "skipped", started=False)))
+
+    def test_teardown_receipt_and_log_capture_jobs_are_not_substantive(self):
+        names = ["teardown-convex-deploy-check", "teardown-pr-modal-apps", "rerun-on-infra-failure", "e2e-log-capture", "ci-receipt-publish", "unit-cost-receipt"]
+        self.assertEqual(ppr.lane_jobs([job(n, "failure") for n in names]), [])
+        self.assertEqual([j["name"] for j in ppr.lane_jobs([job("unit-shard-1", "failure"), job("brand-new-lane", "failure")])], ["unit-shard-1", "brand-new-lane"])  # unknown job = lane work
+
+    def test_run_state_is_cancelled_unexecuted_not_executed(self):
+        self.assertEqual(ppr.classify_run(run(7, "cancelled"), CI_CANCELLED_BEFORE_WORK)["state"], "cancelled_unexecuted")
+        self.assertEqual(ppr.classify_run(run(8, "cancelled", workflow="e2e.yml"), E2E_CANCELLED_BEFORE_WORK)["state"], "cancelled_unexecuted")
+        self.assertEqual(ppr.classify_run(run(8, "cancelled", workflow="e2e.yml"), E2E_RAN_RUN_CANCELLED)["state"], "executed")  # run cancelled only by its trailing ops job
+        self.assertEqual(ppr.classify_run(run(7, "success"), GATE_ONLY_JOBS)["state"], "idle")  # a gate-only run that was not cancelled stays idle
+
+    def test_both_lanes_cancelled_before_any_job_do_not_consume_the_paid_round(self):
+        with Stubs([A], {A: self.head(CI_CANCELLED_BEFORE_WORK, E2E_CANCELLED_BEFORE_WORK)}):
+            rc, lines = self.evaluate(B, now=OLD, required=BOTH)
+        self.assertEqual((rc, lines[-1]), (0, "paid_round_same_head=none"))  # the later head dispatches: no BOX_ROUND_REQUIRED
+        with Stubs([A], {A: self.head(CI_CANCELLED_BEFORE_WORK, E2E_CANCELLED_BEFORE_WORK)}):
+            rc, lines = self.evaluate(A, now=OLD, required=BOTH)  # re-admitting the same head re-dispatches it, no override
+        self.assertEqual(rc, 0)
+        self.assertIn("INCOMPLETE_DISPATCH missing=ci.yml,e2e.yml cancelled_unexecuted=ci.yml:7,e2e.yml:8", lines[0])
+        self.assertEqual(lines[-2:], ["paid_round_missing=ci.yml,e2e.yml", "paid_round_same_head=incomplete_dispatch"])
+
+    def test_pr_16123_shape_ci_cancelled_before_work_but_e2e_ran_is_not_a_paid_round_for_the_later_head(self):
+        """ci.yml: every lane job cancelled in the queue, only teardown ran.  e2e.yml: the e2e job ran and passed, only the trailing ops job was cancelled."""
+        for required in (DEFAULT_CI, BOTH):
+            with self.subTest(required=required), Stubs([A], {A: self.head(CI_CANCELLED_BEFORE_WORK, E2E_RAN_RUN_CANCELLED)}):
+                rc, lines = self.evaluate(B, now=OLD, required=required)
+            self.assertEqual((rc, lines[-1]), (0, "paid_round_same_head=none"))
+
+    def test_one_lane_ran_a_test_job_then_the_run_was_cancelled_is_paid(self):
+        for ci, e2e in ((CI_RAN_RUN_CANCELLED, E2E_CANCELLED_BEFORE_WORK), (CI_RAN_RUN_CANCELLED, E2E_RAN_RUN_CANCELLED)):
+            with self.subTest(e2e=e2e[-1]["name"]), Stubs([A], {A: self.head(ci, e2e)}):
+                rc, lines = self.evaluate(B, now=OLD)  # required = ci.yml: its test job ran
+            self.assertEqual((rc, lines[0]), (ppr.EXIT_BOX, f"BOX_ROUND_REQUIRED pr={PR} head={B}"))
+            self.assertIn(f"{A[:12]}[executed", "\n".join(lines))
+
+    def test_a_required_lane_that_never_did_work_keeps_the_round_incomplete_even_if_the_other_lane_ran(self):
+        with Stubs([A], {A: self.head(CI_RAN_RUN_CANCELLED, E2E_CANCELLED_BEFORE_WORK)}):
+            rc, lines = self.evaluate(B, now=OLD, required=BOTH)  # e2e_required but its only run was cancelled in the queue
+        self.assertEqual((rc, lines[-1]), (0, "paid_round_same_head=none"))
+
+    def test_a_job_cancelled_mid_run_on_a_runner_still_consumes_the_round(self):
+        mid_run = [job("classify-change-scope", "success", runner="r"), job("e2e", "cancelled", runner="hd-e2e-plain-02",
+                                                                              steps=[{"name": "Build Next.js", "conclusion": "cancelled", "started_at": "2026-11-27T10:03:00Z"}])]
+        with Stubs([A], {A: [(run(8, "cancelled", workflow="e2e.yml"), mid_run), (run(7, "success"), PAID_JOBS)]}):
+            rc, lines = self.evaluate(B, now=OLD, required=BOTH)
+        self.assertEqual((rc, lines[0]), (ppr.EXIT_BOX, f"BOX_ROUND_REQUIRED pr={PR} head={B}"))
+
+    def test_a_live_rearm_beside_an_old_cancelled_run_is_in_flight(self):
+        live = (run(9, conclusion=None, status="in_progress", ts="10:30"), RUNNING_JOBS)
+        with Stubs([A], {A: [(run(7, "cancelled"), CI_CANCELLED_BEFORE_WORK), live]}):
+            rc, lines = self.evaluate(A, now=OLD)
+        self.assertEqual((rc, lines[-1]), (0, "paid_round_same_head=in_flight"))
 
 
 class Selector(unittest.TestCase):
