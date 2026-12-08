@@ -3840,9 +3840,10 @@ def _pace_table_lines(resolved: list[tuple], extra_rows: list | tuple = (), extr
 # 1795576437.379619, ts 1795590119.110289, 25 Nov: "set the cap to 4 initially and measure the burn rate in hourlies").
 # usage-snapshot.py logs it as claude:ultra-<login>:session|weekly, so its numbers never mix into the team pool rows.
 # The line is plain prose under the pace table (not a fold prefix: no bullet, no leading space, * or _) and never shows the login.
-# One display label for the Ultra route (Rajiv C0ALZJHGE49 thread 1796321235.734069, ts 1796321820.737489: rpoddar@gmail is the Ultra
-# account, dev-scribie parked). Display name only; the login e-mail never reaches the report.
-ULTRA_ROUTE_HEAD = "Ultra route (rpoddar)"
+# One display label for the Ultra route. Rajiv C0ALZJHGE49 thread 1796701502.153399, ts 1796704515.595849 (8 Dec): "Drop rpoddar account
+# tracking completely. Only track dev@scribie in ultra pool." The Ultra pool is the dev@scribie PERSONAL-org CLIProxyAPI file (prefix ultra).
+# Display name only (dev-scribie, no @); the login e-mail never reaches the report.
+ULTRA_ROUTE_HEAD = "Ultra route (dev-scribie)"
 ULTRA_PACE_ROW = re.compile(r"^claude:ultra-[^\s:]+:(?P<window>session|weekly)$")
 # Antigravity (agy) rows of the 1h pace table (Rajiv C0ALZJHGE49 thread 1796366797.228739, ts 1796367019.074819: "how to add the agy
 # usage stats in the first table?"). usage-snapshot.py logs agy:gemini:session|weekly and agy:3p:session|weekly (the "Claude and GPT
