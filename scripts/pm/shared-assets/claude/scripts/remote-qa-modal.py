@@ -3065,6 +3065,7 @@ def provision_extra_secrets(names, convex_helper, convex_root, run=subprocess.ru
 
 def prepare(box, root, config_path, capture=False, allow_billable_tools=False, tool_spend_cap_usd=2.0, onmiss=False,
             extra_secrets=(), convex_helper=None, convex_root=None, exact=None, app_data=None, strict_manifest=None, run_id=None):
+    print('QA_MODAL_PREPARE step=validate status=start', flush=True)
     extra_names = parse_extra_secrets(extra_secrets, convex_helper, convex_root)  # fail closed before any write
     strict = strict_mode_check(strict_manifest, capture, onmiss, exact, allow_billable_tools, app_data, box)
     if exact and not onmiss:
@@ -3082,7 +3083,9 @@ def prepare(box, root, config_path, capture=False, allow_billable_tools=False, t
     if not re.fullmatch(r'[0-9]+', port) or not 1 <= int(port) <= 65535:
         raise ValueError('QA Next listener PORT must be explicitly configured (1-65535)')
     site_domain = 'localhost:' + port
+    print('QA_MODAL_PREPARE step=modal-client status=start', flush=True)
     ensure_modal_client(root)
+    print('QA_MODAL_PREPARE step=modal-client status=done', flush=True)
     box_id = identity(box)
     key = secrets.token_urlsafe(48)
     pipeline = secrets.token_urlsafe(48)
@@ -3154,16 +3157,22 @@ def prepare(box, root, config_path, capture=False, allow_billable_tools=False, t
                                           'LLM_PROXY_CAPTURE_BYPASS_HASHES','LLM_PROXY_CAPTURE_BYPASS_PROFILE'):
             lines.append(line)
     lines += [k+'='+shlex.quote(v) for k,v in updates.items()]
+    print('QA_MODAL_PREPARE step=env-rewrite status=start', flush=True)
     env_rewrite(p, env_snapshot, '\n'.join(lines)+'\n', 'prepare')
+    print('QA_MODAL_PREPARE step=env-rewrite status=done', flush=True)
     # Convex first: a refusal/failure there aborts before the leased Modal secret exists (nothing to unwind).
+    print('QA_MODAL_PREPARE step=extra-secrets status=start', flush=True)
     extra = provision_extra_secrets(extra_names, convex_helper, convex_root) if extra_names else {}
+    print('QA_MODAL_PREPARE step=extra-secrets status=done', flush=True)
     secret_env = config_path.parent/'invocation.env'
     secret_env.write_text('MODAL_API_KEY='+key+'\nPIPELINE_AUTH_TOKEN='+pipeline+'\n'
                           + ''.join(n+'='+v+'\n' for n, v in extra.items()))
     os.chmod(secret_env, 0o600)
     env = modal_env(True)
+    print('QA_MODAL_PREPARE step=modal-secret status=start', flush=True)
     cli(['secret','create','--from-dotenv',str(secret_env),updates['MODAL_API_KEY_SECRET_NAME']], env)
-    print('QA_MODAL_SECRET=created name='+updates['MODAL_API_KEY_SECRET_NAME'])
+    print('QA_MODAL_SECRET=created name='+updates['MODAL_API_KEY_SECRET_NAME'], flush=True)
+    print('QA_MODAL_PREPARE step=modal-secret status=done', flush=True)
     if exact_ids and exact_ids.get('exact') and app_data not in APP_DATA_MODES:
         raise ValueError('QA_APP_DATA_MODE_INVALID: exact mode needs an explicit --app-data scoped|ci-parity')
     if exact_ids and exact_ids.get('exact') and app_data == 'ci-parity':
@@ -3183,6 +3192,7 @@ def prepare(box, root, config_path, capture=False, allow_billable_tools=False, t
         print('QA_APP_DATA_SECRET=created name=' + r2_lease_secret_name(box) + ' bucket=' + SCOPED_FIXTURE_BUCKET + ' signer=' + r2_fp)
     if extra:
         print('QA_EXTRA_MODAL_SECRET names='+','.join(extra)+' secret='+updates['MODAL_API_KEY_SECRET_NAME'])
+    print('QA_MODAL_PREPARE step=prepare status=done', flush=True)
 
 
 def deployed_urls(box, chat_tools=False, editor_chat=False, audit=False, terms=False, speaker_mapping=False, account_archive=False):
