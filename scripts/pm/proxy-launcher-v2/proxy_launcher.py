@@ -581,12 +581,13 @@ def preempt(args, req, env, decision):
     return subprocess.run(command, env={**env, 'PROXY_AGENT_PREEMPT': '1'}, timeout=200).returncode == 0
 
 
-def review(args, action, *extra):
+def review(args, action, *extra, completion=None, out=None):
     if args.role not in REVIEW_TYPES:
         return ''
+    metadata = {'PROXY_REVIEW_CAP_COMPLETION': str(completion), 'PROXY_REVIEW_CAP_OUT': str(out)} if completion and out else {}
     result = subprocess.run([*PY, helper('proxy-review-cap.py'), action, args.role, str(args.original), *extra],
                             stdout=subprocess.PIPE, text=True, timeout=35,
-                            env={**os.environ, 'PROXY_REVIEW_CAP_CALLER': 'proxy-agent'})
+                            env={**os.environ, **metadata, 'PROXY_REVIEW_CAP_CALLER': 'proxy-agent'})
     if result.stderr is not None:
         sys.stderr.write(result.stderr)
     if result.returncode or action == 'reserve' and not result.stdout.strip():
@@ -1135,7 +1136,7 @@ def choose(args, req, env, reservation, *, allow_preempt=True):
     return d
 
 
-def stage_job(args, req, model, cwd, out, receipt, launch_env=None):
+def stage_job(args, req, model, cwd, out, receipt, launch_env=None, job_dir=None):
     # Shadow launches pass the scrubbed env (shim PATH, no tokens). Every other launch keeps req.env.
     source = launch_env if launch_env is not None and launch_env.get('PROXY_AGENT_SHADOW') == '1' else req.env
     context = {k: v for k, v in source.items() if k in {'PATH', 'HOME', 'LANG', 'PROXY_AGENT_CAP_OVERRIDE',
@@ -1148,7 +1149,7 @@ def stage_job(args, req, model, cwd, out, receipt, launch_env=None):
                'GROK_LOG_DIR', 'GROK_WINDOW_START', 'GROK_WEEK_ALLOWANCE_TOKENS', 'GROK_PLAN', 'PROXY_LAUNCHER_QUEUE_REPLAY',
                'PROXY_LANE_STARTED_AT', 'PROXY_PREDECESSOR', 'PROXY_PREDECESSOR_OUT', 'PROXY_INHERITED_HEAD', 'PROXY_ESCALATIONS',
                'PROXY_AGENT_SHADOW'}}
-    job_dir = Path(tempfile.mkdtemp(prefix='proxy-agent-job.'))
+    job_dir = job_dir or Path(tempfile.mkdtemp(prefix='proxy-agent-job.'))
     pm_session = pm_session_name(req.env, str(read_json(run_root(req.env) / args.name / 'manifest.json').get('pm_session') or ''))
     job = {'dir': str(job_dir), 'scripts': str(INSTALLED), 'name': args.name, 'type': args.role, 'cwd': str(cwd), 'pm_session': pm_session,
            'brief': str(args.brief), 'original_brief': str(args.original), 'out': str(out), 'log': str(out.with_suffix('.log')),
@@ -1354,9 +1355,10 @@ def start(args, req, argv, handoff):
     # Reserve a real review round only after worktree/settings prerequisites can be found.
     agent_doc(args.role, cwd)
     host_gate(env)
-    receipt = review(args, 'reserve')
+    job_dir = Path(tempfile.mkdtemp(prefix='proxy-agent-job.'))
+    receipt = review(args, 'reserve', completion=job_dir / 'receipt.json', out=out)
     try:
-        job = stage_job(args, req, model, cwd, out, receipt, launch_env=env)
+        job = stage_job(args, req, model, cwd, out, receipt, launch_env=env, job_dir=job_dir)
         rung = (3 if req.role == 'hd-builder' else 2) if req.tier == 2 else 1
         state(args, 'start', ['--type', req.role, '--brief', str(args.brief), '--cwd', str(cwd), '--out', str(out),
                               '--model', job['model'], '--model-arg', job['model_arg'], '--requested-model', req.model,

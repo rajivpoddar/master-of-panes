@@ -648,16 +648,20 @@ def test_detached_worktree_created_at_fresh_main_and_retained_if_unsafe(tmp_path
 
 
 @pytest.mark.parametrize('helper_rc', [0, 76])
-def test_review_cap_checks_before_reservation_and_passes_receipt_to_worker(tmp_path, monkeypatch, helper_rc):
+@pytest.mark.parametrize('role', ['hd-proof-qa', 'pm-admission-reviewer'])
+def test_review_cap_checks_before_reservation_and_passes_receipt_to_worker(tmp_path, monkeypatch, helper_rc, role):
     brief = tmp_path / 'brief.md'
     brief.write_text('PR: #101\n')
-    req = Request('hd-proof-qa', 'terra', 1, brief.read_text(), {'PROXY_AGENT_RUN_STATE_DIR': str(tmp_path)})
-    args = parse(['hd-proof-qa', str(brief), '--out', str(tmp_path / 'result.md')], {'PROXY_AGENT_NAME': 'review-lane'})
+    req = Request(role, 'terra', 1, brief.read_text(), {'PROXY_AGENT_RUN_STATE_DIR': str(tmp_path)})
+    args = parse([role, str(brief), '--out', str(tmp_path / 'result.md')], {'PROXY_AGENT_NAME': 'review-lane'})
     fake_helper = tmp_path / 'proxy-review-cap.py'
     fake_helper.write_text(f'''import os, pathlib, sys
 assert os.environ['PROXY_REVIEW_CAP_CALLER'] == 'proxy-agent'
 action, role, brief = sys.argv[1:]
-assert role == 'hd-proof-qa' and pathlib.Path(brief).read_text() == 'PR: #101\\n'
+assert role == {role!r} and pathlib.Path(brief).read_text() == 'PR: #101\\n'
+if action == 'reserve':
+    assert os.environ['PROXY_REVIEW_CAP_COMPLETION'] == str(pathlib.Path(brief).parent / 'worker-envelope' / 'receipt.json')
+    assert os.environ['PROXY_REVIEW_CAP_OUT'] == str(pathlib.Path(brief).parent / 'result.md')
 with pathlib.Path(brief).with_name('actions').open('a') as f: f.write(action + '\\n')
 if action == 'reserve': print('fixture-review-receipt')
 sys.exit({helper_rc})

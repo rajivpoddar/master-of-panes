@@ -333,13 +333,20 @@ def reservation_abandoned(entry, posted, now):
     if not isinstance(completion, str) or not completion.startswith("/") or not isinstance(out_file, str) or not out_file.startswith("/"):
         return False
     try:
-        # The runner writes this only after its stop handler has finished; its launcher can die earlier.
-        rc = Path(completion).read_text(encoding="utf-8")
-        if not re.fullmatch(r"[0-9]{1,3}\n", rc):
+        # Only the runner's settled completion is evidence; a launcher may exit first.
+        raw = Path(completion).read_text(encoding="utf-8")
+        if completion.endswith('/receipt.json'):
+            receipt = json.loads(raw)
+            if not isinstance(receipt, dict) or type(receipt.get('rc')) is not int:
+                return False
+            rc = receipt['rc']
+        elif re.fullmatch(r"[0-9]{1,3}\n", raw):
+            rc = int(raw)
+        else:
             return False
-    except (OSError, UnicodeError):
+    except (OSError, UnicodeError, ValueError):
         return False
-    return out_state(out_file, token, now, completed_refusal=int(rc) in (73, 74, 75)) == "none"
+    return out_state(out_file, token, now, completed_refusal=rc in (73, 74, 75)) == "none"
 
 
 def inprocess_reserve(environ):
