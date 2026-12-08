@@ -1541,7 +1541,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-hourly-heartbeat",
-      "sha256": "233dbfbde4fe289538331e208b125c6cb11050c0eb6c7780dcdede469a21f9f3",
+      "sha256": "0c301def19db56c1fac77a8de8f64655f0bef40c86cf7b7ad24c57447d353476",
       "source_path": "claude/scripts/tests/test_hourly_collectors.py"
     },
     {

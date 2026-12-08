@@ -96,12 +96,12 @@ class HourlyCollectors(unittest.TestCase):
         self.assertNotIn(";", compose._SPARK_REMOTE)
 
     def test_cached_slots_cannot_regenerate_posted_actions(self):
-        with patch.object(compose, "slot_block", return_value=(["historical idle slot"], "idle", ["SPLIT cached idle slot"])), patch.object(compose, "compact_report", side_effect=lambda lines, limit: "\n".join(lines)):
+        with patch.object(compose, "compact_report", side_effect=lambda lines, limit, cadence=None: "\n".join(lines)):
             report = compose.compose("1h", datetime.now(timezone.utc), None, {}, [],
-                include_slots=True, slots={}, priority_flags=["cached priority"],
                 slots_authoritative=False, training=("training unavailable", []))
-        self.assertIn("historical idle slot", report)
-        self.assertIn("cached priority", report)
+        # Slots are retired from the report; cached data must not regenerate actions or sections.
+        self.assertNotIn("historical idle slot", report)
+        self.assertNotIn("*Slots", report)
         self.assertNotIn("*ACTIONS (PM):*", report)
         self.assertNotIn("SPLIT cached idle slot", report)
 
@@ -109,12 +109,13 @@ class HourlyCollectors(unittest.TestCase):
         for stale_source in ("slots", "priority"):
             with self.subTest(source=stale_source), tempfile.TemporaryDirectory() as tmp:
                 stdout, stderr = io.StringIO(), io.StringIO()
-                data = {"slots": {}, "priority": ["cached priority"], "prs": [], "decisions": {}, "agents": {}}
-                with patch.object(compose.sys, "argv", ["heartbeat-compose.py", "--mode", "1h", "--no-active-users"]), patch.object(compose, "collect_hourly", return_value=(data, {stale_source: " (as of yesterday)"})), patch.object(compose, "slot_transitions", return_value=({}, {})), patch.object(compose, "SLOT_STATE", Path(tmp) / "slots.json"), patch.object(compose, "slot_block", return_value=(["historical idle slot"], "idle", ["SPLIT cached idle slot"])), patch.object(compose, "pending_obligations", return_value={}), patch.object(compose, "cleanup_status_alert", return_value=None), patch.object(compose, "compact_report", side_effect=lambda lines, limit: "\n".join(lines)), redirect_stdout(stdout), redirect_stderr(stderr):
+                data = {"slots": {}, "priority": ["cached priority"], "prs": [], "decisions": {}, "agents": {"running": 0}}
+                with patch.object(compose.sys, "argv", ["heartbeat-compose.py", "--mode", "1h", "--no-active-users"]), patch.object(compose, "collect_hourly", return_value=(data, {stale_source: " (as of yesterday)"})), patch.object(compose, "SLOT_STATE", Path(tmp) / "slots.json"), patch.object(compose, "pending_obligations", return_value={"items": [], "backlog": 0, "inventory": {}}), patch.object(compose, "cleanup_status_alert", return_value=None), patch.object(compose, "compact_report", side_effect=lambda lines, limit, cadence=None: "\n".join(lines)), redirect_stdout(stdout), redirect_stderr(stderr):
                     self.assertEqual(compose.main(), 0)
                 self.assertNotIn("ACTIONS:", stderr.getvalue())
                 self.assertNotIn("*ACTIONS (PM):*", stdout.getvalue())
-                self.assertIn("historical idle slot", stdout.getvalue())
+                self.assertNotIn("historical idle slot", stdout.getvalue())
+                self.assertNotIn("*Slots", stdout.getvalue())
 
     def test_overlapping_invocations_older_finishes_last(self):
         with tempfile.TemporaryDirectory() as tmp:
