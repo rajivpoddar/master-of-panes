@@ -24,6 +24,29 @@ def load(name, filename):
     return module
 
 
+def _stub_gh_budget():
+    """gh_budget lives in the deployed ~/.claude/scripts, not in the shared assets. These tests are offline, so
+    stub it with a no-cache, never-rate-limited double when the real module is not importable."""
+    try:
+        import gh_budget  # noqa: F401
+        return
+    except ImportError:
+        pass
+    import types
+    stub = types.ModuleType("gh_budget")
+    stub.LOW_WATER = 500
+    stub.DEFAULT_TTL = 300
+    stub.note_stale = lambda reason: None
+    stub.stale_info = lambda: ""
+    stub.graphql_remaining = lambda: None
+    stub.graphql_low = lambda remaining=None: False
+    stub.store = lambda name, payload: None
+    stub.peek = lambda name: (None, None)
+    stub.serve = lambda name, ttl, fetch: (fetch(), True)
+    sys.modules["gh_budget"] = stub
+
+
+_stub_gh_budget()
 bt = load("triage_policy_backlog", "backlog-triage.py")
 repair = load("triage_policy_repair", "ready-pool-contract-repair.py")
 selector = load("triage_policy_selector", "ready_pool_select.py")
@@ -39,7 +62,7 @@ priority: {priority}
 lane: editor
 branch_slug: preserve-saved-text
 ac_summary: Preserve saved text after reconnect.
-claimable_slot_type: any
+claimable_slot_type: dev
 blockers: {blockers}
 work_type: bug_fix
 -->
@@ -61,6 +84,9 @@ class TriagePolicyTests(unittest.TestCase):
             patch.object(bt, "issue_runnability_refusals", return_value=[]),
             patch.object(bt, "recent_promoter_rejections", return_value={}),
             patch.object(bt, "open_pr_issue_numbers", return_value=set()),
+            # The selector runs its own ICL validator, which the bt patch above does not reach;
+            # these tests cover dependency/promotion policy, not the contract ledger.
+            patch.object(selector, "contract_reasons", return_value=[]),
         ]
         for p in self.patches:
             p.start()
@@ -165,7 +191,7 @@ class TriagePolicyTests(unittest.TestCase):
             self.assertIn("pm-blocked:dependency", cmd[cmd.index("--add-label")+1])
             self.assertNotIn("pm-blocked:dependency", cmd[cmd.index("--remove-label")+1])
 
-    def test_existing_todo_missing_slug_repairs_in_place_with_dependency_preserved(self):
+    def test_existing_todo_missing_slug_rewrite_is_refused_and_dependency_preserved(self):
         held = issue(status="todo", blockers="[#9999]", extra=("pm-blocked:dependency",))
         held["body"] = held["body"].replace("branch_slug: preserve-saved-text\n", "").replace("work_type: bug_fix\n", "work_type: bug_fix\nwake_condition: PR #9999 merged\n")
         current = deepcopy(held)
@@ -180,12 +206,15 @@ class TriagePolicyTests(unittest.TestCase):
              patch.object(bt,"gh_issue_list",return_value=[deepcopy(held)]), patch.object(bt,"issue_num_set",return_value={1234,9999}), \
              patch.object(bt,"gh_issue_view",side_effect=lambda n:deepcopy(current)), patch.object(bt,"run",side_effect=fake_run), patch.object(bt,"pm_ops_upsert"):
             path = Path(tmp)/"proposal.json";path.write_text(json.dumps([proposal]))
-            self.assertEqual(bt.repair_ready_pool_main(["--apply","--metadata-json",str(path),"--issues","1234"]),0)
+            rc = bt.repair_ready_pool_main(["--apply","--metadata-json",str(path),"--issues","1234"])
+            manifests = list(Path(tmp).glob('pm-ready-pool-repair-*.json'))
+            self.assertEqual(rc, 2)
+            self.assertEqual(json.loads(manifests[0].read_text())["repair_failed"][0]["reason"],
+                             "ready_pool_body_rewrite_refused")
+        self.assertEqual(current["body"], held["body"])
         meta = bt.ready_pool_metadata(current)
-        self.assertEqual(meta["branch_slug"],"preserve-saved-text")
         self.assertEqual(meta["blockers"],"[#9999]")
         self.assertEqual(meta["wake_condition"],"PR #9999 merged")
-        self.assertEqual(bt.strip_ready_pool(current["body"]) if hasattr(bt,"strip_ready_pool") else repair.strip_ready_pool(current["body"]), repair.strip_ready_pool(held["body"]))
 
     def test_full_stop_hook_accepts_full_pool_with_only_surplus_p3(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(bt,"OUT_DIR",Path(tmp)):
@@ -223,7 +252,7 @@ class TriagePolicyTests(unittest.TestCase):
              patch.object(repair, "live_deficit", return_value=(10,0,Path(tmp)/"scan.json")):
             (Path(tmp)/"scan.json").write_text(json.dumps({"would_promote": [], "needs_ready_pool_metadata": []}))
             self.assertEqual(repair.run_deterministic(Path(tmp)/"source.json", {"needs_ready_pool_metadata":[{"number":1234}]}, None, True), 0)
-            promote.assert_called_once_with(1234, 1800)
+            promote.assert_called_once_with(1234, repair.PROMOTER_CALL_TIMEOUT)
             result = json.loads(next(Path(tmp).glob("pm-ready-pool-contract-repair-deterministic-*.json")).read_text())
             self.assertEqual(result["promoted"][0]["status"], "PROMOTED")
             self.assertEqual(result["status"], "complete")

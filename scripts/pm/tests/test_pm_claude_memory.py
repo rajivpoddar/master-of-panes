@@ -244,7 +244,7 @@ def test_live_snapshot_reports_unavailable_when_ps_fails_and_pm_unknown_when_onl
         raise OSError("ps missing")
 
     monkeypatch.setattr(memory.subprocess, "run", failing_ps)
-    assert memory.live_snapshot() == {"pm": None, "px": None}
+    assert memory.live_snapshot() == {"pm": None, "px": None, "why": "ps: OSError"}
 
     table = "10 1 1000 zsh\n30 1 1677721 /usr/local/bin/claude --name px-foo --model opus\n"
 
@@ -256,10 +256,11 @@ def test_live_snapshot_reports_unavailable_when_ps_fails_and_pm_unknown_when_onl
     monkeypatch.setattr(memory.subprocess, "run", ps_ok_tmux_fails)
     snap = memory.live_snapshot()
     assert snap["pm"] is None
+    assert snap["why"] == "tmux: CalledProcessError"
     assert [row[0] for row in snap["px"]] == ["px-foo"]
 
     monkeypatch.setattr(memory.subprocess, "run", lambda args, **_k: types.SimpleNamespace(stdout="", returncode=0))
-    assert memory.live_snapshot() == {"pm": None, "px": None}, "an unreadable (empty) table is unavailable, not none"
+    assert memory.live_snapshot() == {"pm": None, "px": None, "why": "ps: empty table"}, "an unreadable (empty) table is unavailable, not none"
 
 
 def test_live_arm_maps_only_the_servers_owner_preserved_409(monkeypatch):

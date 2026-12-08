@@ -161,9 +161,20 @@ def test_no_lane_env_keeps_the_given_owner(tmp_path):
     assert 'up --owner pm-given' in log.read_text()
 
 
+def _remote_test_box() -> Path:
+    """remote-test-box.sh is not a MoP shared asset: use the sibling copy, else the deployed one.
+
+    The deployed path comes from the account database, not $HOME, so a throwaway test HOME still finds it.
+    """
+    import pwd
+    sibling = SCRIPT.parent / 'remote-test-box.sh'
+    deployed = Path(pwd.getpwuid(os.getuid()).pw_dir) / '.claude' / 'scripts' / 'remote-test-box.sh'
+    return sibling if sibling.is_file() else deployed
+
+
 def _owner_identity(tmp_path, requested, agent_name):
     """Run the real owner_identity() from remote-test-box.sh in isolation."""
-    src = (SCRIPT.parent / 'remote-test-box.sh').read_text().splitlines()
+    src = _remote_test_box().read_text().splitlines()
     start = next(i for i, l in enumerate(src) if l.startswith('owner_identity() {'))
     end = next(i for i in range(start + 1, len(src)) if src[i] == '}')
     harness = tmp_path / 'h.sh'
