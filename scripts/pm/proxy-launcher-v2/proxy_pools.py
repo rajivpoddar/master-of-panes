@@ -61,7 +61,7 @@ TOP_TYPES = frozenset({'hd-planner', 'hd-investigator', 'explore-issue-agent', '
 SENSITIVE_BUILD = re.compile(r'^\s*(?:WORKSTREAM|WORK_FLAVOR|SPECIALIST)\s*:.*\b(?:save|sync|lockout|billing|metering|m88)', re.I | re.M)
 PM_TYPES = LOW_TYPES | frozenset({'growth', 'pm-ops-tooling', 'customer-artifact-investigator', 'pm-admission-reviewer',
     'donna-influencer', 'explore-issue-agent', 'pm-arch-reviewer', 'e2e-failure-investigator', 'ci-status-investigator',
-    'mop-main-repair', 'autoscaler-main-repair', 'explee-outreach', 'superproofer', 'spark-lab', 'main-red-skip',
+    'mop-main-repair', 'sutra-main-repair', 'autoscaler-main-repair', 'explee-outreach', 'superproofer', 'spark-lab', 'main-red-skip',
     'issue-contract-auditor', 'lifecycle-email-agent', 'pm-lock-release'})
 REVIEW_TYPES = frozenset({'pm-admission-reviewer', 'hd-proof-qa'})
 MODE = re.compile(r'^\s*MODE\s*[:\-]\s*([\w-]+)(?![\w-])', re.I)

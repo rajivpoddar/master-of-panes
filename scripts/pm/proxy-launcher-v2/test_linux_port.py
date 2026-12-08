@@ -22,6 +22,11 @@ import proxy_worker as pw
 MEMINFO = 'MemTotal:       16000000 kB\nMemAvailable:    {avail} kB\nSwapTotal:       2097152 kB\nSwapFree:        {swapfree} kB\n'
 
 
+@pytest.mark.parametrize('role', ['sutra-main-repair', 'mop-main-repair'])
+def test_control_plane_repair_launches_in_pm_checkout_without_override(role):
+    assert pl.Request(role, 'auto', 1, '', {}).pm_role
+
+
 def load_drain():
     spec = importlib.util.spec_from_file_location('drain_linux_port', HERE / 'proxy-queue-drain.py')
     mod = importlib.util.module_from_spec(spec)
