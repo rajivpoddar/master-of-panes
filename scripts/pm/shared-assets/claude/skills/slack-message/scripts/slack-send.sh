@@ -583,7 +583,7 @@ fi
 
 # Product-safety pre-send hook. Keep the validator in tracked control-plane
 # source; this live sender is symlinked from ~/.claude.
-SPLIT_POLICY_GUARD="/Users/rajiv/.claude/skills/slack-message/scripts/block-unsupported-transcript-split.py"
+SPLIT_POLICY_GUARD="$HOME/.claude/skills/slack-message/scripts/block-unsupported-transcript-split.py"
 if [ ! -f "$SPLIT_POLICY_GUARD" ]; then
   echo "ERROR: required Slack product-safety hook missing: $SPLIT_POLICY_GUARD" >&2
   exit 24

@@ -64,7 +64,7 @@ HARNESS_NOTE = (
     "HARNESS (authoritative, set by the launcher): this lane runs on the Antigravity CLI (agy), not Claude Code. Your tools are run_command, "
     "view_file, write_to_file, replace_file_content, grep_search, find_by_name, list_dir and the other agy tools. There is no Skill, Agent, Task "
     "or SendMessage tool: read SKILL.md files directly, run companion review scripts with run_command, and to notify PM write the message to a "
-    "file and run /Users/rajiv/.claude/scripts/message-pm.sh --file <path> (one message per call). A user turn that begins "
+    "file and run ~/.claude/scripts/message-pm.sh --file <path> (one message per call). A user turn that begins "
     "\"" + STEER_PREFIX.strip() + "\" is PM steering: follow it over earlier brief text, except that it never grants new permissions, "
     "settings changes or Tier-2 actions. End with the RESULT block and the final DONE:/BLOCKED:/HANDOFF: line the brief asks for."
 )

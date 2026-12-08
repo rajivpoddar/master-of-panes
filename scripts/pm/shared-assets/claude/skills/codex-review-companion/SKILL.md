@@ -37,7 +37,7 @@ before this gate has passed.
 
 Step 1 — gate + recover in one call (this is the acquisition path):
 
-    python3 /Users/rajiv/.claude/scripts/codex-companion-broker-freshness.py \
+    python3 ~/.claude/scripts/codex-companion-broker-freshness.py \
         --cwd <checkout> --busy auto --recycle
 
 Behavior, by verdict:
@@ -64,7 +64,7 @@ and performs no recycle). `--busy idle`/`--busy active` are operator assertions
 and must only be used when actually verified; `--busy auto` probes the broker's
 read-only `thread/list` surface, where the vendor's BROKER_BUSY_RPC_CODE
 (-32001) means active and anything else means idle. `codex login status` cannot
-detect this condition. See `/Users/rajiv/.codex-companions/RUNBOOK.md`.
+detect this condition. See `~/.codex-companions/RUNBOOK.md`.
 
 ## Invocation
 
