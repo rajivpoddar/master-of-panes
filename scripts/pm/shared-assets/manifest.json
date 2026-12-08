@@ -1397,7 +1397,7 @@
       "dependency_status": "closed",
       "mode": 493,
       "ownership_class": "shared-claude-qa-tooling",
-      "sha256": "235fbc776dfb2107da676e5dd291029baf98a38475f3369d3d1e01d2e58be0ed",
+      "sha256": "56ca965d203ad5436ea14ea26e3469507d69c84d66fe64174670e876521ba193",
       "source_path": "claude/scripts/remote-qa-convex.py"
     },
     {

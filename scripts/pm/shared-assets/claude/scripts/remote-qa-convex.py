@@ -66,6 +66,9 @@ STRIPE_ENV_ALLOWLIST = (*STRIPE_TEST_REQUIRED, 'STRIPE_WEBHOOK_SECRET', *STRIPE_
 # set-env ONLY, never read from the --env-file: the value must equal the leg's synthetic subject (SYNTH_E2E_SUBJECT),
 # which is minted per leg, so no static file value can be right.
 SET_ENV_ONLY = ('SUBSCRIPTION_UI_PREVIEW_SUBJECTS',)
+# Non-secret boolean feature flags a disposable QA deployment may set (set-env only, value true|false). PM 2026-12-08:
+# #16182 paid-state proof needs pay-per-export enrollment ON (convex/lib/exportCharge.ts:14); disposable dev only.
+FLAG_ALLOWLIST = ('PAY_PER_EXPORT_ENROLLMENT_ENABLED',)
 # Box-generated dev-only secrets (remote-qa-modal.py prepare --extra-secret NAME=generate, 2026-11-17). set-env ONLY and
 # only a freshly generated 32-byte value (64 lowercase hex): the value guard below refuses anything else, so a pasted or
 # production secret can never ride this entry. Same ownership/key-binding/live-ownership gates as every set-env write.
@@ -93,6 +96,7 @@ STRIPE_VALUE_GUARDS = {
     'SUBSCRIPTION_RECEIPTS_ENABLED': (lambda value: value == 'true', 'SUBSCRIPTION_RECEIPTS_ENABLED_NOT_TRUE'),
     **{name: (lambda value: EXTRA_SECRET_VALUE.fullmatch(value) is not None, 'EXTRA_SECRET_VALUE_NOT_GENERATED')
        for name in EXTRA_SECRET_ALLOWLIST},
+    **{name: (lambda value: value in ('true', 'false'), 'FLAG_VALUE_NOT_BOOLEAN') for name in FLAG_ALLOWLIST},
     **{name: (lambda value: value.startswith('price_'), 'STRIPE_PRICE_ID_INVALID') for name in STRIPE_PRICE_NAMES},
     'SUBSCRIPTION_UI_PREVIEW_SUBJECTS': (
         lambda value: len(value.split(',')) <= 20 and all(PREVIEW_SUBJECT.fullmatch(s) for s in value.split(',')),
@@ -368,7 +372,7 @@ def set_env(root, name, from_env):
     if name in STRIPE_DERIVED:
         raise QaRefusal('ENV_NAME_DERIVED_ONLY')  # set its source instead; both move together
     changes = checked_changes(with_derived({name: os.environ.get(from_env, '')}),
-                              (*STRIPE_ENV_ALLOWLIST, *SET_ENV_ONLY, *EXTRA_SECRET_ALLOWLIST))
+                              (*STRIPE_ENV_ALLOWLIST, *SET_ENV_ONLY, *EXTRA_SECRET_ALLOWLIST, *FLAG_ALLOWLIST))
     expected = validate_saved(root)
     if expected['expiresAt'] <= int(time.time() * 1000):
         raise QaRefusal('DEPLOYMENT_EXPIRED')
