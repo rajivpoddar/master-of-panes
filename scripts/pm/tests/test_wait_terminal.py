@@ -78,7 +78,7 @@ def finish(proc, timeout=15):
 
 def test_the_preamble_tells_a_lane_to_report_only_the_run_id_and_receipt_state_never_log_text(rendered):
     prompt, wrapper, wait = rendered
-    assert 'report ONLY the run id and the receipt state it printed (missing, incomplete or unreadable) to PM, never log text' in prompt
+    assert 'report ONLY the run id and the receipt state it printed (missing, incomplete, unreadable, STARTED, QUEUED, PREEMPTED, LEASED or RUNNING) to PM, never log text' in prompt
     assert 'do NOT resubmit the run' in prompt and 'last observed state' not in prompt and 'last state' not in prompt
     assert '> <dir>/$RUN_ID.receipt )' in wrapper and '> <log> 2>&1' in wrapper and 'a separate fresh file <dir>/$RUN_ID.receipt' in prompt
     assert 'until grep' not in prompt and '<log> --deadline' not in prompt  # the helper is pointed at the receipt file, never at the command log
@@ -119,7 +119,7 @@ def test_a_timeout_prints_only_the_run_id_and_the_receipt_state_never_log_or_rec
     t0 = time.monotonic()
     rc, out, err = wait_rendered(rendered, tmp_path, 'demo', '0.6')
     assert rc == 124 and out == '' and 0.5 < time.monotonic() - t0 < 8
-    assert err.splitlines()[0] == f'WAIT_DEADLINE run_id=demo deadline_s=0.6 receipt_state={state}'
+    assert f'WAIT_DEADLINE run_id=demo deadline_s=0.6 receipt_state={state} class=UNKNOWN' in err.splitlines()
     assert 'do NOT resubmit the run' in err and 'no log text' in err
     assert SECRET not in out + err and 'access key' not in out + err and 'step 1' not in out + err and 'build rc=0' not in out + err
 
@@ -164,3 +164,39 @@ def test_a_receipt_that_appears_after_the_wait_started_returns_success_with_the_
 def test_an_unbounded_or_malformed_wait_is_refused(args):
     done = subprocess.run([sys.executable, '-I', str(HELPER), *args], capture_output=True, text=True, timeout=15)
     assert done.returncode == 2 and done.stdout == ''
+
+
+def test_live_controller_continues_across_successive_bound_jobs(tmp_path):
+    receipt = tmp_path / 'run.receipt'
+    receipt.write_text('BOUND run_id=run-a box=box gen=1 job=aaaaaaaaaaaaaaaaaaaaaaaa\n')
+    start_time = subprocess.check_output(['ps', '-p', str(os.getpid()), '-o', 'lstart='], text=True).strip()
+    proc = start(receipt, 'run-a', '3', '--pid', str(os.getpid()), '--start-time', start_time, '--probe-cmd', 'exit 1')
+    time.sleep(0.3)
+    assert proc.poll() is None, finish(proc)
+    with receipt.open('a') as f:
+        f.write('BOUND run_id=run-a box=box gen=1 job=bbbbbbbbbbbbbbbbbbbbbbbb\n')
+    time.sleep(0.3)
+    assert proc.poll() is None, finish(proc)
+    with receipt.open('a') as f:
+        f.write('TERMINAL run_id=run-a rc=0\n')
+    rc, out, err = finish(proc)
+    assert (rc, out) == (0, 'TERMINAL run_id=run-a rc=0\n')
+    assert 'class=ORPHANED' not in err
+
+
+def test_gone_job_with_dead_controller_is_orphaned(tmp_path):
+    receipt = tmp_path / 'run.receipt'
+    receipt.write_text('BOUND run_id=run-a box=box gen=1 job=aaaaaaaaaaaaaaaaaaaaaaaa\n')
+    controller = subprocess.Popen(['sleep', '10'])
+    start_time = subprocess.check_output(['ps', '-p', str(controller.pid), '-o', 'lstart='], text=True).strip()
+    controller.terminate()
+    controller.wait()
+    rc, out, err = finish(start(receipt, 'run-a', '2', '--pid', str(controller.pid), '--start-time', start_time, '--probe-cmd', 'exit 1'))
+    assert rc == 3 and out == '' and 'class=ORPHANED' in err
+
+
+def test_gone_job_without_controller_identity_retains_legacy_output(tmp_path):
+    receipt = tmp_path / 'run.receipt'
+    receipt.write_text('BOUND run_id=run-a box=box gen=1 job=aaaaaaaaaaaaaaaaaaaaaaaa\n')
+    rc, out, err = finish(start(receipt, 'run-a', '0.3', '--probe-cmd', 'exit 1'))
+    assert (rc, out, err) == (3, '', 'CLASSIFY run_id=run-a class=ORPHANED reason=remote job gone box=box gen=1 job=aaaaaaaaaaaaaaaaaaaaaaaa\n')

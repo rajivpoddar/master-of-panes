@@ -1694,7 +1694,7 @@
       "dependency_status": "closed",
       "mode": 493,
       "ownership_class": "shared-claude-proxy-launcher",
-      "sha256": "e41cf6b421058c89025e42869f01844137a44007d4cf6cbf2004f5324308ebeb",
+      "sha256": "d398ab073c42f5fbcb9d1a535f409b19dcbc2711b67c820e60ee0f9c7f71cda5",
       "source_path": "claude/scripts/wait-terminal.py"
     },
     {

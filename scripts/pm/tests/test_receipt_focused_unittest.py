@@ -77,7 +77,8 @@ class ReceiptTest(unittest.TestCase):
             command = [sys.executable, '-I', str(SCRIPTS / 'wait-terminal.py'), 'v1', str(pathlib.Path(d) / 'receipt'), '--deadline', '0.05']
             result = subprocess.run(command, capture_output=True, timeout=5)
             self.assertEqual((result.returncode, result.stdout, result.stderr), (124, b'',
-                b'WAIT_DEADLINE run_id=v1 deadline_s=0.05 receipt_state=missing\n'
+                b'CLASSIFY run_id=v1 class=UNKNOWN reason=unbound age_last_log_growth_s=unknown\n'
+                b'WAIT_DEADLINE run_id=v1 deadline_s=0.05 receipt_state=missing class=UNKNOWN\n'
                 b'Report ONLY the run id and the receipt state to PM (no log text); do NOT resubmit the run.\n'))
 
     def test_live_deadline_pending_and_late_receipt(self):

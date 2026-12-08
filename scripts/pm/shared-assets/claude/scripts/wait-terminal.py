@@ -11,8 +11,8 @@ Only a COMPLETE line "TERMINAL run_id=<run-id> rc=<int>" for this exact run id e
 TERMINAL line never does.
 
   exit 0    the terminal receipt was seen; the line is printed on stdout (its rc= is the run's own result).
-  exit 3    the run is BOUND (receipt carries "BOUND run_id=<id> box=<alias> gen=<n> job=<hex>") and the remote job is gone
-            while no terminal receipt exists (ORPHANED). CLASSIFY is printed on stderr; the run is NOT cancelled and the caller
+  exit 3    the run is BOUND and the remote job is gone without a matching live controller or terminal receipt
+            (ORPHANED). CLASSIFY is printed on stderr; the run is NOT cancelled and the caller
             resubmits once in the foreground, never more than once.
   exit 124  the deadline passed first. The legacy output names only the run id and receipt state, never receipt or log text.
             With --pid and --start-time, output also includes the receipt path; pending means the original wrapper is alive and not a zombie.
@@ -24,7 +24,8 @@ TERMINAL line never does.
 
 Runs bound to a box job are classified continuously (every poll, not only at the deadline):
   ALIVE_REMOTE  receipt bound, box reachable, remote job alive -> keep waiting.
-  ORPHANED      receipt bound, box reachable, remote job gone, no terminal receipt -> print CLASSIFY and exit 3.
+  ORPHANED      remote job gone, no matching live controller or terminal receipt -> print CLASSIFY and exit 3.
+  RUNNING       remote job gone but identified controller alive -> wait for its next job or terminal receipt.
   UNKNOWN       unbound or box unreachable -> report UNKNOWN with the age of the last log growth (--log); keep waiting to the deadline.
 """
 import argparse
@@ -37,6 +38,25 @@ import time
 
 MAX_DEADLINE_S = 14400
 DEFAULT_PROBE = f'{os.path.join(os.path.dirname(os.path.abspath(__file__)), "remote-test-box.sh")} job-alive {{box}} {{gen}} {{job}}'
+
+
+def controller_alive(args):
+    """Return True, False, or None when controller liveness cannot be established."""
+    if args.pid is None:
+        return None
+    try:
+        result = subprocess.run(['ps', '-p', str(args.pid), '-o', 'stat=', '-o', 'lstart='],
+                                capture_output=True, text=True)
+    except OSError:
+        return None
+    if result.returncode == 1 and not result.stdout.strip() and not result.stderr.strip():
+        return False
+    if result.returncode != 0:
+        return None
+    fields = result.stdout.split()
+    if len(fields) < 2:
+        return None
+    return not fields[0].startswith('Z') and ' '.join(fields[1:]) == ' '.join(args.start_time.split())
 
 
 def classify(bound, args):
@@ -56,6 +76,9 @@ def classify(bound, args):
     if rc == 0:
         return 'ALIVE_REMOTE', 'job alive', f'box={box} gen={gen} job={job}'
     if rc == 1:
+        alive = controller_alive(args)
+        if alive is True:
+            return 'RUNNING', 'remote job gone but controller alive', f'box={box} gen={gen} job={job}'
         return 'ORPHANED', 'remote job gone', f'box={box} gen={gen} job={job}'
     return 'UNKNOWN', 'box unreachable or probe failed', f'box={box} gen={gen} job={job}'
 
