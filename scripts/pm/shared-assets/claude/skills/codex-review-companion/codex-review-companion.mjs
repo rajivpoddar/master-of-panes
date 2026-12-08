@@ -1099,14 +1099,19 @@ function isMergeHead(args, currentHead, runner = sh) {
 // 458 forbid from blocking. Returns the true merge base or null when the head
 // is not a merge (ordinary rework keeps the previous-head baseline).
 function prOwnedDiffBase(args, currentHead, runner = sh) {
-  if (!isMergeHead(args, currentHead, runner)) return null;
+  const previousHead = args._reviewBaselineHead;
+  const merges = previousHead
+    ? runner("git", ["rev-list", "--merges", `${previousHead}..${currentHead}`], { cwd: args.repoRoot })
+    : null;
+  if (merges && merges.code !== 0) fail(`Could not inspect review history: ${merges.stderr}`);
+  if (!(merges ? merges.stdout.trim() : isMergeHead(args, currentHead, runner))) return null;
   const baseName = String(args._prData?.baseRefName || "main");
   const mb = runner(
     "git",
     ["merge-base", `origin/${baseName}`, currentHead],
     { cwd: args.repoRoot },
   );
-  if (mb.code !== 0 || !mb.stdout.trim()) return null;
+  if (mb.code !== 0 || !mb.stdout.trim()) fail(`Could not resolve PR merge base against origin/${baseName}: ${mb.stderr}`);
   return mb.stdout.trim();
 }
 
