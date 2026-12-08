@@ -103,7 +103,8 @@ def test_fallback_uses_observed_session_duration_not_a_fixed_hour(env):
     sample = meter.snapshot(env, now)
     assert sample.per_lane_rate == pytest.approx(100 * 3_000_000 / sample.allowance)
     assert meter.snapshot({**env, 'GROK_DAY_SESSION_CAP': '0'}, now).per_lane_rate == sample.per_lane_rate
-    empty = {**env, 'GROK_LOG_DIR': str(root / 'missing')}
+    empty = {**env, 'GROK_LOG_DIR': str(root / 'empty')}
+    Path(empty['GROK_LOG_DIR']).mkdir()
     assert 'duration missing' in meter.refusal(empty, now=now)
 
 
@@ -146,6 +147,36 @@ def fresh_cache(env):
 def evaluate(env, ps='', brief='', continuation=False):
     return launcher.evaluate(Request('pm-ops-tooling', 'grok', 1, brief, env), env=env, name='new',
                              ps_text=ps, continuation=continuation)
+
+
+def test_daily_cap_rolling_window_and_pending(env):
+    now, root = ANCHOR + 48 * H, meter.log_dir(env)
+    for n in range(11):
+        write_log(root, str(n), launch(now - n * H, str(n)), now)
+    assert meter.daily_refusal(env, now) == ''
+    pending = [(now - 1, 'pending', '', root / 'pending.log')]
+    assert meter.daily_refusal(env, now, pending) == 'grok_daily_cap launched=12/12'
+    write_log(root, 'pending', launch(now, 'pending'), now)
+    assert meter.daily_refusal(env, now, pending) == 'grok_daily_cap launched=12/12'
+    assert meter.daily_refusal(env, now + 24 * H + 1) == ''
+    assert meter.daily_refusal({**env, 'GROK_DAILY_LAUNCH_CAP': '10'}, now) == 'grok_daily_cap launched=12/10'
+
+
+def test_daily_cap_fail_closed_and_p0_admission(env, monkeypatch):
+    fresh_cache(env)
+    now = time.time()
+    for n in range(11):
+        write_log(meter.log_dir(env), str(n), launch(now - n - 1, str(n)), now)
+    result = evaluate(env, brief='PRIORITY: P0\n')
+    assert result.model is None and result.reasons[0][1] == 'grok_daily_cap launched=12/12'
+    assert meter.daily_refusal({**env, 'GROK_LOG_DIR': str(meter.log_dir(env) / 'missing')}) == 'grok_daily_cap unavailable'
+    original = Path.open
+    def unreadable(path, *args, **kwargs):
+        if path.name == '0.log':
+            raise PermissionError('unreadable ledger')
+        return original(path, *args, **kwargs)
+    monkeypatch.setattr(Path, 'open', unreadable)
+    assert evaluate(env, brief='PRIORITY: P0\n').reasons[0][1] == 'grok_daily_cap unavailable'
 
 
 def test_v2_grok_ignores_static_caps_for_direct_admission(env):
@@ -201,7 +232,7 @@ def load(name, path, monkeypatch):
     return mod
 
 
-def test_drain_applies_same_pace_to_v2_and_legacy_resumes(env, monkeypatch, tmp_path):
+def test_drain_applies_pace_to_v2_and_refuses_retired_legacy_resumes(env, monkeypatch, tmp_path):
     fresh_cache(env)
     drain = load('grok_test_drain', V2 / 'proxy-queue-drain.py', monkeypatch)
     monkeypatch.setitem(drain._MODS, 'v2', launcher)
@@ -214,6 +245,9 @@ def test_drain_applies_same_pace_to_v2_and_legacy_resumes(env, monkeypatch, tmp_
     for owner in ({}, {'launcher_v2': 'shim', 'model_arg': 'grok-4.7'}):
         run.write_text(json.dumps({'name': 'queued', 'model': 'grok-4.7', **owner}))
         caps_zero = {**env, 'GROK_PROXY_CAP': '0', 'PROXY_AGENT_TOTAL_CAP': '0'}
+        if not owner:
+            assert drain.Capacity(ps, caps_zero).headroom(entry) == (False, 'launcher_route_refused:V1 retired; relaunch fresh')
+            continue
         assert drain.Capacity(ps, caps_zero).headroom(entry)[0]
         assert drain.Capacity('', caps_zero).headroom(entry)[0]
         over = {**caps_zero, 'GROK_WEEK_ALLOWANCE_TOKENS': '1000'}

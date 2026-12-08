@@ -673,6 +673,9 @@ class Burn:
                 import grok_meter
                 if any(v > now for v in self._marks(pool).values()):
                     return False, 'grok_cooldown'
+                reason = grok_meter.daily_refusal(self.env, now, self.grok_pending)
+                if reason:
+                    return False, reason
                 sample = grok_meter.snapshot(self.env, now, self.grok_pending, self.grok_names)
                 reason = sample.refusal(live)
                 if reason:

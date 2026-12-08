@@ -30,7 +30,7 @@ def timestamp(value):
 
 def config(env):
     """Explicit env wins; first file assignment wins. Never source operator data."""
-    keys = {'GROK_WINDOW_START', 'GROK_WEEK_ALLOWANCE_TOKENS', 'GROK_PLAN'}
+    keys = {'GROK_WINDOW_START', 'GROK_WEEK_ALLOWANCE_TOKENS', 'GROK_PLAN', 'GROK_DAILY_LAUNCH_CAP'}
     values = {}
     try:
         path = Path(env.get('HOME') or Path.home()) / '.claude/state/proxy-caps.env'
@@ -90,12 +90,14 @@ class Session:
         return max(self.measured, DEFAULT_TOKENS if self.missing or not self.valid else 0)
 
 
-def sessions(root, since, now, pending):
+def sessions(root, since, now, pending, *, strict=False):
     result = []
     latest = {}
     try:
         paths = list(root.iterdir())
     except FileNotFoundError:
+        if strict:
+            raise
         paths = []
     for path in paths:
         if path.suffix != '.log' or path.is_symlink():
@@ -129,6 +131,8 @@ def sessions(root, since, now, pending):
                     try:
                         ts = timestamp(raw_ts)
                     except ValueError:
+                        if strict and kind == 'LAUNCH':
+                            raise
                         continue
                     if ts < since or ts > now:
                         continue
@@ -155,6 +159,8 @@ def sessions(root, since, now, pending):
                             active.missing = True
                             active.events.append((ts, None))
         except FileNotFoundError:
+            if strict:
+                raise
             continue  # a retained log was rotated during enumeration
     for start, lane, issue, path in pending:
         if since <= start <= now and latest.get(Path(path), -1) < start:
@@ -244,7 +250,20 @@ def snapshot(env, now=None, pending=(), live_names=()):
                  100 * tokens_per_hour / allowance if tokens_per_hour is not None else None)
 
 
+def daily_refusal(env, now=None, pending=()):
+    try:
+        now = time.time() if now is None else now
+        cap = integer(config(env), 'GROK_DAILY_LAUNCH_CAP', 12)
+        count = len(sessions(log_dir(env), now - DAY, now, pending, strict=True))
+        return f'grok_daily_cap launched={count}/{cap}' if count >= cap else ''
+    except (OSError, ValueError, KeyError, TypeError, OverflowError):
+        return 'grok_daily_cap unavailable'
+
+
 def refusal(env, lane='', issue='', *, p0=False, now=None, pending=(), live=0, live_names=()):
+    daily = daily_refusal(env, now, pending)
+    if daily:
+        return daily
     try:
         if live < 0:
             raise ValueError('unknown live count')
