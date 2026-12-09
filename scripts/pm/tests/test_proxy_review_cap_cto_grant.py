@@ -9,15 +9,19 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest import mock
+from urllib.error import URLError
+from urllib.parse import parse_qs, urlsplit
 
 ROOT = Path(__file__).parents[3]
 HELPER = ROOT / "scripts/pm/shared-assets/claude/scripts/proxy-review-cap.py"
 spec = importlib.util.spec_from_file_location("review_cap", HELPER)
+assert spec is not None and spec.loader is not None
 cap = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(cap)
 
 HEAD = "a" * 40
 TS = "1796641321.231059"
+THREAD = "1796641010.121234"
 
 
 class GrantTests(unittest.TestCase):
@@ -31,7 +35,9 @@ class GrantTests(unittest.TestCase):
                         "text": f"GO: grant one extra review round for #321 at {HEAD}"}
         for patcher in (mock.patch.object(cap.Path, "home", return_value=self.home),
                         mock.patch.dict(os.environ, {"PROXY_REVIEW_CAP_CALLER": "proxy-agent"}, clear=True),
-                        mock.patch.object(cap, "fetch_receipts", return_value={"1": None, "2": None}),
+                        mock.patch.object(cap, "fetch_comment_pages", return_value=[[
+                            {"id": i, "body": f"PM 12b: REVISE at {HEAD}\n\nQA: REVISE"} for i in (1, 2)
+                        ]]),
                         mock.patch.object(cap, "live_head", return_value=HEAD),
                         mock.patch.object(cap, "slack_grant_message", side_effect=lambda pr, ts: self.message)):
             patcher.start()
@@ -81,6 +87,18 @@ class GrantTests(unittest.TestCase):
     def test_wrong_pr_in_structured_line_refused(self):
         self.brief.write_text(f"PR: 321\nCTO_GRANT: pr=322 head={HEAD} ts={TS}\n")
         self.assertEqual(self.run_reserve()[0], 76)
+
+    def test_optional_thread_is_forwarded_from_brief(self):
+        self.brief.write_text(self.brief.read_text().rstrip() + f" thread={THREAD}\n")
+        cap.slack_grant_message.side_effect = None
+        cap.slack_grant_message.return_value = self.message
+        self.assertEqual(self.run_reserve()[0], 0)
+        cap.slack_grant_message.assert_called_once_with(321, TS, THREAD)
+
+    def test_bad_thread_is_rejected_before_lookup(self):
+        self.brief.write_text(self.brief.read_text().rstrip() + " thread=not-a-timestamp\n")
+        self.assertEqual(self.run_reserve()[0], 76)
+        cap.slack_grant_message.assert_not_called()
 
     def test_live_head_mismatch_refused(self):
         cap.live_head.return_value = "b" * 40
@@ -149,24 +167,58 @@ class GrantTests(unittest.TestCase):
 
 
 class SlackLookupTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        home = Path(tmp.name)
+        env = home / "Downloads/projects/heydonna-app/.env.local"
+        env.parent.mkdir(parents=True)
+        env.write_text("SLACK_USER_TOKEN=example\n")
+        self.message = {"ts": TS, "user": cap.GRANT_AUTHOR, "text": f"GO for #321 at {HEAD} 12b"}
+        self.search_result = {"ok": True, "messages": {"matches": [self.message], "paging": {"pages": 1}}}
+        for patcher in (mock.patch.object(cap.Path, "home", return_value=home), mock.patch.object(cap, "urlopen")):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    @staticmethod
+    def response(payload):
+        return contextlib.nullcontext(io.BytesIO(json.dumps(payload).encode()))
+
+    def test_thread_hit_matches_exact_timestamp_and_preserves_grant_checks(self):
+        cap.urlopen.return_value = self.response({"ok": True, "messages": [{"ts": THREAD}, self.message]})
+        with mock.patch.object(cap, "live_head", return_value=HEAD):
+            cap.verify_grant(321, "12b", (HEAD, TS, THREAD))
+        cap.urlopen.assert_called_once()
+        request = cap.urlopen.call_args.args[0]
+        endpoint = urlsplit(request.full_url)
+        self.assertEqual(endpoint.path, "/api/conversations.replies")
+        self.assertEqual(parse_qs(endpoint.query)["channel"], [cap.GRANT_CHANNEL])
+        self.assertEqual(parse_qs(endpoint.query)["ts"], [THREAD])
+        self.assertEqual(request.get_header("Authorization"), "Bearer example")
+
+    def test_exact_thread_reply_from_wrong_author_is_not_a_grant(self):
+        cap.urlopen.return_value = self.response({"ok": True, "messages": [{**self.message, "user": "UOTHER"}]})
+        with mock.patch.object(cap, "live_head", return_value=HEAD), self.assertRaisesRegex(ValueError, "wrong_author"):
+            cap.verify_grant(321, "12b", (HEAD, TS, THREAD))
+        cap.urlopen.assert_called_once()
+
+    def test_thread_miss_or_failure_falls_back_to_search(self):
+        for thread_result in ({"ok": True, "messages": [{**self.message, "ts": THREAD}]},
+                              {"ok": False, "error": "thread_not_found"}, URLError("unavailable")):
+            with self.subTest(thread_result=thread_result):
+                cap.urlopen.reset_mock()
+                first = thread_result if isinstance(thread_result, URLError) else self.response(thread_result)
+                cap.urlopen.side_effect = [first, self.response(self.search_result)]
+                self.assertEqual(cap.slack_grant_message(321, TS, THREAD), self.message)
+                self.assertEqual([urlsplit(call.args[0].full_url).path for call in cap.urlopen.call_args_list],
+                                 ["/api/conversations.replies", "/api/search.messages"])
+
     def test_search_reply_and_api_error(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            home = Path(tmp)
-            env = home / "Downloads/projects/heydonna-app/.env.local"
-            env.parent.mkdir(parents=True)
-            env.write_text("SLACK_USER_TOKEN=example\n")
-            msg = {"ts": TS, "text": "GO round #321"}
-            class Response:
-                def __init__(self, data): self.data = json.dumps(data).encode()
-                def __enter__(self): return self
-                def __exit__(self, *args): pass
-                def read(self, *args): return self.data
-            with mock.patch.object(cap.Path, "home", return_value=home), mock.patch.object(cap, "urlopen") as url:
-                url.return_value = Response({"ok": True, "messages": {"matches": [msg], "paging": {"pages": 1}}})
-                self.assertEqual(cap.slack_grant_message(321, TS), msg)
-                url.return_value = Response({"ok": False, "error": "unavailable"})
-                with self.assertRaises(ValueError):
-                    cap.slack_grant_message(321, TS)
+        cap.urlopen.return_value = self.response(self.search_result)
+        self.assertEqual(cap.slack_grant_message(321, TS), self.message)
+        cap.urlopen.return_value = self.response({"ok": False, "error": "unavailable"})
+        with self.assertRaises(ValueError):
+            cap.slack_grant_message(321, TS)
 
 
 if __name__ == "__main__":

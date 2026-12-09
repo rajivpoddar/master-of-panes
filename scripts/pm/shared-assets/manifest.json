@@ -60,7 +60,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-review-agents",
-      "sha256": "e663e9ec5b8c01a8f156d6c37dc0ab9b45a4227667e8af0e37d32d3b7149508a",
+      "sha256": "30f5b9f95047cc644159f89e6659ae3594e361e14d726d7900a7153b89386566",
       "source_path": "claude/agents/pm-admission-reviewer.md"
     },
     {
@@ -1305,7 +1305,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-proxy-launcher",
-      "sha256": "80b47756c6c029268d9e90270de2b8903db506ad450b139d3b2dbff544d6c37f",
+      "sha256": "59e4d201d89f23e21209070219721a41f2bb06b4165eac643c4a65f78ebeabc3",
       "source_path": "claude/scripts/proxy-review-cap.py"
     },
     {

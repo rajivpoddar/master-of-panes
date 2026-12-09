@@ -39,6 +39,9 @@ exact receipt line to put in the verdict. A verdict already posted without it is
 history (a 12b verdict by a trusted author, no receipt line of its own, not paired before). Nothing is ever inferred from
 text, head or time. The bond lives on the reservation record, so a deleted comment leaves the reservation counting.
 A one-line carry-forward (`PM 12b: PASS at <sha> (carries ...`) with no receipt line is evidence, not a review.
+At the 12b cap, `SCOPED_DELTA_OF` can authorize one no-grant round per PR, bound to the latest trusted REVISE comment
+with must-fixes (Rajiv ts 1796803487.907039). The reservation records the source comment; a later REVISE from that
+round cannot start another no-grant round. QA and S153 are unchanged.
 """
 import json
 import os
@@ -193,17 +196,17 @@ def disposition_body(stage, comment_id, first):
             f"S153_WAIVED_COMMENT: {comment_id}")
 
 
-def latest_verdict(stage, pages):
+def latest_verdict(stage, pages, include_dispositions=False):
     """The newest verdict-shaped comment of this stage, whoever wrote it, as (comment, lines); else None.
 
-    Comments arrive oldest first. A disposition is never a verdict. An untrusted newer verdict still counts as newer,
-    so it can only stop a disposition, never allow one.
+    Comments arrive oldest first. A disposition isn't a review, but it can close the scope for rework.
+    An untrusted newer verdict still counts as newer, so it can veto but never authorize a round.
     """
     latest = None
     for page in pages:
         for comment in page:
             lines = comment["body"].rstrip().splitlines()
-            if (lines and "(S153 disposition)" not in lines[0]
+            if (lines and (include_dispositions or "(S153 disposition)" not in lines[0])
                     and is_verdict(stage, lines, set(TOKEN.findall(comment["body"])))):
                 latest = (comment, lines)
     return latest
@@ -239,13 +242,74 @@ def merge_receipts(saved, current):
     return saved
 
 
-def fetch_receipts(stage, pr):
+SCOPED_DELTA_LINE = re.compile(
+    r"^SCOPED_DELTA_OF:[ \t]+https://github\.com/Scribie/heydonna-app/pull/([1-9][0-9]*)#issuecomment-([1-9][0-9]*)[ \t]*$",
+    re.I,
+)
+MUST_FIX = r"must[ _-]fix(?:es)?"
+INLINE_MUST_FIX = re.compile(
+    rf"^(?:(?:[-*]|\d+[.)])\s+)?(?:\*\*)?(?:{MUST_FIX}[ \t]*:|"
+    rf"[^*]*\bFAIL\s*[—–-]\s*(?:(?:one|[1-9][0-9]*)\s+)?{MUST_FIX}\b[^*]*\*\*)\s*(?:\*\*)?\s*(.*)$",
+    re.I,
+)
+
+
+def scoped_delta_comment(brief, pr):
+    lines = [line for line in brief.splitlines() if line.lstrip().startswith("SCOPED_DELTA_OF:")]
+    scope = SCOPED_DELTA_LINE.fullmatch(lines[0]) if len(lines) == 1 else None
+    return scope[2] if scope and scope[1] == str(pr) else None
+
+
+def has_fix_detail(text):
+    return not re.fullmatch(r"(?:none|no(?: must[ -]fixes)?|n/a|tbd|pending)?[.\-–—]*", text.strip(" *_`"), re.I)
+
+
+def has_must_fixes(lines):
+    """Use explicit must-fixes, not generic gate failures, proof, or follow-ups."""
+    for finding in findings_section(lines):
+        tag = FINDING_TAG.match(finding)
+        if (tag and next(group for group in tag.groups() if group).lower() != "other"
+                and has_fix_detail(finding[tag.end():])):
+            return True
+    in_section = False
+    for raw in lines[1:]:
+        line = raw.strip()
+        heading = _heading(line)
+        if heading is not None:
+            in_section = bool(re.fullmatch(MUST_FIX, heading, re.I))
+        inline = INLINE_MUST_FIX.match(line)
+        if inline:
+            detail = inline[1]
+        elif in_section and FINDING_BULLET.match(line):
+            detail = line.split(maxsplit=1)[1]
+        else:
+            continue
+        if has_fix_detail(detail):
+            return True
+    return False
+
+
+def eligible_scoped_delta(pages, reservations, comment_id):
+    if not comment_id or any(isinstance(entry, dict) and "scoped_delta_of" in entry for entry in reservations):
+        return False  # Once a round has started, a different comment cannot reset the cap.
+    latest = latest_verdict("12b", pages, include_dispositions=True)
+    if not latest:
+        return False
+    comment, lines = latest
+    return (str(comment["id"]) == comment_id
+            and comment.get("author_association") in TRUSTED_ASSOCIATIONS
+            and re.match(rf"^#{{0,6}} ?PM 12b(?: delta)?: REVISE at {FULL_SHA}(?=$|[\s.,;)])", lines[0]) is not None
+            and not findings_all_other(lines)
+            and has_must_fixes(lines))
+
+
+def fetch_comment_pages(pr):
     response = subprocess.run(
         ["gh", "api", "--hostname", "github.com", "--paginate", "--slurp",
          f"repos/Scribie/heydonna-app/issues/{pr}/comments?per_page=100"],
         check=True, capture_output=True, timeout=12,
     )
-    return read_receipts(stage, json.loads(response.stdout))
+    return json.loads(response.stdout)
 
 
 def is_debug_brief(brief):
@@ -406,7 +470,8 @@ def round_counts(stage, receipts, reservations, now=None):
     return occupied, len(tokens), len(reserved)
 
 
-GRANT_LINE = re.compile(r"^CTO_GRANT: pr=([1-9][0-9]*) head=([0-9a-f]{40}) ts=([0-9]{10}\.[0-9]{6})$")
+SLACK_TS = r"[0-9]{10}\.[0-9]{6}"
+GRANT_LINE = re.compile(rf"^CTO_GRANT: pr=([1-9][0-9]*) head=([0-9a-f]{{40}}) ts=({SLACK_TS})(?: thread=({SLACK_TS}))?$")
 CODE_GO_LINE = re.compile(rf"GO #([1-9][0-9]*) ({SHA}) code")
 GRANT_CHANNEL = "C0ALZJHGE49"
 GRANT_AUTHOR = "U0BNFGX2UAX"
@@ -419,12 +484,29 @@ def parse_grant(brief, pr):
     match = GRANT_LINE.fullmatch(lines[0]) if len(lines) == 1 else None
     if not match or int(match[1]) != pr:
         raise ValueError("grant_malformed_or_wrong_pr")
-    return match[2], match[3]
+    return match.groups()[1:] if match[4] else (match[2], match[3])
 
 
-def slack_grant_message(pr, ts):
-    # Use the same user token as the PM's slack-read.py search helper. Search is
-    # needed because the supplied timestamp may be a reply, not a thread root.
+def thread_grant_message(token, ts, thread):
+    # Slack returns replies in ascending order; start at the desired reply (inclusive).
+    query = urlencode({"channel": GRANT_CHANNEL, "ts": thread, "oldest": ts, "inclusive": "true"})
+    request = Request("https://slack.com/api/conversations.replies?" + query,
+                      headers={"Authorization": "Bearer " + token})
+    try:
+        with urlopen(request, timeout=5) as response:
+            result = json.load(response)
+    except (OSError, ValueError):
+        return None  # A bad/missing hint or unavailable replies API must not disable the old lookup.
+    messages = result.get("messages") if isinstance(result, dict) and result.get("ok") is True else None
+    for message in messages if isinstance(messages, list) else ():
+        if isinstance(message, dict) and message.get("ts") == ts:
+            # replies was restricted to GRANT_CHANNEL; unlike search, it doesn't attach channel metadata.
+            return {**message, "channel": {"id": GRANT_CHANNEL}}
+    return None
+
+
+def slack_grant_message(pr, ts, thread=None):
+    # Use the same user token for both lookups; unindexed replies are visible in their thread.
     env_path = Path.home() / "Downloads/projects/heydonna-app/.env.local"
     token = None
     for line in env_path.read_text(encoding="utf-8").splitlines():
@@ -433,6 +515,10 @@ def slack_grant_message(pr, ts):
             break
     if not token:
         raise ValueError("slack_token_unavailable")
+    if thread:
+        message = thread_grant_message(token, ts, thread)
+        if message is not None:
+            return message
     for page in range(1, 21):
         query = urlencode({"query": f'in:heydonna-dev "#{pr}"', "count": 100, "page": page})
         request = Request("https://slack.com/api/search.messages?" + query,
@@ -456,10 +542,10 @@ def slack_grant_message(pr, ts):
 
 
 def verify_grant(pr, stage, grant):
-    head, ts = grant
+    head, ts, *thread = grant
     if stage != "code" and live_head(pr) != head:
         raise ValueError("head_mismatch")
-    message = slack_grant_message(pr, ts)
+    message = slack_grant_message(pr, ts, *thread)
     channel = message.get("channel")
     text = message.get("text")
     if not isinstance(channel, dict) or channel.get("id") != GRANT_CHANNEL:
@@ -512,7 +598,7 @@ def grant_consumed(conn, pr, ts):
     return False
 
 
-def check(conn, stage, pr, reserve, debug=False, environ=None, grant=None):
+def check(conn, stage, pr, reserve, debug=False, environ=None, grant=None, scope=None):
     now = time.time()
     key = (pr, stage)
     label = f"stage={stage} pr={pr}"
@@ -534,7 +620,8 @@ def check(conn, stage, pr, reserve, debug=False, environ=None, grant=None):
     try:
         # The transaction spans lookup, decision and reservation: another launcher
         # cannot reuse this snapshot while we're claiming a slot.
-        current = fetch_receipts(stage, pr)
+        pages = fetch_comment_pages(pr)
+        current = read_receipts(stage, pages)
     except (OSError, subprocess.SubprocessError, ValueError):
         return 76, f"REVIEW_CAP_UNKNOWN {label} reason=github_history_unavailable", ""
     receipts = merge_receipts(receipts, current)
@@ -546,24 +633,23 @@ def check(conn, stage, pr, reserve, debug=False, environ=None, grant=None):
     token = ""
     # Per-stage caps: all stages 2 rounds (Rajiv C0ALZJHGE49 thread 1796064272.166239, ts 1796232818.684269).
     cap = STAGE_CAPS.get(stage, 2)
-    if occupied >= cap and stage == "qa" and debug:
+    custody = {}
+    if occupied < cap:
+        rc, note = 0, f"REVIEW_CAP_OK {summary} round={occupied + 1}"
+    elif stage == "qa" and debug:
         # MODE: DEBUG never posts a verdict, so it takes no reservation and gets no receipt token.
         rc, note = 0, f"REVIEW_CAP_DEBUG_ALLOWED {label} revise_rounds={occupied}"
-    elif occupied >= cap and grant:
+    elif grant:
         rc, note = 0, f"CTO_GRANT_OK {summary} round={occupied + 1}"
-        if reserve:
-            token = uuid.uuid4().hex
-            entry = new_reservation(token, os.environ if environ is None else environ, now)
-            entry["cto_ts"] = grant[1]
-            reservations.append(entry)
-    elif occupied >= cap:
-        rc, note = 76, f"REVIEW_CAP_{cap} {summary}"
+        custody["cto_ts"] = grant[1]
+    elif stage == "12b" and scope and eligible_scoped_delta(pages, reservations, scope):
+        rc, note = 0, f"REVIEW_CAP_SCOPED_DELTA_OK {summary} round={occupied + 1} revise_comment={scope}"
+        custody["scoped_delta_of"] = scope
     else:
-        rc = 0
-        note = f"REVIEW_CAP_OK {summary} round={occupied + 1}"
-        if reserve:
-            token = uuid.uuid4().hex
-            reservations.append(new_reservation(token, os.environ if environ is None else environ, now))
+        rc, note = 76, f"REVIEW_CAP_{cap} {summary}"
+    if reserve and rc == 0 and (occupied < cap or custody):
+        token = uuid.uuid4().hex
+        reservations.append({**new_reservation(token, os.environ if environ is None else environ, now), **custody})
     if reserve:
         conn.execute("INSERT OR REPLACE INTO rounds VALUES (?, ?, ?, ?)",
                      (*key, json.dumps(receipts), json.dumps(reservations)))
@@ -781,7 +867,8 @@ def main(mode, agent_type, brief_path, *flags):
             conn.execute("BEGIN IMMEDIATE")
         elif database.exists():
             conn = sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)
-        rc, note, token = check(conn, stage, pr, reserve, is_debug_brief(brief), grant=grant)
+        scope = scoped_delta_comment(brief, pr) if stage == "12b" else None
+        rc, note, token = check(conn, stage, pr, reserve, is_debug_brief(brief), grant=grant, scope=scope)
         print(f"proxy-agent: {note}", file=sys.stderr)
         if token and inprocess_reserve(os.environ):
             print(f"proxy-agent: IN_PROCESS_RECEIPT stage={stage} pr={pr} end the posted verdict with this exact line so it pairs "
