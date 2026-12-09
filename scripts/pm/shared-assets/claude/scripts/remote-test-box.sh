@@ -415,7 +415,7 @@ pool_kind_set() {  # $1 test|browser
           # Pre-edit backup: remote-test-box.sh.bak-20261204-tpool12.
           # 12 -> 18: Rajiv D0BPG55FG72 thread 1796480113.813239, ts 1796485778.186999 "buy cx33 now" (2026-12-05); CTO packet C0ALZJHGE49
           # ts 1796486007.275969. +6 cx33 test boxes (13..18), cx33 only (S174), no fallback. Pre-edit backup: remote-test-box.sh.bak-20261205-tpool18.
-          POOL_SIZE="${RTB_TPOOL_SIZE:-16}"; POOL_IMAGE_LABEL="rtb-tpool-image"; QA_TOOLS_PIN="";;
+          POOL_SIZE="${RTB_TPOOL_SIZE:-20}"; POOL_IMAGE_LABEL="rtb-tpool-image"; QA_TOOLS_PIN="";;
     browser) POOL_DIR="$RTB_STATE/pool"; POOL_ROLE="${RTB_POOL_ROLE:-remote-test-pool}"; POOL_TYPE="cx43"; POOL_PREFIX="rtb-pool"
           # 8: Rajiv D0AMF0XE6TS thread 1793252228.425639, ts 1793287111.575689; 12: Rajiv D0AMF0XE6TS thread
           # 1793292928.581809, ts 1793294841.843409 "add more cx43 capacity instead"; 8 again (test 8->12, browser 12->8):
