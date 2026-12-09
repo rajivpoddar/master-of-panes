@@ -62,13 +62,12 @@
 #   bootstrap + the cx33 CI profile overlay; `down`/expiry/idle release run the browser pool's normal reset (failed reset ->
 #   quarantine exactly as for browser leases). Any lock/ledger error keeps queueing. RTB_BORROW=0 disables.
 #   Pool is skipped (ephemeral as before) for: owners qa-* (browser/QA lanes copy secrets), RTB_QA_HEAD, RTB_EPHEMERAL=1,
-#   --no-pool, or --type other than cx43. remote-browser-box.sh therefore stays ephemeral.
+#   --no-pool, or --type other than the selected pool type. remote-browser-box.sh therefore stays ephemeral.
 #   Servers are created ONLY as cx43 (browser) or cx33 (test) (Rajiv 2026-11-30, ts 1796008288.334269 / 1796008468.827909):
-#   ccx33, cpx41, cx53 and every other type are BANNED (SERVER_TYPE_BANNED, refused before any provider call). No type
-#   fallback and no location fallback: a rejected placement is refused (POOL_CREATE_REFUSED / TYPE_UNAVAILABLE); requests that
-#   cannot get a box wait in the pool queue and preempt strictly lower-priority leases. Legacy ccx33/cpx41/cx53 pool members
-#   stay replaceable (identity validation only).
-#   Ephemeral placement is one attempt: the requested type in RTB_CREATE_LOCATION (default hel1). --no-fallback is now a no-op alias.
+#   ccx33, cpx41, cx53 and every other type are BANNED. Same-type placement retries hel1, fsn1, nbg1 in order, and only
+#   after an explicit resource_unavailable (Rajiv ts 1796793633.347029). There is no type fallback. Requests that cannot get
+#   a box wait in the pool queue and may preempt strictly lower-priority leases. Legacy ccx33/cpx41/cx53 pool members stay
+#   replaceable (identity validation only). --no-fallback still disallows overflow from a pool lease; it does not pin a location.
 #
 # Credentials (never printed; no Mac gh token, .env.local or prod secret ever reaches a box):
 #   - hcloud: the Mac's existing hcloud context ("heydonna", ~/.config/hcloud/cli.toml).
@@ -87,7 +86,7 @@
 # Whole body is main(): bash parses it in full before running, so a mid-run edit of this file cannot corrupt a live run.
 main() {
 set -uo pipefail
-RTB_CREATE_LOCATION="${RTB_CREATE_LOCATION:-hel1}"   # single create location; defined before any use (set -u)
+POOL_LOCATIONS=(hel1 fsn1 nbg1)  # fixed Hetzner EU order for pool and ephemeral creates
 
 # ---------------- custody-inspect (CTO C0ALZJHGE49 thread 1793638735.169419: ts 1793640053.588879, 1793640593.460809,
 # 1793640809.477719, 1793641129.643699) ----------------
@@ -1221,12 +1220,10 @@ assert f.get("id"), "missing firewall id"
 
 # POOL TYPES (Rajiv D0AMF0XE6TS thread 1796007037.323359, ts 1796008288.334269 / 1796008085.082029, 2026-11-30:
 # "remote test boxes are supposed to be cx33 and remote browser boxes cx43"; "cpx boxes are very costly"; ccx33 pool-01 was
-# created by the old type fallback on 26 Nov; correction ts 1796008468.827909: no fallback at all, preempt instead). A pool box
-# is created ONLY as POOL_TYPE (browser cx43, test cx33), in ONE location. When that placement is rejected the create is refused
-# (POOL_CREATE_REFUSED); a pool NEVER upsizes, switches family or tries another location. The slot stays empty and waiting
+# created by the old type fallback on 26 Nov; correction ts 1796008468.827909: never fall back to another type). A pool box
+# is created ONLY as POOL_TYPE (browser cx43, test cx33). If all allowed locations reject it, the slot stays empty and waiting
 # requests use the existing preemption path against strictly lower-priority leases.
 pool_create_types() { printf '%s\n' "$POOL_TYPE"; }
-POOL_LOCATIONS="$RTB_CREATE_LOCATION"
 # VALIDATION ONLY (never used to create): types an EXISTING member may legitimately have, so a legacy ccx33/cpx41/cx53 member
 # (created by the retired type fallback) can still be identity-checked, replaced or retired. Replacements are POOL_TYPE.
 pool_member_types() {
@@ -1292,7 +1289,7 @@ HOSTKEYEOF
   for create_type in $types; do
     # Hard ban: only the pool's own type (cx43 browser / cx33 test) may ever be created, before any pending record or provider call.
     if [ "$create_type" != "$POOL_TYPE" ] || ! rtb_create_type_guard "$create_type"; then ok=2; log "pool: slot $nn create refused: type $create_type is not the pool type $POOL_TYPE"; break; fi
-    for loc in $POOL_LOCATIONS; do
+    for loc in "${POOL_LOCATIONS[@]}"; do
       attempt=$((attempt+1))
       lease create-pending "$nn" "$name" "$image" "$loc" "$attempt" "$hostpub" "$$" \
         || { prc=$?; ok=2; log "pool: slot $nn has an unreconciled pending create (rc=$prc); no create (run pool-pending)"; break 2; }
@@ -1301,7 +1298,7 @@ HOSTKEYEOF
           --label "project=heydonna" --label "image=$image" --label "location=$loc" >/dev/null 2>"$hostkeydir/err"; then
         lease create-outcome "$nn" "$name" created "$create_type $loc" || log "pool: WARNING create-outcome record failed for $name (record stays dispatching)"
         ok=1; break 2; fi
-      if grep -qE '\(resource_unavailable[,)]' "$hostkeydir/err"; then
+      if rtb_placement_rejected "$hostkeydir/err"; then
         lease create-outcome "$nn" "$name" rejected "$create_type $loc resource_unavailable" || { ok=2; break 2; }
         log "pool create $create_type in $loc definitely rejected: $(head -c 200 "$hostkeydir/err")"; continue
       fi
@@ -1311,7 +1308,7 @@ HOSTKEYEOF
     done
   done
   # ok=0: every location definitely rejected the (only allowed) type. Typed refusal, no upsizing, no other family.
-  [ "$ok" != 0 ] || log "POOL_CREATE_REFUSED type=$types kind=$POOL_KIND slot=$nn reason=no_capacity location=$POOL_LOCATIONS policy=no_type_or_location_fallback; slot stays empty, waiting requests preempt lower-priority leases"
+  [ "$ok" != 0 ] || log "POOL_CREATE_REFUSED type=$types kind=$POOL_KIND slot=$nn reason=no_capacity locations=${POOL_LOCATIONS[*]} policy=no_type_fallback; slot stays empty, waiting requests preempt lower-priority leases"
   if [ "$ok" != 1 ] && [ -n "${name:-}" ]; then
     pool_stuck_alert "$name" create_failed "provider create failed ($(head -c 140 "$hostkeydir/err" 2>/dev/null | tr '\n' ' '))"
   fi
@@ -1422,21 +1419,12 @@ pool_finish_orphans() {
     fi
   done
 }
-# One Alerts line when a pool box needs a human. Same box+state is silent for an hour.
+# One Alerts line per box+state per hour, except create_failed which is pool-wide: retries get new box names.
 # Top-level C0ALZJHGE49 via the existing alerts poster (SLACK_SEND_AS=alerts). No thread reply.
 # Fixture state (RTB_STATE other than the live cache) does not post unless RTB_ALERT_POST is set.
 pool_stuck_alert() {  # $1 box  $2 state  $3 reason
-  local b="$1" st="$2" why="$3" dir f now last post
+  local b="$1" st="$2" why="$3" dir key post
   [ -n "$b" ] && [ -n "$st" ] || return 0
-  dir="$POOL_DIR/stuck-alerts"
-  mkdir -p "$dir" 2>/dev/null && chmod 700 "$dir" 2>/dev/null || return 0
-  f="$dir/${b}.${st}"
-  now=$(date +%s)
-  if [ -f "$f" ]; then
-    last=$(cat "$f" 2>/dev/null || echo 0)
-    [ "$((now - ${last:-0}))" -lt 3600 ] && return 0
-  fi
-  printf '%s\n' "$now" >"$f" || return 0
   if [ -n "${RTB_ALERT_POST:-}" ]; then
     post="$RTB_ALERT_POST"
   elif [ "$RTB_STATE" = "${HOME}/.cache/rtb-state" ]; then
@@ -1444,6 +1432,23 @@ pool_stuck_alert() {  # $1 box  $2 state  $3 reason
   else
     return 0
   fi
+  dir="$POOL_DIR/stuck-alerts"
+  mkdir -p "$dir" 2>/dev/null && chmod 700 "$dir" 2>/dev/null || return 0
+  key="${b}.${st}"
+  [ "$st" != create_failed ] || key="${POOL_KIND}.create_failed"
+  # Claim before posting, even on delivery failure. Concurrent callers lock the same timestamp file.
+  python3 -I - "$dir/$key" "$(date +%s)" <<'ALERTCLAIM' || return 0
+import fcntl, os, sys
+with os.fdopen(os.open(sys.argv[1], os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600), "r+") as stamp:
+    fcntl.flock(stamp, fcntl.LOCK_EX)
+    now = int(sys.argv[2])
+    last = stamp.read().strip()
+    if last and now - int(last) < 3600:
+        sys.exit(1)
+    stamp.seek(0)
+    stamp.write(f"{now}\n")
+    stamp.truncate()
+ALERTCLAIM
   rtb_alert_send "$post" "RTB stuck: box=$b pool=$POOL_KIND state=$st reason=$why" \
     || log "pool: stuck alert for $b ($st) not delivered"
 }
@@ -2149,16 +2154,15 @@ RTBDEPS
 # SERVER TYPE BAN (Rajiv D0AMF0XE6TS thread 1796007037.323359, ts 1796008468.827909, 2026-11-30: "Remove the ccx33/cpx41/cx53
 # fallback. instead pre-empt a low priority remote box instead. ban ccx33, cpx41 and cx53 as well. we do not need fallbacks with
 # preemption."). This script creates a server ONLY as cx43 (browser/QA) or cx33 (test); ccx*, cpx*, cx53 and every other type are
-# BANNED and refused before any provider call. There is no type fallback and no location fallback: when the one allowed
-# placement is rejected the create is refused (a request that cannot get a box waits in the pool queue and may PREEMPT a strictly
-# lower-priority lease through the existing preempt path; it never upsizes or switches family).
+# BANNED and refused before any create call. A definite placement rejection may retry the same type in the next EU location;
+# it never upsizes or switches family.
 rtb_create_type_guard() { # $1 type; rc 0 allowed, rc 1 banned (logged)
   case "${1:-}" in cx43|cx33) return 0;; esac
   log "SERVER_TYPE_BANNED type=${1:-<empty>}: only cx43 (browser) and cx33 (test) may be created; ccx33, cpx* and cx53 are banned; no create attempted"
   return 1
 }
 rtb_placement_rejected() { # $1 stderr file. Definite "not created".
-  grep -qE '\(resource_unavailable[,)]|error during placement|unsupported location' "$1"
+  grep -qE '\(resource_unavailable[,)]' "$1"
 }
 # RTB_FALLBACK_GATE_END
 
@@ -2272,7 +2276,7 @@ cmd_up() (
     [ $prc = 3 ] || exit $prc
     log "EPHEMERAL_ALLOWED: --allow-ephemeral passed and the pool is full; creating an ephemeral box (owner=$owner)"
   else
-    pool_kind_set browser; [ "$type_explicit" = 1 ] || type=cx43   # ephemeral reservations live in the original ledger
+    pool_kind_set browser   # ephemeral reservations live in the original ledger; retain the selected server type
     local eo; eo=$(owner_inv_file "$owner")
     local out rc; out=$(lease acquire2 "$owner" "$(ttl_seconds "$ttl")" "$pn" "$eo" "$$" - --allow-ephemeral --no-pool); rc=$?
     [ "$eo" = - ] || /bin/rm -f "$eo"
@@ -2288,7 +2292,9 @@ cmd_up() (
     lease eph-resolve "$POOL_RESID" "$1" >/dev/null 2>&1; POOL_RESID=""; }
   [ "$(count_boxes)" -lt "$CAP" ] || { release_resv dropped; die "cap reached ($CAP concurrent boxes, or inventory unknown): $(all_box_names)"; }
   local ownerslug; ownerslug="$(label_safe "$owner" | tr 'A-Z_.' 'a-z--' | cut -c1-20)"
-  local name="" created=0 prov="" image="" loc err hostkeydir="" hostpub=""
+  local name="" prov="" image="" loc hostpub=""
+  # The EXIT trap can run after cmd_up's locals are gone (macOS Bash 3.2). These are scoped to its subshell.
+  created=0 hostkeydir=""
   err=$(mktemp /tmp/rtb-create.XXXXXXXX) || die "cannot create provisioning log"
   cleanup_hostkey() {
     # Guarded cleanup of our generated secrets, not caller-supplied paths. Do not keep private keys in Trash.
@@ -2338,23 +2344,17 @@ config["write_files"] = [{"path": "/etc/ssh/sshd_config.d/00-hardening.conf", "p
 (p / "cloud-init.yaml").write_text("#cloud-config\n" + json.dumps(config) + "\n")
 HOSTKEYEOF
     # RTB_EPHEMERAL_PLACE_LOOP_START
-    # ONE placement: the requested type in RTB_CREATE_LOCATION. No type fallback, no location fallback, no QA overflow upsize
-    # (2026-11-30). A definite rejection or an unknown outcome ends the attempt; unknown keeps the reservation (creating=1).
-    local requested_type="$type" t="" placements="" placement_log=""
     rtb_create_type_guard "$type" || die "SERVER_TYPE_BANNED type=$type"
-    placements="$type $RTB_CREATE_LOCATION"$'\n'
-    while read -r t loc placement_log; do
-      [ -n "$t" ] || continue
-      rtb_create_type_guard "$t" || { creating=0; break; }
-      lease eph-name "$POOL_RESID" "$name" >/dev/null 2>&1; creating=1
-      if hcloud server create ${firewall_args[@]+"${firewall_args[@]}"} --name "$name" --type "$t" --image "$image" --location "$loc" --ssh-key heydonna-ci-deploy \
+    lease eph-name "$POOL_RESID" "$name" >/dev/null 2>&1 || die "ephemeral create identity not recorded; no create"
+    for loc in "${POOL_LOCATIONS[@]}"; do
+      creating=1
+      if hcloud server create ${firewall_args[@]+"${firewall_args[@]}"} --name "$name" --type "$type" --image "$image" --location "$loc" --ssh-key heydonna-ci-deploy \
           --user-data-from-file "$hostkeydir/cloud-init.yaml" --without-ipv6 --label "role=$ROLE" --label "owner=$(label_safe "$owner")" --label "branch=$(label_safe "$branch")" \
-          --label "pr=${pr:-none}" --label "expires_at=$exp" --label "project=heydonna" --label "location=$loc" >/dev/null 2>"$err"; then created=1; creating=0; prov=hetzner; type="$t"; break; fi
-      # Single-attempt rule: only a definite placement rejection is "not created". Anything else STOPS with creating=1: the
-      # reservation (name recorded by eph-name before dispatch) stays consumed capacity; no recreate.
-      if rtb_placement_rejected "$err"; then creating=0; log "create $t in $loc definitely rejected ($(head -c 300 "$err" | tr '\n' ' ')); no fallback type or location is tried"; break; fi
-      log "create $t $name in $loc outcome UNKNOWN ($(head -c 300 "$err" | tr '\n' ' ')); STOP: reservation keeps $name counted"; break
-    done <<<"$placements"
+          --label "pr=${pr:-none}" --label "expires_at=$exp" --label "project=heydonna" --label "location=$loc" >/dev/null 2>"$err"; then created=1; creating=0; prov=hetzner; break; fi
+      # Anything other than a definite rejection leaves the named reservation counted; do not dispatch elsewhere.
+      if rtb_placement_rejected "$err"; then creating=0; log "create $type in $loc definitely rejected ($(head -c 300 "$err" | tr '\n' ' '))"; continue; fi
+      log "create $type $name in $loc outcome UNKNOWN ($(head -c 300 "$err" | tr '\n' ' ')); STOP: reservation keeps $name counted"; break
+    done
     # RTB_EPHEMERAL_PLACE_LOOP_END
   fi
   cleanup_hostkey  # Delete both private key and user-data immediately after the create API returns.
@@ -2362,7 +2362,7 @@ HOSTKEYEOF
   if [ "$created" != 1 ]; then
     [ "$no_fallback" = 0 ] || die "requested_type_unavailable_no_fallback type=$type"
     [ "$creating" = 0 ] || die "TYPE_UNAVAILABLE type=$type: create outcome UNKNOWN; reservation retained"
-    die "TYPE_UNAVAILABLE type=$type location=$RTB_CREATE_LOCATION: provider rejected the only allowed placement; no other type or location is created (wait in the pool queue or preempt a lower-priority lease)"
+    die "TYPE_UNAVAILABLE type=$type locations=${POOL_LOCATIONS[*]}: provider rejected all allowed placements; no other type is created (wait in the pool queue or preempt a lower-priority lease)"
   fi
   # RTB_EPHEMERAL_PLACE_FAIL_END
   fail() { cmd_down "$name" >/dev/null 2>&1; die "$1 (cleanup attempted for box $name)"; }
@@ -2378,7 +2378,7 @@ HOSTKEYEOF
     for i in $(seq 1 60); do ssh ${SSHO[@]+"${SSHO[@]}"} "root@$ip" true 2>"$err" && break; [ "$i" = 6 ] && hc server reset-password "$name" >/dev/null 2>&1; sleep 5; [ "$i" = 60 ] && fail "pinned SSH never came up; snapshot may not apply cloud-init ssh_keys: $(tail -c 400 "$err")"; done
     log "ssh up with provisioned host key; waiting for cloud-init"
     rssh "$name" 'cloud-init status --wait' || fail "runner snapshot cloud-init failed; refusing unverified fallback"
-    if [ "$type" = cx33 ] || [ "${requested_type:-}" = cx33 ]; then
+    if [ "$type" = cx33 ]; then
       printf '%s\n' "$CX33_PROFILE" | rssh "$name" 'umask 022; cat > /etc/rtb-box-profile' || fail "cx33 profile write failed"
       log "cx33 profile: NODE heap 6144 MB (CI max), vitest 2 workers (CI) type=$type"
     fi
