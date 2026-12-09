@@ -2,6 +2,7 @@
 """Focused host-safe tests of the candidate RTB orphan probe and runner wiring."""
 import contextlib
 import io
+import importlib.util
 import json
 import pathlib
 import subprocess
@@ -65,6 +66,24 @@ class ProbeTests(unittest.TestCase):
         self.assertNotIn('orphan_dev_server', self.probe())
         (self.jobs / 'a.json').write_text('{}')
         self.assertNotIn('orphan_dev_server', self.probe())
+
+class FormatterSeamTests(unittest.TestCase):
+    def test_real_job_busy_formatter_reaches_watchdog_with_matching_generation_only(self):
+        shell = (SCRIPTS / 'remote-test-box.sh').read_text()
+        case = shell.split('  job-busy) [ "$#" = 2 ]', 1)[1].split('    case "$jb_out" in\n', 1)[1].split('\n    esac;;', 1)[0]
+        spec = importlib.util.spec_from_file_location('watch', SCRIPTS / 'rtb-pool-watch.py')
+        watch = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(watch)
+        raw = 'BUSY 1 box_gen=42 scopes=1 comms=next-server oldest_s=99 orphan_dev_server'
+        for actual_gen, expected in [('42', 'ORPHAN_DEV_SERVER'), ('43', 'BUSY')]:
+            with self.subTest(actual_gen=actual_gen):
+                result = subprocess.run(['bash', '-c', 'jb_out=$1; set -- box "$2"; case "$jb_out" in\n' + case + '\nesac',
+                                         'formatter', raw.replace('box_gen=42', 'box_gen=' + actual_gen), '42'],
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, 1)
+                with mock.patch.object(watch.subprocess, 'run', return_value=result):
+                    self.assertEqual(watch.box_probe('box', 42), expected)
+
 
 class RunnerTests(unittest.TestCase):
     def test_exit_cleanup_stops_preflight_group(self):

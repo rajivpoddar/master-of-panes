@@ -1505,7 +1505,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-proxy-launcher",
-      "sha256": "d8153e5bb2929b199444ef7307a4107745a3588a719a94fc3c514f951f8bebad",
+      "sha256": "cc4df2b7517846fe95b5f63b892eaae3b2a457c4cca622e1e5798e60c00b14a9",
       "source_path": "claude/scripts/rtb-pool-watch.py"
     },
     {
@@ -1739,7 +1739,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-proxy-launcher",
-      "sha256": "a4c4f72a0c9199c0de17d3b9660c5d41b00f16dcf31b265220f306ec875d3cd1",
+      "sha256": "f32d4092a70590f1fc342fabcaee2d2cc495067288c60900faa2916c187a2a34",
       "source_path": "claude/scripts/tests/test_rtb_pool_watch.py"
     },
     {

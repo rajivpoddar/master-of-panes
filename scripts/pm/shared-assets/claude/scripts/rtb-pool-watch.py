@@ -317,7 +317,11 @@ def box_probe(box, gen):
     if r.returncode == 0 and first == "IDLE":
         return "IDLE"
     if r.returncode == 1 and first == "BUSY":
-        if r.stdout.split()[-1:] == ["orphan_dev_server"]:
+        tokens = r.stdout.split()
+        box_gens = [t for t in tokens if t.startswith("box_gen=")]
+        lease_gens = [t for t in tokens if t.startswith("lease_gen=")]
+        if (tokens.count("orphan_dev_server") == 1 and box_gens == [f"box_gen={gen}"]
+                and lease_gens == [f"lease_gen={gen}"]):
             return "ORPHAN_DEV_SERVER"
         return "BUSY"
     return "UNKNOWN"

@@ -255,7 +255,7 @@ class QaSpecOwnerDead(unittest.TestCase):
         self.assertEqual((r.returncode, r.stdout.split()[0]), (1, "LIVE"), r.stdout)
 
     def test_stale_dead_ticket_with_proven_orphan_dev_server_is_dead(self):
-        self.p.env.update(STUB_PROBE_OUT="BUSY 1 box_gen=1246 orphan_dev_server", STUB_PROBE_RC="1")
+        self.p.env.update(STUB_PROBE_OUT="BUSY 1 box_gen=1246 orphan_dev_server lease_gen=1246", STUB_PROBE_RC="1")
         r = self.run_od()
         self.assertEqual((r.returncode, r.stdout.split()[0]), (0, "DEAD"), r.stdout)
         self.assertIn("orphan_dev_server", r.stdout)
