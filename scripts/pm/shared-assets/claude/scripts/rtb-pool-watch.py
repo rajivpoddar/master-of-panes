@@ -317,6 +317,8 @@ def box_probe(box, gen):
     if r.returncode == 0 and first == "IDLE":
         return "IDLE"
     if r.returncode == 1 and first == "BUSY":
+        if r.stdout.split()[-1:] == ["orphan_dev_server"]:
+            return "ORPHAN_DEV_SERVER"
         return "BUSY"
     return "UNKNOWN"
 
@@ -346,6 +348,12 @@ def qa_spec_owner_dead(l, owner, box):
     if seen == "BUSY":
         print(f"LIVE {owner} on-box job still running (box probe BUSY)")
         return 1
+    if seen == "ORPHAN_DEV_SERVER":
+        if age <= 600:
+            print(f"LIVE {owner} keepalive_age_s={age} is not older than 10 minutes")
+            return 1
+        print(f"DEAD {owner} local_procs=0 keepalive_age_s={age} orphan_dev_server")
+        return 0
     if seen != "IDLE":
         print(f"UNKNOWN {owner} box probe unavailable")
         return 2

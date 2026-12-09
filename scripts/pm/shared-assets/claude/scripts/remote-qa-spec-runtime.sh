@@ -92,9 +92,14 @@ leg_verdict() {
 # LEG_VERDICT_END
 qa_config() ( unset NODE_OPTIONS; export CONVEX_DEPLOY_KEY="$CONVEX_ADMIN_KEY"; node "$qa/config.cjs" "$1" "$qa/config.json" "$qa/config-before.json" )
 
+preflight_pgid=
+stop_preflight_group() {
+  [ -z "$preflight_pgid" ] || { kill -TERM -- "-$preflight_pgid" 2>/dev/null || true; preflight_pgid=; }
+}
 cleanup() {
   local rc=$?
   trap - EXIT; set +e
+  stop_preflight_group
   if [ -f "$qa/config-before.json" ] && [ ! -f "$qa/config-restored" ]; then
     qa_config restore >"$out/restore-config.log" 2>&1; r=$?; echo "$r" >"$out/restore-config.rc"
     [ "$r" = 0 ] && touch "$qa/config-restored" || rc=1
@@ -299,8 +304,11 @@ for leg in ${legs//,/ }; do
     grep -qE "^\s*trace: 'on'," playwright.config.ts || { echo 'TRACE_PATCH_FAILED'; cp "$qa/playwright.config.ts.orig" playwright.config.ts; lane_rc=1; break; }
   fi
   echo "=== $tag start $(date -u +%FT%TZ) spec_sha256=$during_sha"
-  env -u CONVEX_DEPLOY_KEY bash scripts/e2e/local-repro-preflight.sh "${args[@]}" >"$ld/preflight.log" 2>&1
+  setsid env -u CONVEX_DEPLOY_KEY bash scripts/e2e/local-repro-preflight.sh "${args[@]}" >"$ld/preflight.log" 2>&1 &
+  preflight_pgid=$!
+  wait "$preflight_pgid"
   rc=$?
+  stop_preflight_group
   echo "=== $tag rc=$rc"
   if [ "$trace" = yes ]; then
     cp "$qa/playwright.config.ts.orig" playwright.config.ts

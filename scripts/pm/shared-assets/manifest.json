@@ -1451,7 +1451,7 @@
       "dependency_status": "closed",
       "mode": 493,
       "ownership_class": "shared-claude-qa-tooling",
-      "sha256": "0a5d7c8f772e0dcb087a0e7b22ea537a4703c033ec6fe773f41fcef6376b6a9e",
+      "sha256": "3aec734eb4289d1af948f713387d1334594d16a43f20d24a8dcdb6f0e50e13bb",
       "source_path": "claude/scripts/remote-qa-spec-runtime.sh"
     },
     {
@@ -1478,7 +1478,7 @@
       "dependency_status": "closed",
       "mode": 493,
       "ownership_class": "shared-claude-qa-tooling",
-      "sha256": "6a2d7938999e72e368b7e3e8b01ef338fee688f261784ae8c64ffb12ebcc019e",
+      "sha256": "1b2f49266f34371ace7a09ab4d910b830225f4b10d5e22dcc456080b7c3a0085",
       "source_path": "claude/scripts/remote-test-box.sh"
     },
     {
@@ -1505,7 +1505,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-proxy-launcher",
-      "sha256": "2917f48700029826aa42eac169aa06f65a3be4f1680f023db4b21825b8cdfd57",
+      "sha256": "d8153e5bb2929b199444ef7307a4107745a3588a719a94fc3c514f951f8bebad",
       "source_path": "claude/scripts/rtb-pool-watch.py"
     },
     {
@@ -1739,7 +1739,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-proxy-launcher",
-      "sha256": "6be402bca73c537a94cd750bbccd9de4e3132c5e455c62afa2f030bc13e035dd",
+      "sha256": "a4c4f72a0c9199c0de17d3b9660c5d41b00f16dcf31b265220f306ec875d3cd1",
       "source_path": "claude/scripts/tests/test_rtb_pool_watch.py"
     },
     {

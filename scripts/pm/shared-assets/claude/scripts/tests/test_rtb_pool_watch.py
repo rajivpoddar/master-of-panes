@@ -254,6 +254,17 @@ class QaSpecOwnerDead(unittest.TestCase):
         r = self.run_od()
         self.assertEqual((r.returncode, r.stdout.split()[0]), (1, "LIVE"), r.stdout)
 
+    def test_stale_dead_ticket_with_proven_orphan_dev_server_is_dead(self):
+        self.p.env.update(STUB_PROBE_OUT="BUSY 1 box_gen=1246 orphan_dev_server", STUB_PROBE_RC="1")
+        r = self.run_od()
+        self.assertEqual((r.returncode, r.stdout.split()[0]), (0, "DEAD"), r.stdout)
+        self.assertIn("orphan_dev_server", r.stdout)
+        self.put(last_keepalive=NOW - 120, last_cmd=NOW - 60)
+        self.assertEqual(self.run_od().returncode, 1)
+        self.p.env['RTB_WATCH_KEEPALIVE_S'] = '10'
+        self.put(last_keepalive=NOW - 600, last_cmd=NOW - 601)
+        self.assertEqual(self.run_od().returncode, 1)
+
     def test_unusable_probe_or_pgrep_is_unknown_never_dead(self):
         for env in (dict(STUB_PROBE_OUT="", STUB_PROBE_RC="3"), dict(STUB_PROBE_OUT="IDLE 1246", STUB_PROBE_RC="1"),
                     dict(STUB_PROBE_OUT="garbage", STUB_PROBE_RC="0"), dict(RTB_BOX_PROBE="/nonexistent/probe"),

@@ -836,7 +836,7 @@ JOBPROBEEOF
 # Read-only whole-box job probe for `job-busy`: counts processes in every rtb.slice scope. Discovery failure is UNKNOWN, never zero.
 job_busy_script() {
   cat <<'JOBBUSYEOF'
-import os, pathlib, re, sys
+import json, os, pathlib, re, sys, time
 try:
     root = pathlib.Path('/sys/fs/cgroup')
     base = root / 'rtb.slice'
@@ -865,7 +865,38 @@ try:
     except OSError:
         gen = '0'
     gen = gen if re.fullmatch(r'[A-Za-z0-9_-]{1,32}', gen) else '?'  # fence tokens look like F<n> / R<n>; context only, never a decision
-    print(('BUSY ' if n else 'IDLE ') + str(n) + ' box_gen=' + gen + ' scopes=' + str(len(scopes)) + ' comms=' + (','.join(sorted(comms)[:6]) or '-') + ' oldest_s=' + str(oldest))
+    # This annotation is advisory to owner-dead only; job-busy remains BUSY to every other caller.
+    orphan = False
+    if n and len(sys.argv) == 2 and gen == sys.argv[1]:
+        try:
+            assert all(p.name.startswith('rtb-g' + gen + '-') for p in scopes)
+            jobs = pathlib.Path('/var/lib/rtb/jobs')
+            records = [json.loads(p.read_text()) for p in jobs.glob('*.json')]
+            records = [r for r in records if str(r['gen']) == gen]
+            assert records
+            for r in records:
+                pid = str(int(r['pid']))
+                assert not pathlib.Path('/proc', pid).exists()
+            def sample():
+                result = {}
+                for scope in scopes:
+                    for pid in (scope / 'cgroup.procs').read_text().split():
+                        assert pid.isdigit()
+                        proc = pathlib.Path('/proc', pid)
+                        argv = proc.joinpath('cmdline').read_bytes().split(b'\0')
+                        args = [a.decode('utf-8') for a in argv if a]
+                        assert args and (any(re.fullmatch(r'next-server(?: \(.*\))?', a) for a in args)
+                                         or any(re.search(r'(?:^|/)next$', a) and i + 1 < len(args) and args[i + 1] == 'dev' for i, a in enumerate(args)))
+                        stat = proc.joinpath('stat').read_text().rsplit(')', 1)[1].split()
+                        result[pid] = (stat[19], int(stat[11]) + int(stat[12]))
+                assert result
+                return result
+            first = sample()
+            time.sleep(2)
+            orphan = first == sample()
+        except Exception:
+            orphan = False
+    print(('BUSY ' if n else 'IDLE ') + str(n) + ' box_gen=' + gen + ' scopes=' + str(len(scopes)) + ' comms=' + (','.join(sorted(comms)[:6]) or '-') + ' oldest_s=' + str(oldest) + (' orphan_dev_server' if orphan else ''))
 except Exception as e:
     print('UNKNOWN cgroup scopes unreadable ' + type(e).__name__ + ' line=' + str(e.__traceback__.tb_lineno))
     sys.exit(1)
@@ -3528,7 +3559,7 @@ case "$sub" in
   job-busy) [ "$#" = 2 ] && [[ "$2" =~ ^[1-9][0-9]*$ ]] || die "job-busy POOL_BOX LEASE_GEN"; lease is-member "$1" || die "$1 is not a pool member"
     # READ-ONLY (rtb-pool-watch owner-dead): any process in ANY rtb.slice scope (every lease generation, so a moved fence cannot hide a job).
     # BUSY <n> exit 1, IDLE 0 exit 0, anything else (box/transport/cgroup unreadable) UNKNOWN exit 3. LEASE_GEN is only echoed for the audit trail.
-    jb_out=$(job_busy_script | pssh "$1" "python3 -I -" 2>/dev/null) || jb_out=""
+    jb_out=$(job_busy_script | pssh "$1" "python3 -I - '$2'" 2>/dev/null) || jb_out=""
     case "$jb_out" in
       "BUSY "[0-9]*" box_gen="*) echo "$jb_out lease_gen=$2"; exit 1;;
       "IDLE 0 box_gen="*) echo "$jb_out lease_gen=$2"; exit 0;;
