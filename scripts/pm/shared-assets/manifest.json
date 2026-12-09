@@ -688,6 +688,15 @@
       "source_path": "claude/scripts/deepseek-direct-gate.py"
     },
     {
+      "canonical_target": "/Users/rajiv/.claude/scripts/gh_budget.py",
+      "dependencies": [],
+      "dependency_status": "closed",
+      "mode": 420,
+      "ownership_class": "shared-claude-issue-triage",
+      "sha256": "99492dac56ccec2463e204596c87cc14a9ff0b3601608f7bf0ecbbe599f46a86",
+      "source_path": "claude/scripts/gh_budget.py"
+    },
+    {
       "canonical_target": "/Users/rajiv/.claude/scripts/growth/lifecycle-drip.py",
       "dependencies": [],
       "dependency_status": "closed",
@@ -1370,7 +1379,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-issue-triage",
-      "sha256": "108a0dbe7958e81da005c7f51f0d0611fe2910a38e77830d77026656bde95a3f",
+      "sha256": "50955adbf318d0e06612e7bbc1da6ae95f8903a9e20fc533b4d178847da457bf",
       "source_path": "claude/scripts/ready_pool_select.py"
     },
     {
@@ -1550,7 +1559,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-issue-triage-tests",
-      "sha256": "4236323ffd3614e4abc260befe5ef1f0c5da0188f857b5bd265b18d7f122a2ba",
+      "sha256": "e96a8b6af7bb41867898451272be82ab075fcb896d974206dec06639310b98b3",
       "source_path": "claude/scripts/test_ready_pool_select.py"
     },
     {
@@ -2754,7 +2763,7 @@
         "path": "~/.codex/skills/codex-stdio-send-message/.git"
       }
     ],
-    "selected_count": 302,
+    "selected_count": 303,
     "source_roots": [
       "~/.claude/dev-slot-rules/22-slot-6-retired.md",
       "~/.claude/dev-slot-rules/22-slot-revati.md",
@@ -2850,6 +2859,7 @@
       "/Users/rajiv/.codex/monitors/heydonna-issue-triage/WAKE_SOP.md",
       "/Users/rajiv/.claude/scripts/backlog-triage.py",
       "/Users/rajiv/.claude/scripts/ready_pool_select.py",
+      "/Users/rajiv/.claude/scripts/gh_budget.py",
       "/Users/rajiv/.claude/scripts/issue_claimability.py",
       "/Users/rajiv/Downloads/projects/heydonna-app/.claude/scripts/ready-pool-contract-repair.py",
       "/Users/rajiv/Downloads/projects/heydonna-app/.claude/agents/pm-backlog-promoter.md",

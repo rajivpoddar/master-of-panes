@@ -4,12 +4,14 @@
 Run: python3 -m unittest ~/.claude/scripts/test_ready_pool_select.py  (stdlib only)
 """
 
+from contextlib import closing
 import http.client
 import os
 import importlib.util
 import pathlib
 import unittest
 import json
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -21,28 +23,32 @@ CLAUDE_BINARY = "/home/sutra/.npm-global/bin/claude" if sys.platform.startswith(
 # ranked there, fixtures included (issue 21: t100..t104 poisoned the live cache on 4 Dec).
 # Resolve the real dir BEFORE isolation so a test can prove it stayed untouched.
 REAL_CACHE_DIR = pathlib.Path.home() / ".claude" / "state" / "gh-graphql-cache"
-_ISOLATION = {}
-
-
-def setUpModule():
-    # Every test in this module runs against a per-run cache dir. The pytest conftest
-    # (scripts/pm/tests) does not cover this unittest module, so isolate here.
-    tmp = tempfile.TemporaryDirectory(prefix="rps-test-cache-")
-    patcher = patch.dict(os.environ, {"GH_BUDGET_CACHE": tmp.name})
-    patcher.start()
-    _ISOLATION.update(tmp=tmp, patcher=patcher)
-
-
-def tearDownModule():
-    _ISOLATION["patcher"].stop()
-    _ISOLATION["tmp"].cleanup()
-    _ISOLATION.clear()
-
 
 _spec = importlib.util.spec_from_file_location(
     "ready_pool_select", pathlib.Path(__file__).with_name("ready_pool_select.py"))
 rps = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(rps)
+_DEFAULT_LEDGER_RELATIVE = rps.PM_OPS_DB.relative_to(pathlib.Path.home())
+
+
+def _create_empty_ledger(path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute("CREATE TABLE obligations (id INTEGER, kind TEXT, target_type TEXT, "
+                     "target_id TEXT, pr INTEGER, issue INTEGER, title TEXT, status TEXT, owner TEXT)")
+
+
+def setUpModule():
+    # This unittest module is outside the scripts/pm/tests cache isolation conftest.
+    tmp = tempfile.TemporaryDirectory(prefix="rps-test-")
+    unittest.addModuleCleanup(tmp.cleanup)
+    root = pathlib.Path(tmp.name)
+    ledger = root / "pm-ops.db"
+    _create_empty_ledger(ledger)
+    for patcher in (patch.dict(os.environ, {"GH_BUDGET_CACHE": str(root / "gh-graphql-cache")}),
+                    patch.object(rps, "PM_OPS_DB", ledger)):
+        patcher.start()
+        unittest.addModuleCleanup(patcher.stop)
 
 
 def issue(n, labels, created="2026-10-01T00:00:00Z", body=""):
@@ -258,20 +264,20 @@ class RankTests(unittest.TestCase):
 
 class CheckAndReasonTests(unittest.TestCase):
     def test_check_refuses_p2_new_issue_while_p1_ready(self):
-        ranked = rps.rank_candidates([issue(60, ["P2", "status:todo"]), issue(61, ["P1", "status:todo"])])
+        ranked = rps.rank_candidates([issue(60, ["P2", "status:todo"]), issue(61, ["P1", "status:todo"])], offline=True)
         res = rps.check_pick(60, ranked)
         self.assertEqual(res["status"], "PRIORITY_INVERSION")
         self.assertEqual(res["should_take"]["issue"], 61)
 
     def test_check_allows_p2_when_no_p0_p1_and_logs_reason(self):
-        ranked = rps.rank_candidates([issue(70, ["P2", "status:todo"]), issue(71, ["P3", "status:todo"])])
+        ranked = rps.rank_candidates([issue(70, ["P2", "status:todo"]), issue(71, ["P3", "status:todo"])], offline=True)
         res = rps.check_pick(70, ranked)
         self.assertEqual(res["status"], "ok")
         self.assertIn("no ready P0/P1", res["priority_reason"])
 
     def test_check_allows_same_tier_older_skip_and_p1_has_no_reason(self):
         ranked = rps.rank_candidates([issue(80, ["P1", "status:todo"], "2026-01-01T00:00:00Z"),
-                                      issue(81, ["P1", "status:todo"], "2026-10-01T00:00:00Z")])
+                                      issue(81, ["P1", "status:todo"], "2026-10-01T00:00:00Z")], offline=True)
         res = rps.check_pick(81, ranked)
         self.assertEqual(res["status"], "ok")
         self.assertEqual(res["priority_reason"], "")
@@ -332,21 +338,35 @@ class GatedDependencyTests(unittest.TestCase):
         self.assertNotIn(100, [c["issue"] for c in ranked])
 
     def test_main_exit_codes(self):
-        import json, tempfile, io, contextlib
-        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
-            json.dump(self.issues, f)
-        with contextlib.redirect_stdout(io.StringIO()) as out:
-            self.assertEqual(rps.main(["--issues-json", f.name, "--check", "100"]), 4)
-            self.assertEqual(rps.main(["--issues-json", f.name, "--check", "104"]), 0)
-            self.assertEqual(rps.main(["--issues-json", f.name]), 0)
-        last = json.loads(out.getvalue().split("\n", 2)[2])
-        self.assertEqual(last["pick"]["issue"], 104)
-        self.assertEqual([g["issue"] for g in last["gated_p0"]], [100])
+        import io, contextlib
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            fixture = root / "issues.json"
+            fixture.write_text(json.dumps(self.issues))
+            args = ["--issues-json", str(fixture)]
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(rps.main([*args, "--check", "100"]), 4)
+                self.assertEqual(rps.main([*args, "--check", "104"]), 0)
+                self.assertEqual(rps.main(args), 0)
+            last = json.loads(out.getvalue().split("\n", 2)[2])
+            self.assertEqual(last["pick"]["issue"], 104)
+            self.assertEqual([g["issue"] for g in last["gated_p0"]], [100])
+
+            unreadable = root / "not-sqlite.db"
+            unreadable.write_text("not a database")
+            for ledger in (root / "missing.db", unreadable):
+                with self.subTest(ledger=ledger.name), patch.object(rps, "PM_OPS_DB", ledger), \
+                        contextlib.redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(rps.main([*args, "--check", "104"]), 4)
+                    verdict = json.loads(out.getvalue())
+                    self.assertEqual(verdict["status"], "UNAVAILABLE")
+                    self.assertIsNone(verdict["pick"])
+            self.assertFalse((root / "missing.db").exists())
 
 
 class InversionTests(unittest.TestCase):
     def test_flags_p2_slot_while_p0_ready(self):
-        ranked = rps.rank_candidates([issue(90, ["P0", "status:todo"])])
+        ranked = rps.rank_candidates([issue(90, ["P0", "status:todo"])], offline=True)
         slots = [{"slot": 1, "occupied": True, "issue": 11462},
                  {"slot": 2, "occupied": True, "issue": 500},
                  {"slot": 3, "occupied": False}]
@@ -356,13 +376,13 @@ class InversionTests(unittest.TestCase):
         self.assertIn("P0 #90", out[0])
 
     def test_no_flag_when_p0_already_on_a_slot_or_none_ready(self):
-        ranked = rps.rank_candidates([issue(90, ["P0", "status:todo"])])
+        ranked = rps.rank_candidates([issue(90, ["P0", "status:todo"])], offline=True)
         slots = [{"slot": 1, "occupied": True, "issue": 90}, {"slot": 2, "occupied": True, "issue": 11462}]
         self.assertEqual(rps.priority_inversions(slots, {11462: 2, 90: 0}, ranked), [])
         self.assertEqual(rps.priority_inversions(slots, {11462: 2}, []), [])
 
     def test_unknown_priority_lane_not_flagged(self):
-        ranked = rps.rank_candidates([issue(90, ["P0", "status:todo"])])
+        ranked = rps.rank_candidates([issue(90, ["P0", "status:todo"])], offline=True)
         slots = [{"slot": 4, "occupied": True, "issue": 777}]
         self.assertEqual(rps.priority_inversions(slots, {}, ranked), [])
 
@@ -653,7 +673,6 @@ def _listing(directory):
 _WRITER_CHILD = (
     "import contextlib, importlib.util, io, pathlib, sys\n"
     "scripts = pathlib.Path(sys.argv[1])\n"
-    "sys.path.insert(0, str(scripts))\n"
     "spec = importlib.util.spec_from_file_location('rps_child', scripts / 'ready_pool_select.py')\n"
     "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)\n"
     "with contextlib.redirect_stdout(io.StringIO()):\n"
@@ -717,14 +736,8 @@ class CacheIsolationTests(unittest.TestCase):
             env = {k: v for k, v in os.environ.items()
                    if k not in ("GH_BUDGET_CACHE", "GH_BUDGET_DISABLE")}
             env["HOME"] = home
-            # main() fails closed without a readable park ledger, so give the sentinel HOME an
-            # empty one at the path the selector reads (Path.home() / PM_OPS_DB).
-            ledger = pathlib.Path(home) / pathlib.Path(rps.PM_OPS_DB).relative_to(pathlib.Path.home())
-            ledger.parent.mkdir(parents=True)
-            import contextlib, sqlite3
-            with contextlib.closing(sqlite3.connect(ledger)) as conn:
-                conn.execute("CREATE TABLE obligations (id INTEGER, kind TEXT, target_type TEXT, "
-                             "target_id TEXT, pr INTEGER, issue INTEGER, title TEXT, status TEXT)")
+            # The child imports fresh under sentinel HOME and uses the unpatched default.
+            _create_empty_ledger(pathlib.Path(home) / _DEFAULT_LEDGER_RELATIVE)
 
             def run():
                 subprocess.run(

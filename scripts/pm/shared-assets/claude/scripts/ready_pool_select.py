@@ -84,10 +84,10 @@ from pathlib import Path
 from time import monotonic, sleep
 from typing import Any
 import os
-import sys
 
-_SCRIPTS = Path.home() / ".claude" / "scripts"
-if str(_SCRIPTS) not in sys.path:
+# Direct execution already sees adjacent modules; path-based loaders need the same precedence.
+_SCRIPTS = Path(__file__).resolve().parent
+if sys.path[:1] != [str(_SCRIPTS)]:
     sys.path.insert(0, str(_SCRIPTS))
 import gh_budget
 
@@ -392,10 +392,9 @@ def non_slot_owners() -> tuple[dict[str, set[int]], dict[int, set[str]]]:
         live = _live_proxy_briefs()
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
         return {}, {}
-    pm_ops_db = Path.home() / ".claude/projects/-Users-rajiv-Downloads-projects-heydonna-app/state/pm-ops.db"
     obligations: dict[int, set[str]] = {}
     try:
-        uri = pm_ops_db.resolve().as_uri() + '?mode=ro'
+        uri = PM_OPS_DB.resolve().as_uri() + '?mode=ro'
         with sqlite3.connect(uri, uri=True, timeout=2) as conn:
             for issue, target_type, target_id, owner in conn.execute(
                     "SELECT issue, target_type, target_id, owner FROM obligations WHERE status='open'"):
@@ -409,9 +408,13 @@ def non_slot_owners() -> tuple[dict[str, set[int]], dict[int, set[str]]]:
     return live, obligations
 
 
+# Match the PM project slug in pm/heartbeat/heartbeat-compose.py.
+_PM_PROJECT_SLUG = ("-home-sutra-Downloads-projects-heydonna-app" if sys.platform.startswith("linux")
+                    else "-Users-rajiv-Downloads-projects-heydonna-app")
+PM_OPS_DB = Path.home() / ".claude/projects" / _PM_PROJECT_SLUG / "state/pm-ops.db"
+
 # Parked work: an OPEN obligation of these kinds means "not claimable until its wake condition
 # is met". cto_hold/pm_hold/parking_review are deliberately not parks (routing/decision notes).
-PM_OPS_DB = Path.home() / ".claude/projects/-Users-rajiv-Downloads-projects-heydonna-app/state/pm-ops.db"
 PARK_KINDS = frozenset({"merge_hold", "pr_merge_hold", "pr_hold", "pr_park", "pr_parked", "parked_pr_wake",
                         "issue_hold", "issue_parked", "parked_issue", "parked_issue_wait", "parked_rework", "parked"})
 
