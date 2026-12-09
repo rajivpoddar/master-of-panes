@@ -59,6 +59,13 @@ class GrantTests(unittest.TestCase):
         self.assertEqual((rc, token), (76, ""))
         self.assertIn("already_consumed", note)
 
+    def test_code_grant_does_not_authorize_another_stage(self):
+        self.message["text"] = f"GO #321 {HEAD} code"
+        for agent in ("pm-admission-reviewer", "hd-proof-qa"):
+            rc, _, note = self.run_reserve(agent)
+            self.assertEqual(rc, 76)
+            self.assertIn("stage_mismatch", note)
+
     def test_non_cto_author_refused(self):
         self.message["user"] = "UOTHER"
         rc, _, note = self.run_reserve()

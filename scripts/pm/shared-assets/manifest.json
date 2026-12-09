@@ -1305,7 +1305,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-proxy-launcher",
-      "sha256": "15696909f6f6ff84e86f3589f36930fc8dadb87017062f2516bd06d3092b703f",
+      "sha256": "80b47756c6c029268d9e90270de2b8903db506ad450b139d3b2dbff544d6c37f",
       "source_path": "claude/scripts/proxy-review-cap.py"
     },
     {
@@ -1901,7 +1901,7 @@
       "dependency_status": "closed",
       "mode": 493,
       "ownership_class": "shared-claude-codex-review-companion",
-      "sha256": "29db2dc2b1fa38c053cebe729ef74cbca10d81eb2398a0adfd4358263ba92a31",
+      "sha256": "0276e8a4aaffb593aec42570571074c63f00cf28d0d6003ad833188233e9f4ee",
       "source_path": "claude/skills/codex-review-companion/codex-review-companion.mjs"
     },
     {

@@ -407,6 +407,7 @@ def round_counts(stage, receipts, reservations, now=None):
 
 
 GRANT_LINE = re.compile(r"^CTO_GRANT: pr=([1-9][0-9]*) head=([0-9a-f]{40}) ts=([0-9]{10}\.[0-9]{6})$")
+CODE_GO_LINE = re.compile(rf"GO #([1-9][0-9]*) ({SHA}) code")
 GRANT_CHANNEL = "C0ALZJHGE49"
 GRANT_AUTHOR = "U0BNFGX2UAX"
 
@@ -456,7 +457,7 @@ def slack_grant_message(pr, ts):
 
 def verify_grant(pr, stage, grant):
     head, ts = grant
-    if live_head(pr) != head:
+    if stage != "code" and live_head(pr) != head:
         raise ValueError("head_mismatch")
     message = slack_grant_message(pr, ts)
     channel = message.get("channel")
@@ -467,6 +468,15 @@ def verify_grant(pr, stage, grant):
         raise ValueError("wrong_author")
     if not isinstance(text, str) or not re.search(rf"(?<![0-9])#{pr}(?![0-9])", text):
         raise ValueError("wrong_pr")
+    code_go = CODE_GO_LINE.fullmatch(text.strip())
+    if stage == "code":
+        if not code_go or int(code_go[1]) != pr:
+            raise ValueError("not_a_grant")
+        if not head.startswith(code_go[2].lower()) or live_head(pr) != head:
+            raise ValueError("head_mismatch")
+        return
+    if code_go:
+        raise ValueError("stage_mismatch")
     prefixes = re.findall(r"(?<![0-9a-fA-F])[0-9a-fA-F]{7,40}(?![0-9a-fA-F])", text)
     if not any(head.startswith(prefix.lower()) for prefix in prefixes):
         raise ValueError("head_missing")
@@ -697,7 +707,38 @@ def release_reservation(conn, stage, pr, token):
     conn.commit()
 
 
+def consume_code_grant(pr, head, ts):
+    """Claim at Codex dispatch, without consulting or changing another stage's cap."""
+    if not GRANT_LINE.fullmatch(f"CTO_GRANT: pr={pr} head={head} ts={ts}"):
+        print("CTO_GRANT_REFUSED stage=code reason=malformed", file=sys.stderr)
+        return 76
+    pr = int(pr)
+    try:
+        verify_grant(pr, "code", (head, ts))
+        database = Path.home() / ".claude/state/proxy-review-cap.sqlite3"
+        os.umask(0o077)
+        database.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with sqlite3.connect(database, timeout=20) as conn:
+            conn.execute("CREATE TABLE IF NOT EXISTS rounds (pr INTEGER, stage TEXT, receipts TEXT, reservations TEXT, PRIMARY KEY(pr, stage))")
+            conn.execute("BEGIN IMMEDIATE")
+            if grant_consumed(conn, pr, ts):
+                print(f"CTO_GRANT_REFUSED stage=code pr={pr} reason=already_consumed", file=sys.stderr)
+                return 76
+            row = conn.execute("SELECT reservations FROM rounds WHERE pr=? AND stage='code'", (pr,)).fetchone()
+            reservations = json.loads(row[0]) if row else []
+            reservations.append({"token": uuid.uuid4().hex, "cto_ts": ts, "head": head})
+            conn.execute("INSERT OR REPLACE INTO rounds VALUES (?, 'code', '{}', ?)",
+                         (pr, json.dumps(reservations)))
+    except (OSError, ValueError, sqlite3.Error, TypeError, KeyError, OverflowError, subprocess.SubprocessError):
+        print(f"CTO_GRANT_REFUSED stage=code pr={pr} reason=verification_or_state_unavailable", file=sys.stderr)
+        return 76
+    print(f"CTO_GRANT_OK stage=code pr={pr} head={head}", file=sys.stderr)
+    return 0
+
+
 def main(mode, agent_type, brief_path, *flags):
+    if mode == "consume-code-grant":
+        return consume_code_grant(agent_type, brief_path, flags[0]) if len(flags) == 1 else 76
     stage = STAGES[agent_type]
     if mode == "reserve" and not reserve_allowed(os.environ):
         print(f"proxy-agent: MANUAL_RESERVE_FOR_PROXY_LAUNCH stage={stage}; refusing a bare reserve "

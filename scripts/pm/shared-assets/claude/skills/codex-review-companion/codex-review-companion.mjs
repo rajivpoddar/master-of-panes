@@ -176,6 +176,9 @@ export function parseArgs(argv) {
       case "--expected-head":
         out.expectedHead = next();
         break;
+      case "--cto-grant-ts":
+        out.ctoGrantTs = next();
+        break;
       case "--rebase-baseline":
         out.rebaseBaseline = next();
         break;
@@ -237,6 +240,7 @@ Optional:
   --exclude <glob>                    exclude paths (repeatable)
   --issue <N>                         override auto-resolved issue number
   --expected-head <sha>               refuse if the live PR head differs
+  --cto-grant-ts <slack-ts>           one capped code round for GO #<PR> <head> code
   --rework-items <text>               optional plan/code re-review scope
   --previous-head <sha>               required baseline for explicit re-review
   --rebase-baseline <sha>             explicit baseline for an intentional rebase lineage
@@ -265,6 +269,7 @@ function sh(cmd, args, opts = {}) {
     cwd: opts.cwd || process.cwd(),
     env: { ...process.env, ...(opts.env || {}) },
     input: opts.input,
+    timeout: opts.timeout,
   });
   return {
     code: r.status,
@@ -776,7 +781,14 @@ function runCodeReviewBudget(args, runner, { publish }) {
         blocking_round_counts_48h: { code: rounds },
         cap_reasons: capped ? ["code_review_round_cap"] : [],
       };
-      if (capped) return { ok: true, budget };
+      // A supplied timestamp only holds a slot; Slack authority is claimed
+      // after all other checks, immediately before dispatching the reviewer.
+      const codeGrantPending = capped && reserved === 0 &&
+        /^[0-9]{10}\.[0-9]{6}$/.test(args.ctoGrantTs || "") &&
+        /^[0-9a-f]{40}$/.test(args._currentHead || "") &&
+        /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)Scribie\/heydonna-app$/i
+          .test(stableRepositoryIdentity(args, runner));
+      if (capped && !codeGrantPending) return { ok: true, budget };
       const reservation = path.join(
         directory,
         `${process.pid}-${Date.now()}-${crypto.randomBytes(6).toString("hex")}.reservation.json`,
@@ -797,7 +809,7 @@ function runCodeReviewBudget(args, runner, { publish }) {
         ) + "\n",
       );
       args._planReviewReservation = reservation;
-      return { ok: true, budget };
+      return { ok: true, budget, codeGrantPending };
     });
   } catch (error) {
     return {
@@ -979,6 +991,7 @@ function reviewBudgetPreflight(args, runner = sh) {
   const budget = checked.budget;
   const caps = budget.review_type_caps || budget.hard_cap_types || [];
   if (caps.includes(args.reviewType)) {
+    if (checked.codeGrantPending) return { allowed: true, budget, codeGrantPending: true };
     const overrideAdmission = exactHeadOverrideReviewAdmission(args, runner);
     if (overrideAdmission.allowed) {
       const reservation = reservePlanReviewOverride(args, runner);
@@ -1008,6 +1021,20 @@ function reviewBudgetPreflight(args, runner = sh) {
   }
 
   return { allowed: true, budget };
+}
+
+function consumeCodeReviewGrant(args, admission, runner = sh) {
+  if (!admission.codeGrantPending) return admission;
+  const result = runner("python3", [
+    path.join(HOME, ".claude", "scripts", "proxy-review-cap.py"),
+    "consume-code-grant", args.pr, args._currentHead, args.ctoGrantTs,
+  ], { cwd: args.repoRoot, timeout: 60_000 });
+  if (result.code === 0) return admission;
+  return {
+    allowed: false,
+    budget: admission.budget,
+    message: `CODE_REVIEW_CAP_REACHED: CTO grant not accepted. ${reviewCapNextAction(args)}`,
+  };
 }
 
 function writeReviewCapPacket(args, admission) {
@@ -3767,7 +3794,12 @@ async function main() {
   );
   info(args, `prompt size: ${fullPrompt.length} chars`);
 
-  // Invoke Codex
+  // Invoke Codex only after claiming the exact-head grant (when capped).
+  const dispatchAdmission = consumeCodeReviewGrant(args, budgetAdmission);
+  if (!dispatchAdmission.allowed) {
+    releasePlanReviewReservation(args);
+    reviewCapTerminal(args, dispatchAdmission);
+  }
   let codexResult;
   try {
     codexResult = await invokeCodex(fullPrompt, args);
@@ -3892,6 +3924,7 @@ export {
   bindReReviewBaseline,
   classifyDelta,
   composeReviewPrompt,
+  consumeCodeReviewGrant,
   exactHeadOverrideReviewAdmission,
   exactQaPrHeadBinding,
   isIssueOnlyArchReview,

@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -27,10 +28,12 @@ SRC = (
     / "scripts" / "pm" / "shared-assets" / "claude" / "skills"
     / "codex-review-companion" / "codex-review-companion.mjs"
 )
+HELPER = SRC.parents[2] / "scripts" / "proxy-review-cap.py"
 
 PROBE = r"""
 import fs from "node:fs";
 import path from "node:path";
+import { spawnSync } from "node:child_process";
 const [src, histDir, stateDir, op, payload] = process.argv.slice(2);
 process.env.CODEX_REVIEW_HISTORY_DIR = histDir;
 process.env.CODEX_REVIEW_LEGACY_DIR = path.join(histDir, "no-legacy-default");
@@ -38,14 +41,38 @@ process.env.HEYDONNA_PM_STATE_DIR = stateDir;
 const c = await import(src);
 const p = JSON.parse(payload);
 const runner = (cmd, args) => {
+  if (cmd === "python3") {
+    const shim = `
+import runpy, sys
+from unittest.mock import patch
+script, live_head, grant_text, *args = sys.argv[1:]
+ns = runpy.run_path(script)
+main = ns['main']
+lookup = {'live_head': lambda pr: live_head, 'slack_grant_message': lambda pr, ts: {
+    'channel': {'id': 'C0ALZJHGE49'}, 'user': 'U0BNFGX2UAX', 'text': grant_text,
+}}
+with patch.dict(main.__globals__, lookup):
+    raise SystemExit(main(*args))
+`;
+    const result = spawnSync(cmd, ["-I", "-c", shim, args[0], p.liveHead, p.grantText, ...args.slice(1)], { encoding: "utf8" });
+    return { code: result.status, stdout: result.stdout, stderr: result.stderr };
+  }
   if (args[0] === "rev-parse" && args[1] === "HEAD") return { code: 0, stdout: `${p.head}\n`, stderr: "" };
   if (args[0] === "rev-parse") return { code: 0, stdout: "/repo\n", stderr: "" };
-  return { code: 0, stdout: "git@github.com:o/r.git\n", stderr: "" };
+  return { code: 0, stdout: "git@github.com:Scribie/heydonna-app.git\n", stderr: "" };
 };
 const args = {
-  reviewType: p.reviewType || "code", issue: p.issue ?? 77, pr: p.pr ?? 9001, repoRoot: "/repo",
+  ...c.parseArgs(p.grantTs ? ["--cto-grant-ts", p.grantTs] : []),
+  reviewType: p.reviewType || "code", issue: p.issue ?? 77, pr: String(p.pr ?? 9001), repoRoot: "/repo",
   _currentHead: p.head, markerFile: p.markerFile,
 };
+function dispatchAdmission() {
+  const preflight = c.reviewBudgetPreflight(args, runner);
+  if (!preflight.allowed) return preflight;
+  const dispatch = c.consumeCodeReviewGrant(args, preflight, runner);
+  if (!dispatch.allowed) c.releasePlanReviewReservation(args);
+  return dispatch;
+}
 if (p.legacyDir) process.env.CODEX_REVIEW_LEGACY_DIR = p.legacyDir;
 function markerText(verdict, carry) {
   return [
@@ -58,7 +85,7 @@ if (op === "pre") {
   const a = c.reviewBudgetPreflight(args, runner);
   console.log(JSON.stringify({ allowed: a.allowed, decision: a.budget?.decision, reasons: a.budget?.cap_reasons, rounds: a.budget?.blocking_round_counts_48h?.code, message: a.message || null, override: Boolean(a.overrideAdmission), reserved: Boolean(args._planReviewReservation) }));
 } else if (op === "round") {
-  const a = c.reviewBudgetPreflight(args, runner);
+  const a = dispatchAdmission();
   if (!a.allowed) { console.log(JSON.stringify({ allowed: false, decision: a.budget?.decision, message: a.message })); process.exit(0); }
   if (p.fail) { c.releasePlanReviewReservation(args); console.log(JSON.stringify({ allowed: true, released: true })); process.exit(0); }
   const marker = path.join(stateDir, `m-${Math.random().toString(16).slice(2)}.md`);
@@ -67,7 +94,7 @@ if (op === "pre") {
   const pub = c.publishReviewHistory(args, runner);
   console.log(JSON.stringify({ allowed: true, publishOk: pub.ok, count: pub.budget?.blocking_round_counts_48h?.code }));
 } else if (op === "terminal") {
-  const a = c.reviewBudgetPreflight(args, runner);
+  const a = dispatchAdmission();
   if (a.allowed) { console.log(JSON.stringify({ allowed: true })); process.exit(0); }
   c.reviewCapTerminal(args, a);
 }
@@ -78,6 +105,7 @@ def node(hist, state, op, **payload):
     proc = subprocess.run(
         ["node", "--input-type=module", "-e", PROBE, "probe", str(SRC), hist, state, op, json.dumps(payload)],
         capture_output=True, text=True, timeout=60,
+        env={**os.environ, "HOME": str(pathlib.Path(state).parent / "home")},
     )
     return proc
 
@@ -126,6 +154,31 @@ class CodeRoundCap(unittest.TestCase):
         packet = pathlib.Path(self.state) / "code-review-cap-9001.txt"
         self.assertIn("CODE_REVIEW_CAP_REACHED", packet.read_text())
         self.assertIn("reviewer_invoked=false", packet.read_text())
+
+    def test_cto_grant_accepts_one_exact_head_round_and_preserves_the_cap(self):
+        installed = pathlib.Path(self.tmp.name) / "home/.claude/scripts/proxy-review-cap.py"
+        installed.parent.mkdir(parents=True)
+        shutil.copyfile(HELPER, installed)
+        for head in H[:2]:
+            call(self.hist, self.state, "round", head=head)
+
+        grant = dict(grantTs="1796641321.231059", liveHead=H[2], grantText=f"GO #9001 {H[2][:8]} code")
+        refusals = {
+            "no grant": {},
+            "other review head": {**grant, "head": H[1]},
+            "live head moved": {**grant, "liveHead": H[1]},
+            "other stage": {**grant, "grantText": f"GO #9001 {H[2]} qa"},
+        }
+        for label, fields in refusals.items():
+            with self.subTest(label=label):
+                proc = node(self.hist, self.state, "terminal", **{"head": H[2], **fields})
+                self.assertEqual(proc.returncode, 42, proc.stderr)
+                self.assertIn("CODE_REVIEW_CAP_REACHED", proc.stderr)
+        self.assertEqual(call(self.hist, self.state, "round", head=H[2], **grant),
+                         {"allowed": True, "publishOk": True, "count": 3})
+        replay = node(self.hist, self.state, "terminal", head=H[2], **grant)
+        self.assertEqual(replay.returncode, 42, replay.stderr)
+        self.assertIn("CODE_REVIEW_CAP_REACHED", replay.stderr)
 
     def test_last_slot_reserved_atomically(self):
         call(self.hist, self.state, "round", head=H[0])
