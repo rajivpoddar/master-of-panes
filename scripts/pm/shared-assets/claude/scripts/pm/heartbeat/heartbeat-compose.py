@@ -2430,12 +2430,12 @@ def _proxy_live_processes() -> dict[str, list[tuple[int, int]]] | None:
         return None
 
 
-def _proxy_live_panes() -> dict[str, set[int]] | None:
+def _proxy_live_panes(*, v2: bool = False) -> dict[str, set[int]] | None:
     """Return pane roots for each live proxy window, keyed by the proxy RUN name.
 
     The run name is the window's @proxy_name binding (proxy-agent.sh names windows with a short
-    px-<type>-<n> label). A window with no binding (launched before the label change) falls back
-    to the legacy px-<run-name> derivation."""
+    px-<type>-<n> label). Without a binding, derive the run name from the launcher label:
+    V2 strips 'proxy-' from the lane name and V1 uses px-<run-name>."""
     try:
         result = subprocess.run(['tmux', 'list-panes', '-a', '-F',
                                  '#{session_name}\t#{window_name}\t#{pane_dead}\t#{pane_pid}\t#{@proxy_name}'],
@@ -2451,7 +2451,8 @@ def _proxy_live_panes() -> dict[str, set[int]] | None:
             if dead not in {'0', '1'} or not pid.isdigit():
                 return None
             if dead == '0' and window.startswith('px-'):
-                names.setdefault(bound or window[3:], set()).add(int(pid))
+                unbound = ('proxy-' if v2 else '') + window[3:]
+                names.setdefault(bound or unbound, set()).add(int(pid))
         return names
     except (OSError, subprocess.SubprocessError):
         return None
@@ -2571,14 +2572,91 @@ def _read_proxies(now: datetime, path: Path | None = None, liveness: dict | None
     return {'rows': rows, 'completions': [], 'truncated': False}
 
 
+def _v2_runner_live(pid: object, name: str) -> bool:
+    # The run registry records the named Claude child. Check identity as well as
+    # kill -0 so a recycled PID (or a zombie with no argv) cannot resurrect a lane.
+    if type(pid) is not int or pid < 2:
+        return False
+    try:
+        os.kill(pid, 0)
+        argv = Path(f'/proc/{pid}/cmdline').read_bytes().split(b'\0')
+    except (OSError, OverflowError):
+        return False
+    return os.path.basename(argv[0]) == b'claude' and any(
+        flag == b'--name' and value == os.fsencode(name) for flag, value in zip(argv, argv[1:]))
+
+
+def _v2_result_time(out: object, started: datetime | None) -> datetime | None:
+    # Output files exist while the runner is active. Only a terminal footer from
+    # this launch is completion evidence; never include transcript bytes in the report.
+    if not isinstance(out, str) or not started:
+        return None
+    path = Path(out)
+    if not path.is_absolute() or path.suffix != '.md' or not path.is_file():
+        return None
+    try:
+        with path.open('rb') as source:
+            st = os.fstat(source.fileno())
+            if st.st_mtime < started.timestamp():
+                return None
+            source.seek(max(0, st.st_size - 8192))
+            lines = source.read(8192).strip().splitlines()
+    except OSError:
+        return None
+    if lines and re.match(rb'(?i)^(?:RESULT(?:\s|_END$|$)|DONE:|HANDOFF:|BLOCKED:)', lines[-1]):
+        return datetime.fromtimestamp(st.st_mtime, timezone.utc)
+    return None
+
+
+def _read_linux_v2_proxies(now: datetime) -> dict:
+    panes = _proxy_live_panes(v2=True)
+    if panes is None:
+        return {'unavailable_reason': 'tmux read failed'}
+    root = Path(os.environ.get('PROXY_AGENT_RUN_STATE_DIR') or Path.home() / '.local/state/proxy-agent-runs')
+    try:
+        lanes = list(root.iterdir())
+    except OSError:
+        return {'unavailable_reason': 'V2 manifest registry read failed'}
+    rows, completions = [], []
+    for lane in lanes:
+        name = lane.name
+        if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,79}', name):
+            continue
+        try:
+            manifest = json.loads((lane / 'manifest.json').read_text())
+        except (OSError, ValueError):
+            continue
+        if not isinstance(manifest, dict) or manifest.get('name') != name or not manifest.get('launcher_v2'):
+            continue
+        started = _parse_ts(manifest.get('started_at'))
+        if name not in panes:
+            ended = _parse_ts(manifest.get('finished_at')) or _v2_result_time(manifest.get('out'), started)
+            if ended is not None and 0 <= (now - ended).total_seconds() <= 3600:
+                completions.append({'name': name, 'finished_at': ended.isoformat()})
+            if ended or 'rc' in manifest or not _v2_runner_live(manifest.get('pid'), name):
+                continue
+        model = manifest.get('model')
+        refs = {key: str(manifest[key]) for key in ('issue', 'pr') if str(manifest.get(key, '')).isdigit()}
+        rows.append({'name': name, 'state': 'running',
+                     'model': model if isinstance(model, str) and re.fullmatch(r'[\w./:-]+', model) else 'UNAVAILABLE',
+                     'model_source': 'model missing in V2 manifest',
+                     'runtime_minutes': int((now - started).total_seconds() // 60) if started and started <= now else None,
+                     'display_refs': list(dict.fromkeys(refs.values())), 'issue_ref': refs.get('issue'), 'pr_ref': refs.get('pr'),
+                     'lane_type': str(manifest.get('type') or manifest.get('role') or ''),
+                     'cwd': manifest.get('cwd') if isinstance(manifest.get('cwd'), str) else None,
+                     'started_at': started.isoformat() if started else None})
+    return {'rows': rows, 'completions': completions, 'truncated': False, 'source': 'linux-v2'}
+
+
 def read_proxies(now: datetime, cache_path: Path | None = None, collect=None, budget: float | None = None) -> dict | None:
-    # Do not reuse the legacy process/log cache: only the PM ledger is authoritative.
+    # Collect from the live source; never reuse the legacy process/log cache.
     limit = COLLECTOR_TIMEOUTS["proxies"] if budget is None else budget
     result: list = []
+    collector = collect or (_read_linux_v2_proxies if sys.platform.startswith('linux') else _read_proxies)
 
     def run():
         try:
-            result.append((collect or _read_proxies)(now))
+            result.append(collector(now))
         except Exception as exc:  # name the failing source (issue 16208); never a bare "unavailable"
             result.append({"unavailable_reason": type(exc).__name__})
 
@@ -2603,8 +2681,7 @@ ZERO_PROGRESS_ENRICH_BUDGET = 60  # seconds for all gh/git probes together
 
 
 def zero_progress_in_scope(row: dict) -> bool:
-    # The PM ledger is authoritative for "open lane"; the composer's strict pid/token binding often leaves live lanes
-    # 'uncertain' (all 16 on 2 Dec), which would keep this watchdog dormant. Uncertain lanes stay in scope and the line says so.
+    # Legacy ledger rows may have unverified liveness. Keep those rows in scope and label that uncertainty.
     if row.get("state") not in ("running", "uncertain"):
         return False
     lane_type = row.get("lane_type") or ""
@@ -2768,7 +2845,9 @@ def proxies_block(doc: dict | None) -> list[str]:
         model_counts[model] = model_counts.get(model, 0) + 1
     counts = ', '.join(f'{model}: {count}' for model, count in sorted(model_counts.items())) or 'none'
     uncertain_note = f' · {uncertain} liveness ?' if uncertain else ''
-    lines = [f"*Proxies:* {len(live)} live ({counts}){uncertain_note}{stale_note}"]
+    ended = len(doc.get('completions') or []) if doc.get('source') == 'linux-v2' else 0
+    ended_note = f' · {ended} ended in last hour' if ended else ''
+    lines = [f"*Proxies:* {len(live)} live ({counts}){uncertain_note}{stale_note}{ended_note}"]
     rendered = []
     def runtime(row):
         return row.get('runtime_minutes') if row.get('runtime_minutes') is not None else row.get('age')
