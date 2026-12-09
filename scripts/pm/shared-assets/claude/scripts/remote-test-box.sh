@@ -431,7 +431,8 @@ pool_kind_set() {  # $1 test|browser
           # D0AMF0XE6TS thread 1796319677.896399, ts 1796321429.326939 (CTO endorsed option A). cx43 only (S174).
           # Revert recipe: /tmp/pm-asks/boxpool-revert.md. Pre-edit backup: remote-test-box.sh.bak-20261203-boxpool5.
           # 5 -> 8: Rajiv D0BPG55FG72 thread 1796748208.750789 ts 1796749056.077399; CTO GO ts 1796749089.367469. cx43 only.
-          POOL_SIZE="${RTB_POOL_SIZE:-5}"; POOL_IMAGE_LABEL="rtb-pool-image"
+          # 8 -> 7 (revert): 2026-12-09, provider capacity unavailable; browser pool at 7 members. Revert via /tmp/pm-asks/boxpool-revert.md mechanism.
+          POOL_SIZE="${RTB_POOL_SIZE:-7}"; POOL_IMAGE_LABEL="rtb-pool-image"
           QA_TOOLS_PIN="${RTB_QA_TOOLS_PIN-agent-browser@0.26.0 proofshot@1.3.1}";;
     *) die "pool kind must be test|browser";;
   esac

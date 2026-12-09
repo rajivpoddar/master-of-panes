@@ -1487,7 +1487,7 @@
       "dependency_status": "closed",
       "mode": 493,
       "ownership_class": "shared-claude-qa-tooling",
-      "sha256": "1b2f49266f34371ace7a09ab4d910b830225f4b10d5e22dcc456080b7c3a0085",
+      "sha256": "656abb3399c179a7e14462014c611ce41075a1979550980bbfadb1acbb024f2f",
       "source_path": "claude/scripts/remote-test-box.sh"
     },
     {
