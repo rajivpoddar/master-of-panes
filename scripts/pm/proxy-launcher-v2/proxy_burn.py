@@ -54,6 +54,7 @@ import tempfile
 import time
 
 SARVAM_FINISHED = "sarvam_finished"  # top-level cooldowns key: finish times of lanes/segments since the last balance sample
+SARVAM_USAGE_UNVERIFIED = 'sarvam_usage_unverified'
 POOLS = ("codex", "claude", "ultra", "pm", "grok", "sarvam", "opencode")
 GROK_UNAVAILABLE = 'grok_weekly_usage_unavailable'
 # Opt-in agy lanes (explicit agy/<id> pins; never in a tier). Not in POOLS, so refresh() and its cache stay as they are: admission reads the
@@ -488,9 +489,11 @@ def _sarvam(config, env, now):
     if state.get('balance_zero_at', 0) >= seeded_at:
         return {'observed_at': now, 'seeded_at': seeded_at, 'remaining_inr': 0.0, **sizing}
     helper = _module(_path(env, 'PROXY_SARVAM_USAGE', '~/.claude/scripts/cost/sarvam-usage.py'), 'v2_sarvam_usage')
-    used = helper.seed_spend(seeded_at, now, root=sarvam_transcripts(env))
+    gap_ids = []
+    used = helper.seed_spend(seeded_at, now, root=sarvam_transcripts(env), gap_ids=gap_ids)
     if not _number(used) or used < 0:
-        raise MeterUnavailable('sarvam_usage_unverified')
+        detail = f": {', '.join(gap_ids)}" if gap_ids else ''
+        raise MeterUnavailable(SARVAM_USAGE_UNVERIFIED + detail)
     return {'observed_at': now, 'seeded_at': seeded_at, 'remaining_inr': max(0., amount - used), **sizing}
 
 
@@ -560,10 +563,12 @@ def refresh(env=None):
             cache['pools'][pool] = {'error': 'usage_unavailable'}
     cache['generated_at'] = time.time()
     _atomic(cache_path, cache)
+    # Missing Sarvam evidence closes that pool through Burn._cached(), not the
+    # refresh. Keep other refresh failures (including invalid configuration) visible.
     return 0 if all(
-        'error' not in cache['pools'][p]
-        or (p == 'sarvam' and cache['pools'][p]['error'] == 'sarvam_credit_seed_unset')
-        for p in POOLS
+        'error' not in data or (pool == 'sarvam' and data['error'].partition(':')[0] in (
+            'sarvam_credit_seed_unset', SARVAM_USAGE_UNVERIFIED))
+        for pool, data in cache['pools'].items()
     ) else 1
 
 

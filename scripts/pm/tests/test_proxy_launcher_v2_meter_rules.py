@@ -123,6 +123,68 @@ def test_refresh_unseeded_sarvam_is_disabled_not_failure(tmp_path, monkeypatch):
     assert json.loads(cache.read_text())['pools']['sarvam'] == {'error': 'sarvam_credit_seed_invalid'}
 
 
+def test_refresh_keeps_subscription_pacing_with_unverified_sarvam_gaps(tmp_path, monkeypatch):
+    monkeypatch.setenv('HOME', str(tmp_path))
+    monkeypatch.setattr(meter.time, 'time', lambda: NOW)
+    pin = tmp_path / '.claude/state/proxy-claude-account-pin'
+    pin.parent.mkdir(parents=True)
+    pin.write_text('fixture')
+    ledger = pin.with_name('sarvam-usage-ledger.jsonl')
+    ledger.write_text(''.join(json.dumps({'v': 3, 'gap': {'lane': lane, 'seen': seen,
+        'kinds': {'unverified': {'sarvam-glm-5.3': None}}}}) + '\n' for lane, seen in (
+            ('gap-b', '2027-01-15T08:00:00Z'), ('pre-seed', '2027-01-14T08:00:00Z'),
+            ('gap-a', '2027-01-15T08:00:00Z'))))
+    transcripts = tmp_path / 'transcripts'
+    transcripts.mkdir()  # persisted gaps, no transcripts available to reconcile them
+    end = NOW + 7200
+    rows = {'claude:fixture:weekly': {'ts': NOW, 'pct': 12, 'reset': end},
+            'claude:fixture:session': {'ts': NOW, 'pct': 8, 'reset': end}}
+    monkeypatch.setattr(meter, '_switcher', lambda _: SimpleNamespace(
+        claude_files=lambda **_: [{'email': 'fixture', 'disabled': False}],
+        reserved=lambda: set(), readback_account=lambda _: True))
+    def pool_status(pool, accounts, *_):
+        return {'accounts': [(accounts[0], {'decision': 'allow', 'ts': NOW, 'pct': 50,
+                                           'reset': end, 'burn': .2, 'budget': 1.0})]}
+    shared = SimpleNamespace(LOG=str(tmp_path / 'history'), read_latest=lambda _: rows,
+                             model_pool=lambda model: 'codex' if model.startswith('gpt') else 'claude',
+                             read_config=lambda _: {}, bindings=lambda model, _: (
+                                 ('codex', ['codex-fixture']) if model.startswith('gpt') else ('claude', ['fixture'])),
+                             load_horizons=dict, active_horizon=lambda *_: None, pool_status=pool_status)
+    dial = SimpleNamespace(load_shared=lambda: shared, CONFIG='unused')
+    load_module = meter._module
+    monkeypatch.setattr(meter, '_module', lambda path, name: dial if name == 'v2_dial' else load_module(path, name))
+    monkeypatch.setattr(meter.subprocess, 'run', lambda *a, **kw: SimpleNamespace(returncode=0))
+    sample = {'observed_at': NOW, 'valid_until': end, 'burn': .3, 'budget': 1}
+    subscription = meter._subscription
+    monkeypatch.setattr(meter, '_subscription', lambda pool, *args: (
+        subscription(pool, *args) if pool == 'codex' else dict(sample)))
+    monkeypatch.setattr(meter, '_opencode', lambda *_: {
+        'observed_at': NOW, 'windows': {k: sample for k in meter.OC_WINDOWS}})
+    cfg = tmp_path / 'config.json'
+    cfg.write_text(json.dumps({'pools': {
+        **{pool: {'per_lane_rate': .1} for pool in meter.POOLS},
+        'claude': {'model': SONNET, 'per_lane_rate': .1},
+        'codex': {'model': 'gpt-6.1-terra', 'per_lane_rate': .1},
+        'sarvam': {'credit_seed': {'inr': 100, 'observed_at': NOW - 60}},
+    }}))
+    burn = fixture_burn(tmp_path, sarvam={'observed_at': NOW, 'seeded_at': NOW - 60, 'remaining_inr': 100})
+    burn.env.update(PROXY_BURN_V2_CONFIG=str(cfg), PROXY_SARVAM_USAGE=str(SARVAM),
+                    SARVAM_USAGE_TRANSCRIPTS=str(transcripts))
+    rc = meter.refresh(burn.env)
+    pools = json.loads(burn.cache.read_text())['pools']
+    assert pools['claude']['team_accounts'][meter._team_key('fixture')]['burn'] == pytest.approx(8 / 3)
+    assert pools['codex']['burn'] == .2
+    assert all('error' not in data for pool, data in pools.items() if pool != 'sarvam')
+    assert route(burn, SONNET).model == SONNET
+    assert route(burn, 'gpt-6.1-terra').model == 'gpt-6.1-terra'
+    assert rc == 0
+    reason = 'sarvam_usage_unverified: gap-a, gap-b'
+    assert pools['sarvam'] == {'error': reason}  # no previous balance or estimated zero survives
+    sarvam = route(burn, 'sarvam-glm-5.3')
+    assert sarvam.model is None and sarvam.preempt is None
+    assert sarvam.reasons == (('sarvam-glm-5.3', reason),)
+
+
 def test_idle_session_window_is_not_a_missing_meter():
     # The usage endpoint emits no 5h row while no window is open; a fresh weekly row proves the account is idle.
     weekly = {'ts': NOW, 'pct': 61, 'reset': NOW + 86400}
@@ -296,7 +358,7 @@ def test_sarvam_deducts_published_per_token_usage_from_seed_and_402_zeroes(tmp_p
                                separators=(',', ':')) + '\n')  # ₹126 input + ₹20 cached + ₹390 output
     os.utime(path, (NOW, NOW))
     monkeypatch.setattr(meter, '_module', lambda *_: SimpleNamespace(
-        seed_spend=lambda start, stop, *, root: collector.seed_spend(start, stop, root=root, ledger=ledger)))
+        seed_spend=lambda start, stop, **kw: collector.seed_spend(start, stop, ledger=ledger, **kw)))
     env = {'SARVAM_USAGE_TRANSCRIPTS': str(transcripts), 'PROXY_AGENT_STATE_DIR': str(tmp_path)}
     seed = {'credit_seed': {'inr': 600, 'observed_at': NOW - 5}}
     with pytest.raises(meter.MeterUnavailable, match='sarvam_credit_seed_unset'):

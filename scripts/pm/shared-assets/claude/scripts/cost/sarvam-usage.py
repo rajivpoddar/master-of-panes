@@ -614,11 +614,13 @@ def summarize(rows: dict, now: datetime, window_h: float) -> dict:
             "unpriced": unpriced, "untimed": untimed, "untimed_recent": untimed_recent, "tokens": tokens}
 
 
-def seed_spend(seed_epoch: float, now_epoch: float, *, root: Path, ledger: Path = LEDGER) -> float | None:
+def seed_spend(seed_epoch: float, now_epoch: float, *, root: Path, ledger: Path = LEDGER,
+               gap_ids: list[str] | None = None) -> float | None:
     """Sum actual per-completion token charges after an operator's credit reading.
 
     Reuse the provider rate table, persisted rows and transcript dedupe rather
     than estimating spend from lane counts. Kimi's capacity bill is separate.
+    On an unresolved lane gap, append its lane ID to gap_ids if requested.
     """
     # Ledger timestamps have second precision. Charge the boundary second
     # conservatively instead of dropping a completion after a fractional seed.
@@ -637,10 +639,13 @@ def seed_spend(seed_epoch: float, now_epoch: float, *, root: Path, ledger: Path 
     scanned = info['lane_gaps']
     gaps = {lane: state for lane, state in persisted.items() if lane not in scanned}
     gaps.update(scanned)
-    for state in gaps.values():
-        if any(alias != 'sarvam-kimi-k3' and _gap_in(state, at, lambda stamp: stamp >= seed)
-               for book in state['kinds'].values() for alias, at in book.items()):
-            return None
+    blocking = sorted(lane for lane, state in gaps.items()
+                      if any(alias != 'sarvam-kimi-k3' and _gap_in(state, at, lambda stamp: stamp >= seed)
+                             for book in state['kinds'].values() for alias, at in book.items()))
+    if blocking:
+        if gap_ids is not None:
+            gap_ids.extend(blocking)
+        return None
     total = 0.0
     for row in rows.values():
         if row['route'] == 'sarvam-kimi-k3':
