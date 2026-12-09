@@ -802,7 +802,7 @@ def test_launcher_job_env_carries_the_guard_tunables_to_the_worker(tmp_path, mon
     monkeypatch.setattr(pl, 'agent_doc', lambda role, cwd: tmp_path / 'agent.md')
     env = {'PATH': '/bin', 'PROXY_ZERO_EDIT_TURNS': '60', 'PROXY_SILENT_TIMEOUT_S': '900', 'PROXY_GUARD_WALL_MIN': '90',
            'UNRELATED_SECRET': 'x'}
-    args = types.SimpleNamespace(name='proxy-rw-15492h', role='hd-builder', brief='b', original='o', max_turns=50, token='t')
+    args = types.SimpleNamespace(name='proxy-rw-15492h', role='hd-builder', brief='b', original='o', max_turns=50, token='t', resume=False)
     job = pl.stage_job(args, types.SimpleNamespace(env=env, pm_role=False), 'claude-sonnet-5-5', tmp_path, tmp_path / 'out.md', None)
     assert job['env']['PROXY_ZERO_EDIT_TURNS'] == '60' and job['env']['PROXY_SILENT_TIMEOUT_S'] == '900'
     assert job['env']['PROXY_GUARD_WALL_MIN'] == '90' and 'UNRELATED_SECRET' not in job['env']

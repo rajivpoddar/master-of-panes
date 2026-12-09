@@ -329,6 +329,13 @@ class Lane:
         else:
             marker.unlink(missing_ok=True)
 
+    def set_wrapup_block(self, level):
+        marker = Path(self.job['dir']) / 'wrapup-block'
+        if level:
+            marker.write_text(str(level) + '\n')
+        else:
+            marker.unlink(missing_ok=True)
+
     def send_stream_input(self, text):
         data = (json.dumps({'type': 'user', 'message': {'role': 'user', 'content': text}}) + '\n').encode()
         with self.input_lock:
@@ -589,15 +596,21 @@ class Lane:
             # Builders: silent + zero-edit. Every other lane: silent + whole-lane wall clock (lane_started_at spans resumes).
             try:
                 self.set_read_block(False)  # a resumed lane counts turns again from zero; a stale marker must not block it
+                self.set_wrapup_block(0)
             except OSError:
                 pass
             lane_age = harness_guard.lane_age_s(j['name'], self.env)
+            lane_age, resume_wall = harness_guard.resume_floor(j['name'], self.env, lane_age,
+                                                               harness_guard.wall_limit(self.env, j['type']), j.get('resume', False))
             self.harness = harness_guard.make_guard(j['name'], j['type'], self.env, lane_age=lane_age,
                                                     head_fn=self.lane_head, model=j['model'], diff_fn=self.lane_tracked_diff,
                                                     nudge_fn=self.steer, warn_fn=self.send_stream_input, block_fn=self.set_read_block,
                                                     queue_wait_fn=harness_guard.rtb_queue_wait_fn(j['name'], lane_age, self.env),
+                                                    wrapup_block_fn=self.set_wrapup_block,
                                                     wrapup_steer_fn=(lambda text: harness_guard.steer_pi(j['name'], self.env, text))
                                                     if str(j['model']).startswith('pi/') else self.send_stream_input)
+            if self.harness and self.harness.wall_s:
+                self.harness.wall_s = resume_wall
             for idx in range(min(limit + 1, 6) if j['type'] == 'hd-builder' else limit + 1):
                 segment_dir = Path(j['dir'])
                 out, events = (self.out, self.jsonl) if not idx else (segment_dir / f'result-{idx}.md', segment_dir / f'events-{idx}.jsonl')

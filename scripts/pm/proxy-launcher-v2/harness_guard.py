@@ -166,11 +166,28 @@ def lane_age_s(name, env, now_epoch=None):
     return 0.0
 
 
+def resume_floor(name, env, age, wall, resumed):
+    """Return effective (age, wall) with 15 minutes for a non-escalated resume."""
+    if not resumed:
+        return age, wall
+    root = Path(env.get('PROXY_AGENT_RUN_STATE_DIR') or os.environ.get('PROXY_AGENT_RUN_STATE_DIR')
+                or Path.home() / '.local/state/proxy-agent-runs')
+    try:
+        manifest = json.loads((root / str(name) / 'manifest.json').read_text())
+        if manifest.get('predecessor') or int(manifest.get('escalations') or 0):
+            return age, wall
+    except (OSError, ValueError, AttributeError, TypeError):
+        return age, wall
+    wall = max(wall, 900.0)
+    return min(age, wall - 900.0), wall
+
+
 RTB_QUEUE_POOLS = ('pool-cx33', 'pool')
 RTB_EVENT_TAIL_BYTES = 4 << 20
 WALL_CREDIT_REFRESH_S = 15
 # Wrap-up steer + box-execution credit (Rajiv ts 1796613311.763009).
 WRAP_UP_LEAD_S = 600
+WRAP_UP_FINAL_S = 180
 WRAP_UP_MIN_WALL_S = 20 * 60
 MAX_BOX_EXEC_CREDIT_S = 3600
 WRAP_UP_TEXT = ('10 minutes left before wall-clock stop. Do NOT start a new remote box run. '
@@ -270,7 +287,7 @@ def nudge_model(model, env):
 
 
 def make_guard(name, lane_type, env, started=None, lane_age=0.0, head_fn=None, model=None, diff_fn=None, nudge_fn=None,
-               warn_fn=None, block_fn=None, queue_wait_fn=None, wrapup_steer_fn=None):
+               warn_fn=None, block_fn=None, queue_wait_fn=None, wrapup_steer_fn=None, wrapup_block_fn=None):
     """The Guard for this lane, or None when the lane is unguarded.
 
     hd-builder lanes also get `warn_fn(text)` (the turn-18 steer, only where the turn-12 nudge exists) and
@@ -297,10 +314,10 @@ def make_guard(name, lane_type, env, started=None, lane_age=0.0, head_fn=None, m
                      nudge=((lambda reads: nudge_pi(name, env, reads)) if str(model or '').startswith('pi/') else nudge_fn)
                      if nudging else None,
                      strict=strict, warn=warn_fn if strict and nudging else None, block_fn=block_fn if strict else None,
-                     patient_always=patient_always, wrapup_steer_fn=wrapup_steer_fn)
+                     patient_always=patient_always, wrapup_steer_fn=wrapup_steer_fn, wrapup_block_fn=wrapup_block_fn)
     return Guard(silent_s=silent_s, zero_turns=0, started=started, scope=scope, patient_s=patient_s,
                  wall_s=wall_limit(env, lane_type), wall_origin=started - max(0.0, float(lane_age)), wall_credit_fn=queue_wait_fn,
-                 patient_always=patient_always, wrapup_steer_fn=wrapup_steer_fn)
+                 patient_always=patient_always, wrapup_steer_fn=wrapup_steer_fn, wrapup_block_fn=wrapup_block_fn)
 
 
 def git_commit(command):
@@ -494,7 +511,7 @@ def steer_pi(name, env, text):
 class Guard:
     def __init__(self, silent_s, zero_turns, started=None, wall_s=None, wall_origin=None, head_fn=None, scope='builder',
                  diff_fn=None, nudge=None, patient_s=None, strict=False, warn=None, block_fn=None, patient_always=False,
-                 wall_credit_fn=None, wrapup_steer_fn=None):
+                 wall_credit_fn=None, wrapup_steer_fn=None, wrapup_block_fn=None):
         self.silent_s = float(silent_s)
         # No-tool-call tolerance once edited or backgrounded; None keeps the old behaviour.
         self.patient_s = max(self.silent_s, float(patient_s)) if patient_s else self.silent_s
@@ -522,6 +539,8 @@ class Guard:
         # Wrap-up steer: fires once, at WRAP_UP_LEAD_S of remaining effective wall time.
         self.wrapup_steer_fn = wrapup_steer_fn
         self._wrapup_fired = False
+        self.wrapup_block_fn = wrapup_block_fn
+        self._wrapup_level = 0
         # Box-execution credit: intervals of remote-box runs, deduped/merged below.
         self._box_starts = {}
         self._box_intervals = []
@@ -687,9 +706,7 @@ class Guard:
     def _maybe_wrapup_steer(self, now):
         """One wrap-up steer at WRAP_UP_LEAD_S of remaining effective wall time (after credits). Never raises."""
         fn = self.wrapup_steer_fn
-        if fn is None or self._wrapup_fired or not self.wall_s:
-            return
-        if self.wall_s < WRAP_UP_MIN_WALL_S:
+        if not self.wall_s:
             return
         now = float(now)
         self._refresh_credit(now, False)
@@ -698,10 +715,18 @@ class Guard:
             self._refresh_credit(now, True)
             remaining = self.wall_s - ((now - self.wall_origin) - self.credited_s)
             if remaining <= WRAP_UP_LEAD_S:
-                try:
-                    self._wrapup_fired = fn(WRAP_UP_TEXT) is not False
-                except Exception:
-                    pass  # retry on the next poll; a missing stream must not stop the lane
+                level = 2 if remaining <= WRAP_UP_FINAL_S else 1
+                if self.wrapup_block_fn and level > self._wrapup_level:
+                    try:
+                        self.wrapup_block_fn(level)
+                        self._wrapup_level = level
+                    except OSError:
+                        pass
+                if fn is not None and not self._wrapup_fired and self.wall_s >= WRAP_UP_MIN_WALL_S:
+                    try:
+                        self._wrapup_fired = fn(WRAP_UP_TEXT) is not False
+                    except Exception:
+                        pass  # retry on the next poll; a missing stream must not stop the lane
 
     def poll(self, now):
         """Time-based stop. The wall deadline holds even while a tool is still running;

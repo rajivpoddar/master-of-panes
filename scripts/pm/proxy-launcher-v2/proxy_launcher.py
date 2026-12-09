@@ -1197,7 +1197,7 @@ def stage_job(args, req, model, cwd, out, receipt, launch_env=None, job_dir=None
     job = {'dir': str(job_dir), 'scripts': str(INSTALLED), 'name': args.name, 'type': args.role, 'cwd': str(cwd), 'pm_session': pm_session,
            'brief': str(args.brief), 'original_brief': str(args.original), 'out': str(out), 'log': str(out.with_suffix('.log')),
            'jsonl': str(out.with_suffix('.jsonl')), 'model': identity(model), 'model_arg': model_arg(model),
-           'nested': nested_models(req, model), 'pm_role': req.pm_role, 'max_turns': args.max_turns, 'token': args.token,
+           'nested': nested_models(req, model), 'pm_role': req.pm_role, 'resume': bool(args.resume), 'max_turns': args.max_turns, 'token': args.token,
            'review_receipt': receipt, 'agent_doc': str(agent_doc(args.role, cwd)), 'env': context}
     atomic(job_dir / 'job.json', job)
     return job

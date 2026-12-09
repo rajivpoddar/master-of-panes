@@ -7,8 +7,9 @@ import shlex
 import subprocess
 
 import harness_guard
+import proxy_last_run
 from proxy_launcher import HOME, PM_REPO, PY, WORKTREES, atomic, helper
-from proxy_pools import INK, first_line
+from proxy_pools import INK, first_line, runner_of
 
 PM_PRETOOL = ('block-cto-mention-without-ladder', 'block-invalid-backlog-issue-create',
               'block-status-todo-without-ready-pool', 'block-missing-directive-contract-issue-create',
@@ -62,6 +63,20 @@ def read_block_hooks(job):
     return [hook(matcher, cmd) for matcher in ('Read', 'Grep', 'Glob', 'Bash')]
 
 
+def wrapup_hooks(job, env):
+    script = Path(__file__).resolve().with_name('read_block_hook.py')
+    marker = harness_guard.block_marker(job['dir'])
+    wrap = Path(job['dir']) / 'wrapup-block'
+    try:
+        snapshot = proxy_last_run.snapshot(job['original_brief'], env)
+        handoff = str(snapshot[0]) if snapshot else ''
+    except (OSError, ValueError):
+        handoff = ''
+    cmd = shlex.join(['bash', '-c', 'if [ -f "$3" ] && [ -f "$1" ]; then python3 -I "$1" "$2" "$4"; [ "$?" = 2 ] && exit 2; fi; exit 0',
+                      '_', str(script), str(marker), str(wrap), handoff])
+    return [hook('', cmd)]
+
+
 def settings(job, env, brief, log):
     tmp = Path(job['dir'])
     pi = job['model'] == 'pi/' + INK
@@ -83,7 +98,8 @@ def settings(job, env, brief, log):
     exclusions = [prefix + script + ' *' for prefix in (str(HOME / '.claude/scripts') + '/', '~/.claude/scripts/')
                   for script in ('remote-test-box.sh', 'remote-browser-box.sh', 'remote-qa-spec.sh')]
     exclusions.append(str(HOME / '.local/share/master-of-panes/current/scripts/bulk-read-lane') + ' *')
-    pretool = shared_hooks() + (read_block_hooks(job) if job['type'] == 'hd-builder' else [])
+    watched_claude = runner_of(job['model']) == 'claude' and harness_guard.lane_scope(job['name'], job['type'])
+    pretool = shared_hooks() + (wrapup_hooks(job, env) if watched_claude else []) + (read_block_hooks(job) if job['type'] == 'hd-builder' else [])
     data = {'hooks': {'PreToolUse': pretool}, 'enabledPlugins': {name: False for name in LANE_PLUGINS_OFF}, 'permissions': {'deny': [f'Bash({d})' for d in deny]},
             'sandbox': {'enabled': pi, 'failIfUnavailable': pi, 'autoAllowBashIfSandboxed': True,
                         'allowUnsandboxedCommands': False, 'enableWeakerNetworkIsolation': True, 'excludedCommands': exclusions,
