@@ -1,6 +1,7 @@
 """Side-effect-free routing policy shared by the V2 launcher and drain."""
 import re
 from dataclasses import dataclass
+from time import time
 
 
 @dataclass(frozen=True)
@@ -15,6 +16,7 @@ class Pool:
 INK = 'inkling-2-mini'
 HAIKU, SONNET, OPUS, FABLE = ('claude-haiku-5-5', 'claude-sonnet-5-5', 'claude-opus-5-5', 'claude-fable-5-2')
 LUNA, TERRA, SOL, ASTRA = ('gpt-6-luna', 'gpt-6.1-terra', 'gpt-6.2-sol', 'gpt-6-astra')
+SOL_XHIGH_UNTIL = 1796886000  # 2026-12-10T07:00:00Z, temporary approval ts 1796798178.710309
 GROK = 'grok-4.7'
 OC = ('deepseek-v4.1-flash', 'glm-5.3')
 # Antigravity CLI (agy) runs, explicit pin only (Rajiv C0ALZJHGE49 thread 1796391905.282169, ts 1796396279.673499: "add support for agy
@@ -214,6 +216,8 @@ def candidates(req):
 def model_arg(model):
     if model != identity(model) or model == KIMI or model in OC_PIN_ONLY:
         return model
+    if model == SOL and time() < SOL_XHIGH_UNTIL:
+        return model + '(xhigh)'
     return model + '(high)' if pool_of(model) in {'codex', 'grok', 'sarvam', 'opencode'} else model
 
 
