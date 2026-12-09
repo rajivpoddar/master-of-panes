@@ -134,6 +134,35 @@ def test_both_wrappers_leave_other_rest_operations_alone(tmp_path, command) -> N
         assert not blocked(run(wrapper, PARSER, val, gh, tmp_path, command))
 
 
+@pytest.mark.parametrize("method, args", [
+    ("GET", ""),
+    ("POST", ""),
+    ("POST", ' --input "$LABEL_FILE"'),
+    ("PUT", ' --input "$LABEL_FILE"'),
+    ("DELETE", ""),
+])
+def test_runner_labels_are_not_issue_writes(tmp_path, method, args) -> None:
+    gh, val = shims(tmp_path, validator_ok=True)
+    command = f"gh api -X {method} repos/Scribie/heydonna-app/actions/runners/84836/labels{args}"
+    for wrapper in (HOME_WRAPPER, APP_WRAPPER):
+        assert run(wrapper, PARSER, val, gh, tmp_path, command) == {"decision": "allow"}
+
+
+@pytest.mark.parametrize("command", [
+    "gh api -X PATCH repos/Scribie/heydonna-app/issues/7925 -f body=fixture",
+    "gh api -X PATCH repos/Scribie/heydonna-app/pulls/7925 -f body=fixture",
+    "gh api -X POST repos/Scribie/heydonna-app/issues/7925/comments -f body=fixture",
+    "gh api -X POST repos/Scribie/heydonna-app/pulls/7925/comments -f body=fixture",
+    'gh api -X POST repos/Scribie/heydonna-app/actions/runners/84836/labels --input "$LABEL_FILE"'
+    ' && gh api -X PATCH repos/Scribie/heydonna-app/issues/7925 -f body=fixture',
+])
+def test_raw_api_body_and_comment_writes_are_refused(tmp_path, command) -> None:
+    gh, val = shims(tmp_path, validator_ok=True)
+    for wrapper in (HOME_WRAPPER, APP_WRAPPER):
+        out = run(wrapper, PARSER, val, gh, tmp_path, command)
+        assert blocked(out) and "issue body write refused" in out.get("message", ""), out
+
+
 @pytest.mark.parametrize("operation", ["create --title synthetic-review", "edit 7925"])
 @pytest.mark.parametrize("validator_ok", [False, True])
 def test_both_wrappers_preserve_ordinary_issue_validation(tmp_path, operation, validator_ok) -> None:
@@ -236,7 +265,9 @@ def literal_command(tmp_path: Path) -> str:
 def test_crashing_parser_blocks_both_wrappers(tmp_path) -> None:
     gh, val = shims(tmp_path, validator_ok=True)
     broken = tmp_path / "broken_parser.py"
-    broken.write_text("import sys\nsys.exit(3)\n", encoding="utf-8")
+    # Let the wrapper's tracker precheck import the shim before testing the CLI exit.
+    broken.write_text("def shell_commands(command): return []\n"
+                      "if __name__ == '__main__': raise SystemExit(3)\n", encoding="utf-8")
     payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": literal_command(tmp_path)}})
     for wrapper in (HOME_WRAPPER, APP_WRAPPER):
         done = run_raw(wrapper, {"ISSUE_CONTRACT_LEDGER_HOOK_PARSER": str(broken),
@@ -269,7 +300,7 @@ def test_malformed_input_blocks_both_wrappers(tmp_path) -> None:
 def test_rc0_empty_parser_output_still_allows(tmp_path) -> None:
     gh, val = shims(tmp_path, validator_ok=True)
     quiet = tmp_path / "quiet_parser.py"
-    quiet.write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
+    quiet.write_text("def shell_commands(command): return []\n", encoding="utf-8")
     payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": "echo hello"}})
     for wrapper in (HOME_WRAPPER, APP_WRAPPER):
         done = run_raw(wrapper, {"ISSUE_CONTRACT_LEDGER_HOOK_PARSER": str(quiet),

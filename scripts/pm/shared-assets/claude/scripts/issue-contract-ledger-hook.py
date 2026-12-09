@@ -504,11 +504,32 @@ def literal_body_write_problem(command: str) -> str | None:
     return None
 
 
+def literal_runner_labels_endpoint(args: list[str]) -> bool:
+    """Match the literal endpoint, not a path mentioned in a flag value."""
+    tokens = iter(args)
+    for token in tokens:
+        if token in {"-X", "--method"}:
+            if not re.fullmatch(r"[A-Za-z][A-Za-z0-9-]*", next(tokens, "")):
+                return False
+            continue
+        if re.fullmatch(r"(?:-X=?|--method=)[A-Za-z][A-Za-z0-9-]*", token):
+            continue
+        return bool(re.fullmatch(
+            r"/?repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/actions/runners/[0-9]+/labels/?",
+            token,
+        ))
+    return False
+
+
 def api_issue_body_write(command: str) -> bool:
-    """gh api / graphql writes of an issue body (REST PATCH issues/N, updateIssue)."""
+    """Detect raw REST issue/PR text writes and GraphQL issue body updates."""
     for shell_command in shell_commands(command):
         parts = command_tokens(shell_command)
         if len(parts) < 2 or parts[1] != "api":
+            continue
+        # A body source (e.g. --input "$LABEL_FILE") does not make this an issue write.
+        # Exempt only this invocation, not another command in the same Bash call.
+        if len(shell_command) == len(parts) and literal_runner_labels_endpoint(parts[2:]):
             continue
         rendered = " ".join(parts)
         if re.search(r"\bupdateIssue\b", rendered) and re.search(r"\bbody\b", rendered):
@@ -522,7 +543,9 @@ def api_issue_body_write(command: str) -> bool:
         if re.search(r"[$`]", rendered):
             return True
         for owner, repo in re.findall(
-            r"(?:^|\s)/?repos/([^/\s]+)/([^/\s]+)/issues/[^/\s?]+/?(?:\?\S*)?(?=\s|$)", rendered
+            r"(?:^|\s)/?repos/([^/\s]+)/([^/\s]+)/(?:issues|pulls)/"
+            r"(?:comments/[^/\s?]+|[^/\s?]+(?:/comments)?)/?(?:\?\S*)?(?=\s|$)",
+            rendered,
         ):
             if "{" in owner or "{" in repo:
                 if current_repo().lower() in {HEYDONNA_REPO.lower(), ""}:
