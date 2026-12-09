@@ -1467,7 +1467,7 @@
       "canonical_target": "/Users/rajiv/.claude/scripts/remote-test-box-mac.sh",
       "dependencies": [],
       "dependency_status": "closed",
-      "mode": 484,
+      "mode": 493,
       "ownership_class": "shared-claude-qa-tooling",
       "sha256": "28e1099b3f49f67810a8fa9e8e0e22974daec2e1d08d41d6d7fa0cfd6d533416",
       "source_path": "claude/scripts/remote-test-box-mac.sh"
