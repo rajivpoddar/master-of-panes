@@ -150,6 +150,8 @@ ALIAS_RE = re.compile(r"^rtbl-[0-9a-f]{16}-[0-9]{6}$")
 STALE_RELEASE_S = 15 * 60
 MAX_TTL_S = 3 * 3600
 GRACE_S = int(os.environ.get("RTB_PREEMPT_GRACE_S", "60"))
+CX33_MIN_PREEMPT_AGE_S = 10 * 60
+CX33_KEEPALIVE_FRESH_S = 10 * 60  # Two 5-minute verified job keepalive intervals.
 PRIO = {"p0": 3, "hotfix": 3, "p1": 2, "p2": 1, "p3": 0, "test": 0, "": 0}
 
 
@@ -1010,8 +1012,8 @@ def main(argv):
                 print(f"FALLBACK {rid}")
                 return 3
             if not ahead:
-                # Victims: strictly lower tier, or expired (quarantined, idle-or-not) leases of any tier. Lowest tier
-                # first; within a tier the NEWEST lease first. Never equal or higher priority.
+                # Victims must be strictly lower tier, even if expired. Lowest tier first, newest within a tier.
+                protect_cx33 = prio < PRIO['p0'] and os.path.basename(os.path.normpath(D)) == 'pool-cx33'
                 cands = []
                 for b in members():
                     if not leasable(b) or b.startswith("rtb-pool-"):
@@ -1022,8 +1024,17 @@ def main(argv):
                     if not l.get("gen"):
                         continue  # pre-fence (legacy) leases cannot be fenced, so they are never preempted; they drain
                     tier = int(l.get("prio", 0))
-                    if tier < prio:
-                        cands.append((tier, -int(l.get("leased_at", 0)), b, l))
+                    if tier >= prio:
+                        continue
+                    leased_at = int(l.get('leased_at', 0))
+                    if protect_cx33:
+                        # A fenced keepalive proves a job was running; last_cmd is only a lease lookup.
+                        keepalive = l.get('last_keepalive')
+                        if now - leased_at < CX33_MIN_PREEMPT_AGE_S or (
+                            keepalive and now - int(keepalive) < CX33_KEEPALIVE_FRESH_S
+                        ):
+                            continue
+                    cands.append((tier, -leased_at, b, l))
                 if cands:
                     cands.sort()
                     _, _, vb, vl = cands[0]

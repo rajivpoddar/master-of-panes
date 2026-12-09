@@ -1496,7 +1496,7 @@
       "dependency_status": "closed",
       "mode": 493,
       "ownership_class": "shared-claude-proxy-launcher",
-      "sha256": "d0d456ffe09b6f27117b2cfb5074151d68046872e90f7843c21ac533966bd825",
+      "sha256": "c63b8263a93cd8d344929d58cedce3fd0d1791f5f094286dbd817fc529473807",
       "source_path": "claude/scripts/rtb-pool-lease.py"
     },
     {
