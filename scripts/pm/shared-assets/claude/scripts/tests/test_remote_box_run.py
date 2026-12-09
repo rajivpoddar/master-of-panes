@@ -8,6 +8,8 @@ import subprocess
 import time
 from pathlib import Path
 
+import pytest
+
 SCRIPT = Path(__file__).resolve().parents[1] / 'remote-box-run.sh'
 
 
@@ -104,6 +106,94 @@ def test_a_failing_command_still_releases_exactly_once(tmp_path):
     assert done.stdout.splitlines()[0] == 'exit=7'
     assert done.stdout.splitlines()[-1] == 'RESULT: exit=7 box=rtb-test-1'
     assert log.read_text().count('DOWN') == 1
+
+
+@pytest.mark.parametrize(('change', 'lease', 'suite_rc', 'expected_rc', 'runs_suite'), [
+    ('pr-edit', ('--pr', '123'), 0, 0, True),
+    ('pr-delete', ('--branch', 'feature'), 0, 0, True),
+    ('main-only', ('--pr', '123'), 0, 0, False),
+    ('pr-edit', ('--head', 'a' * 40), 7, 7, True),
+    ('no-base-ref', ('--pr', '123'), 0, 2, False),
+    ('pr-edit', ('--mop-ref', 'b' * 40, '--no-pool', '--allow-ephemeral'), 0, 0, False),
+])
+def test_workflow_contract_precheck(tmp_path, change, lease, suite_rc, expected_rc, runs_suite):
+    """Rajiv C0ALZJHGE49 thread 1796795566.791369, ts 1796798753.824749:
+    “automatically ALSO run scripts/ci/tests when the PR diff (merge-base..head)
+    touches .github/workflows/*”. Drive the real wrapper, faking only RTB and pytest.
+    """
+    repo = tmp_path / 'repo'
+    repo.mkdir()
+
+    def git(*args):
+        return subprocess.check_output(['git', *args], cwd=repo, text=True).strip()
+
+    git('init', '-qb', 'feature')
+    git('config', 'user.email', 'test@example.invalid')
+    git('config', 'user.name', 'Workflow fixture')
+    git('config', 'commit.gpgsign', 'false')
+    workflow = repo / '.github/workflows/build.yml'
+    workflow.parent.mkdir(parents=True)
+    workflow.write_text('baseline\n')
+    git('add', '.')
+    git('commit', '-qm', 'base')
+    base = git('rev-parse', 'HEAD')
+    if change == 'pr-delete':
+        git('rm', '.github/workflows/build.yml')
+    elif change == 'pr-edit':
+        workflow.write_text('feature workflow\n')
+    else:
+        (repo / 'feature.txt').write_text('feature without workflow diff\n')
+    git('add', '.')
+    git('commit', '-qm', 'feature')
+    if change == 'main-only':
+        git('switch', '-qc', 'main-fixture', base)
+        workflow.write_text('main-only workflow change\n')
+        git('commit', '-qam', 'main')
+        base = git('rev-parse', 'HEAD')
+        git('switch', '-q', 'feature')
+    if change != 'no-base-ref':
+        git('update-ref', 'refs/remotes/origin/main', base)
+
+    rtb = tmp_path / 'rtb'
+    rtb.write_text('''#!/bin/bash
+printf '%s\\n' "$1" >> "$CALLS"
+case "$1" in
+  up) printf '%s\\n' BOX=fixture;;
+  run) cd "$FIXTURE_REPO" || exit; shift 3; exec "$@";;
+  down) ;;
+  *) exit 9;;
+esac
+''')
+    rtb.chmod(0o700)
+    python = tmp_path / 'python'
+    python.write_text('''#!/bin/bash
+printf '%s\\n' "$PYTHONPATH" "$@" > "$SUITE_ARGV"
+exit "$SUITE_RC"
+''')
+    python.chmod(0o700)
+    typecheck = tmp_path / 'typecheck'
+    typecheck.write_text('''#!/bin/bash
+printf '%s\\n' "$@" > "$PROOF_ARGV"
+''')
+    typecheck.chmod(0o700)
+
+    calls, suite, proof = [tmp_path / filename for filename in ('calls', 'suite-argv', 'proof-argv')]
+    e = {**env(rtb), 'PATH': f'{tmp_path}:{os.environ["PATH"]}', 'FIXTURE_REPO': str(repo),
+         'CALLS': str(calls), 'SUITE_ARGV': str(suite), 'SUITE_RC': str(suite_rc), 'PROOF_ARGV': str(proof)}
+    done = subprocess.run(['bash', str(SCRIPT), '--owner', 'proof', *lease,
+                           '--', 'typecheck', '--tests-only', 'with space'],
+                          capture_output=True, text=True, env=e, timeout=15)
+    assert done.returncode == expected_rc, (done.stdout, done.stderr)
+    assert done.stdout.splitlines()[-1] == f'RESULT: exit={expected_rc} box=fixture'
+    assert suite.exists() == runs_suite, done.stdout
+    if runs_suite:
+        assert suite.read_text().splitlines() == [
+            'scripts/ci', '-m', 'pytest', 'scripts/ci/tests', '-q', '-p', 'no:cacheprovider']
+    assert proof.exists() == (expected_rc == 0)
+    if expected_rc == 0:
+        assert proof.read_text().splitlines() == ['--tests-only', 'with space']
+    n_runs = 2 if expected_rc == 0 and lease[0] != '--mop-ref' else 1
+    assert calls.read_text().splitlines() == ['up', *(['run'] * n_runs), 'down']
 
 
 def test_term_and_int_release_the_lease(tmp_path):

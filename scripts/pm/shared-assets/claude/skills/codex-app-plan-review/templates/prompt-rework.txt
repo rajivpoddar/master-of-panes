@@ -66,8 +66,13 @@ Rule 58: size the Proof matrix to risk; BLOCK a low-risk plan whose tests exceed
 <!-- BEHAVIORAL_AC_PROOF_CONTRACT_V1 -->
 For every behavior-changing AC in the delta, require its predeclared production
 case, runtime control point, exact command/fixture, observable, and negative
-proof. A repeated same-class blocker must end in a terminal patch, split,
-rescope, override, or product decision—not another generic rework cycle.
+proof. Rajiv C0ALZJHGE49 thread 1796795566.791369, ts 1796798753.824749:
+“every plan's Proof Matrix carries 2–3 adversarial/falsification rows before coding starts.”
+In the existing proof check, check affected rows against prior dirty/error state,
+delete/empty/adjacent boundaries, a valid worst-case shape, and async owner/event
+attribution. Reuse unchanged coverage and Rule 58 tests; ask for any missing
+material row within this round. A repeated same-class blocker must end in a
+terminal patch, split, rescope, override, or product decision—not another generic rework cycle.
 
 Return exactly one verdict: `APPROVE`, `REVISE`, or `REJECT`.
 P2 findings cannot support a negative verdict without a concrete

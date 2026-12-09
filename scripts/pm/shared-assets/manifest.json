@@ -411,7 +411,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-pm-review-agents",
-      "sha256": "7f0311e57106c882b83146dc9e981fd95ee80c94dfd1b133845a298f42183aeb",
+      "sha256": "833b7361360bb8474c4e7f90e07ed776e8cea8694658338a6b3b5d17b97ea6e3",
       "source_path": "claude/project-agents/pm-plan-reviewer.md"
     },
     {
@@ -1388,7 +1388,7 @@
       "dependency_status": "closed",
       "mode": 493,
       "ownership_class": "shared-claude-proxy-launcher",
-      "sha256": "44d93bf3f4f72aee1829c87c1f7332a76a9619038bd8477ac8c349b17ae280b7",
+      "sha256": "81dbf8c2af90ce324cc9136d6f80a40b9eecf06737e689c5cb12c56b00de5e80",
       "source_path": "claude/scripts/remote-box-run.sh"
     },
     {
@@ -1739,7 +1739,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-proxy-launcher",
-      "sha256": "f3dc70d2eb5700d7f915ff696721e2e21e34df760ebeefba686dd3e6cecb816f",
+      "sha256": "640a8df14c3929e94b0e846b8ab9b12fbf2d9e2cb8f492eb60938f221f76c518",
       "source_path": "claude/scripts/tests/test_remote_box_run.py"
     },
     {
@@ -1847,7 +1847,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-codex-app-review-prompts",
-      "sha256": "1eed49a3defe0d6084678b242c4fc71d3d6746c5d5f67b7ad69edf35db158f66",
+      "sha256": "3ca863092d211d617445897f6adbacc30e8268aa66a186ce46b22d3f37785fc6",
       "source_path": "claude/skills/codex-app-plan-review/templates/prompt-rework.txt"
     },
     {
@@ -1856,7 +1856,7 @@
       "dependency_status": "closed",
       "mode": 420,
       "ownership_class": "shared-claude-codex-app-review-prompts",
-      "sha256": "e4ba19abb735d592127887e4cc96c56845bb4935495dac12f4c5a1288ab033eb",
+      "sha256": "2163e9fdb6afaed150c94511e417a6a67008208dba4f5ee647586b93e6264483",
       "source_path": "claude/skills/codex-app-plan-review/templates/prompt.txt"
     },
     {

@@ -173,24 +173,56 @@ sys.exit(2)
 PY
 }
 
-"$RTB" run "$box" -- "${cmd[@]}" >>"$log" 2>&1 &
-pid=$!
-poll=0
-lost=0
-until ! kill -0 "$pid" 2>/dev/null; do
-  if (( poll % 5 == 0 )) && lease_lost; then
-    printf 'RTB_LEASE_LOST lease=%s\n' "$box" >> "$log"
-    lost=1
-    # Lease custody is already lost: never issue a second down/reset here.
-    released=1
-    kill -TERM "$pid" 2>/dev/null || true
-    break
-  fi
-  poll=$((poll + 1))
-  sleep "$POLL_SLEEP"
+run_on_lease() {
+  local pid poll=0 lost=0 rc
+  "$RTB" run "$box" -- "$@" >>"$log" 2>&1 &
+  pid=$!
+  until ! kill -0 "$pid" 2>/dev/null; do
+    if (( poll % 5 == 0 )) && lease_lost; then
+      printf 'RTB_LEASE_LOST lease=%s\n' "$box" >> "$log"
+      lost=1
+      # Lease custody is already lost: never issue a second down/reset here.
+      released=1
+      kill -TERM "$pid" 2>/dev/null || true
+      break
+    fi
+    poll=$((poll + 1))
+    sleep "$POLL_SLEEP"
+  done
+  wait "$pid"
+  rc=$?
+  [ "$lost" -eq 0 ] || rc=75
+  return "$rc"
+}
+
+# Rajiv C0ALZJHGE49 thread 1796795566.791369, ts 1796798753.824749:
+# “automatically ALSO run scripts/ci/tests when the PR diff (merge-base..head)
+# touches .github/workflows/*”. Use the box's pinned checkout and the same lease.
+# Keep the proof argv intact (in particular, RTB's standalone typecheck dispatch).
+rc=0
+for ((i = 0; i + 1 < ${#lease[@]}; i++)); do
+  case "${lease[i]}" in
+    --pr|--branch|--head)
+      run_on_lease bash -ec '
+        if [[ $(git rev-parse --is-shallow-repository) != false ]] ||
+           ! base=$(git merge-base origin/main HEAD) ||
+           ! workflows=$(git diff --no-renames --name-only "$base" HEAD -- .github/workflows/); then
+          printf "%s\n" "CI_WORKFLOW_CONTRACTS unavailable: cannot determine workflow diff" >&2
+          exit 2
+        fi
+        if [[ -z "$workflows" ]]; then
+          printf "%s\n" "CI_WORKFLOW_CONTRACTS skip: no workflow changes"
+          exit 0
+        fi
+        printf "CI_WORKFLOW_CONTRACTS run: merge_base=%s head=%s\n" "$base" "$(git rev-parse HEAD)"
+        PYTHONPATH=scripts/ci python -m pytest scripts/ci/tests -q -p no:cacheprovider
+      ' || rc=$?
+      break
+      ;;
+  esac
 done
-wait "$pid"
-rc=$?
-[ "$lost" -eq 0 ] || rc=75
+if [ "$rc" -eq 0 ]; then
+  run_on_lease "${cmd[@]}" || rc=$?
+fi
 finish_print "$rc"
 exit "$rc"
